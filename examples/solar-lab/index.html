@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="An interactive Graphwright demonstration for a rooftop solar model.">
+  <meta name="theme-color" content="#f5f4ed">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+  <title>Solar feasibility lab · Graphwright</title>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>Graphwright</span>
+      </div>
+      <span class="brand-divider" aria-hidden="true"></span>
+      <span class="masthead-section">Model lab</span>
+      <span class="engine-label"><span class="engine-indicator" aria-hidden="true"></span>Rust execution engine</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="intro">
+      <div>
+        <p class="eyebrow intro-type"><span aria-hidden="true"></span> Rooftop solar model</p>
+        <h1>Solar feasibility lab</h1>
+        <p class="intro-description">Change a project assumption and see which calculations Graphwright reruns.</p>
+      </div>
+      <div class="run-state" id="run-state" data-state="loading">
+        <span class="run-state-dot" aria-hidden="true"></span>
+        <span id="run-state-label" role="status">Loading reference</span>
+      </div>
+    </div>
+
+    <section class="metrics" aria-label="Model results" id="metrics"></section>
+
+    <div class="workbench">
+      <aside class="panel assumptions" aria-labelledby="assumptions-title">
+        <header class="panel-header">
+          <h2 id="assumptions-title">Assumptions</h2>
+          <p>Set the inputs for a scenario.</p>
+        </header>
+        <form id="scenario">
+          <fieldset id="editable" disabled>
+            <label for="preset" class="field-label">Scenario preset</label>
+            <select id="preset">
+              <option value="reference">Reference</option>
+              <option value="tariff">Higher electricity rate</option>
+              <option value="cloudy">Lower solar yield</option>
+              <option value="failure">No electricity savings</option>
+              <option value="custom" hidden>Custom</option>
+            </select>
+            <div class="fields" id="fields"></div>
+            <div class="form-actions">
+              <button class="primary" type="submit">Run scenario <kbd aria-hidden="true">↵</kbd></button>
+              <button class="quiet" type="button" id="reset">Reset to reference</button>
+            </div>
+          </fieldset>
+          <p id="form-error" class="form-error" role="alert" hidden></p>
+        </form>
+      </aside>
+
+      <section class="panel workspace" aria-label="Model workspace">
+        <header class="workspace-header">
+          <div class="workspace-switch" role="group" aria-label="Workspace view">
+            <button type="button" aria-pressed="true" aria-controls="graph-view" id="graph-button">Dependency graph</button>
+            <button type="button" aria-pressed="false" aria-controls="audit-view" id="audit-button">Run comparison</button>
+          </div>
+          <span class="workspace-meta" id="graph-count"></span>
+        </header>
+        <div id="graph-view" class="graph-view">
+          <p id="scroll-hint" class="scroll-hint" hidden>Scroll horizontally to see the full graph.</p>
+          <div class="graph-scroll" tabindex="0" role="region" aria-label="Dependency graph, scroll horizontally on small screens">
+            <div class="board" id="board" aria-label="Select a node to inspect its value and dependencies">
+              <div class="lane-label lane-input">Inputs</div>
+              <div class="lane-label lane-calc">Calculations</div>
+              <div class="lane-label lane-output">Output</div>
+              <canvas aria-hidden="true" id="edges"></canvas>
+              <div id="nodes"></div>
+              <p class="board-message" id="board-message" role="status">Loading the model…</p>
+            </div>
+          </div>
+        </div>
+
+        <div id="audit-view" class="audit-view" hidden>
+          <header class="audit-header">
+            <p id="audit-summary"></p>
+            <label><input id="show-equal" type="checkbox"> Show unchanged</label>
+          </header>
+          <div class="audit-scroll">
+            <table>
+              <thead>
+                <tr><th scope="col">Node</th><th scope="col">Reference</th><th scope="col">Current</th><th scope="col">Difference</th></tr>
+              </thead>
+              <tbody id="audit-rows"></tbody>
+            </table>
+          </div>
+          <p class="audit-empty" id="audit-empty" hidden>No differences from the reference.</p>
+        </div>
+        <footer class="execution-strip" aria-label="Execution summary">
+          <div class="execution-counts" id="execution-counts" role="status"></div>
+          <p class="execution-id" id="execution-id"></p>
+        </footer>
+      </section>
+
+      <aside class="panel inspector" aria-labelledby="inspector-title">
+        <header class="panel-header">
+          <h2 id="inspector-title">Node inspector</h2>
+          <p>Select any node to trace its result.</p>
+        </header>
+        <div class="inspector-body" id="inspector-content"></div>
+      </aside>
+    </div>
+
+  </main>
+
+  <noscript><p class="noscript">Enable JavaScript to interact with the local Graphwright demo.</p></noscript>
+</body>
+</html>

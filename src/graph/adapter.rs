@@ -1,0 +1,221 @@
+use super::{Operation, OperationFailure, Slot};
+use crate::{
+    Input, Node, Result, Value, query,
+    value::{Erased, downcast},
+};
+use std::{any::type_name, fmt, sync::Arc};
+
+/// An ordered projection over selected handles.
+pub struct Projection<T>(Vec<(String, Node<T>)>);
+pub struct KeyedProjection<T>(Projection<T>);
+
+impl<T: Value> Projection<T> {
+    pub fn new(members: impl IntoIterator<Item = (String, Node<T>)>) -> Self {
+        Self(members.into_iter().collect())
+    }
+
+    pub fn keyed(self) -> KeyedProjection<T> {
+        KeyedProjection(self)
+    }
+}
+
+pub enum Shape {
+    Scalar,
+    Ordered,
+    Keyed(Vec<String>),
+}
+
+pub struct Slots {
+    pub(super) shape: Shape,
+    pub(super) slots: Vec<Slot>,
+}
+
+/// A typed argument accepted by the graph builder. Implemented for scalar handles
+/// and collection projections.
+pub trait Dependency: sealed::Dependency + Send + Sync + 'static {
+    type Stored<'a>;
+    type Borrowed<'a>;
+    #[doc(hidden)]
+    fn slots(&self) -> Slots;
+    #[doc(hidden)]
+    fn read<'a>(
+        &'a self,
+        values: &mut std::slice::Iter<'_, &'a Erased>,
+    ) -> Result<Self::Stored<'a>>;
+    #[doc(hidden)]
+    fn pass<'a>(stored: &'a Self::Stored<'_>) -> Self::Borrowed<'a>;
+}
+
+fn next<'a, T: Value>(values: &mut std::slice::Iter<'_, &'a Erased>) -> Result<&'a T> {
+    downcast(
+        values
+            .next()
+            .ok_or_else(|| query("missing execution dependency"))?,
+    )
+}
+
+impl<T: Value> Dependency for Node<T> {
+    type Stored<'a> = &'a T;
+    type Borrowed<'a> = &'a T;
+    fn slots(&self) -> Slots {
+        Slots {
+            shape: Shape::Scalar,
+            slots: vec![self.raw],
+        }
+    }
+    fn read<'a>(&self, values: &mut std::slice::Iter<'_, &'a Erased>) -> Result<&'a T> {
+        next(values)
+    }
+    fn pass<'a>(stored: &'a Self::Stored<'_>) -> Self::Borrowed<'a> {
+        stored
+    }
+}
+
+impl<T: Value> Dependency for Input<T> {
+    type Stored<'a> = &'a T;
+    type Borrowed<'a> = &'a T;
+    fn slots(&self) -> Slots {
+        self.node().slots()
+    }
+    fn read<'a>(&self, values: &mut std::slice::Iter<'_, &'a Erased>) -> Result<&'a T> {
+        next(values)
+    }
+    fn pass<'a>(stored: &'a Self::Stored<'_>) -> Self::Borrowed<'a> {
+        stored
+    }
+}
+
+impl<T: Value> Dependency for Projection<T> {
+    type Stored<'a> = Vec<&'a T>;
+    type Borrowed<'a> = &'a [&'a T];
+    fn slots(&self) -> Slots {
+        Slots {
+            shape: Shape::Ordered,
+            slots: self.0.iter().map(|(_, node)| node.raw).collect(),
+        }
+    }
+    fn read<'a>(&self, values: &mut std::slice::Iter<'_, &'a Erased>) -> Result<Vec<&'a T>> {
+        self.0.iter().map(|_| next(values)).collect()
+    }
+    fn pass<'a>(stored: &'a Self::Stored<'_>) -> Self::Borrowed<'a> {
+        stored
+    }
+}
+
+impl<T: Value> Dependency for KeyedProjection<T> {
+    type Stored<'a> = Vec<(&'a str, &'a T)>;
+    type Borrowed<'a> = &'a [(&'a str, &'a T)];
+    fn slots(&self) -> Slots {
+        let (keys, slots) = self
+            .0
+            .0
+            .iter()
+            .map(|(key, node)| (key.clone(), node.raw))
+            .unzip();
+        Slots {
+            shape: Shape::Keyed(keys),
+            slots,
+        }
+    }
+    fn read<'a>(
+        &'a self,
+        values: &mut std::slice::Iter<'_, &'a Erased>,
+    ) -> Result<Self::Stored<'a>> {
+        self.0
+            .0
+            .iter()
+            .map(|(key, _)| Ok((key.as_str(), next(values)?)))
+            .collect()
+    }
+    fn pass<'a>(stored: &'a Self::Stored<'_>) -> Self::Borrowed<'a> {
+        stored
+    }
+}
+
+/// Typed function argument lists. Use a tuple of scalar and projection arguments.
+pub trait Arguments<F, O, E>: sealed::Arguments {
+    #[doc(hidden)]
+    fn slots(&self) -> Vec<Slots>;
+    #[doc(hidden)]
+    fn operation(
+        self,
+        function: F,
+        convert: fn(E) -> std::result::Result<O, OperationFailure>,
+    ) -> Arc<Operation>;
+}
+
+impl sealed::Arguments for () {}
+
+impl<F, O, E: 'static> Arguments<F, O, E> for ()
+where
+    O: Value,
+    F: Fn() -> E + Send + Sync + 'static,
+{
+    fn slots(&self) -> Vec<Slots> {
+        Vec::new()
+    }
+    fn operation(
+        self,
+        function: F,
+        convert: fn(E) -> std::result::Result<O, OperationFailure>,
+    ) -> Arc<Operation> {
+        Arc::new(move |_| Ok(Arc::new(convert(function())?)))
+    }
+}
+
+macro_rules! arguments {
+    ($($(($ty:ident, $arg:ident, $index:tt)),+);+ $(;)?) => {$(
+        impl<$($ty: Dependency),+> sealed::Arguments for ($($ty,)+) {}
+
+        impl<F, O, E: 'static, $($ty),+> Arguments<F, O, E> for ($($ty,)+)
+        where
+            O: Value,
+            $($ty: Dependency,)+
+            F: for<'a> Fn($($ty::Borrowed<'a>),+) -> E + Send + Sync + 'static,
+        {
+            fn slots(&self) -> Vec<Slots> {
+                vec![$(self.$index.slots()),+]
+            }
+
+            fn operation(self, function: F, convert: fn(E) -> std::result::Result<O, OperationFailure>) -> Arc<Operation> {
+                Arc::new(move |values| {
+                    let mut values = values.iter();
+                    $(let $arg = self.$index.read(&mut values).map_err(|error| error.to_string())?;)+
+                    Ok(Arc::new(convert(function($($ty::pass(&$arg)),+))?))
+                })
+            }
+        }
+    )+};
+}
+
+arguments! {
+    (A,a,0);
+    (A,a,0),(B,b,1);
+    (A,a,0),(B,b,1),(C,c,2);
+    (A,a,0),(B,b,1),(C,c,2),(D,d,3);
+    (A,a,0),(B,b,1),(C,c,2),(D,d,3),(G,g,4);
+    (A,a,0),(B,b,1),(C,c,2),(D,d,3),(G,g,4),(H,h,5);
+    (A,a,0),(B,b,1),(C,c,2),(D,d,3),(G,g,4),(H,h,5),(I,i,6);
+    (A,a,0),(B,b,1),(C,c,2),(D,d,3),(G,g,4),(H,h,5),(I,i,6),(J,j,7);
+    (A,a,0),(B,b,1),(C,c,2),(D,d,3),(G,g,4),(H,h,5),(I,i,6),(J,j,7),(K,k,8);
+    (A,a,0),(B,b,1),(C,c,2),(D,d,3),(G,g,4),(H,h,5),(I,i,6),(J,j,7),(K,k,8),(L,l,9);
+    (A,a,0),(B,b,1),(C,c,2),(D,d,3),(G,g,4),(H,h,5),(I,i,6),(J,j,7),(K,k,8),(L,l,9),(M,m,10);
+    (A,a,0),(B,b,1),(C,c,2),(D,d,3),(G,g,4),(H,h,5),(I,i,6),(J,j,7),(K,k,8),(L,l,9),(M,m,10),(N,n,11);
+}
+
+pub(super) fn domain_error<E: Value + fmt::Display>(error: E) -> OperationFailure {
+    OperationFailure {
+        message: error.to_string(),
+        diagnostic: Some(Arc::new(error)),
+        rust_type: Some(type_name::<E>()),
+    }
+}
+
+mod sealed {
+    pub trait Dependency {}
+    pub trait Arguments {}
+    impl<T> Dependency for super::Node<T> {}
+    impl<T> Dependency for super::Input<T> {}
+    impl<T> Dependency for super::Projection<T> {}
+    impl<T> Dependency for super::KeyedProjection<T> {}
+}

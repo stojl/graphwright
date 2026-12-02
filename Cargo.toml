@@ -1,0 +1,23 @@
+[package]
+name = "graphwright"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/stojl/graphwright"
+description = "Typed, declarative computational models with incremental execution and audit"
+readme = "README.md"
+
+[workspace]
+members = ["graphwright-macros"]
+resolver = "3"
+
+[dependencies]
+graphwright-macros = { version = "0.1.0", path = "graphwright-macros" }
+blake3 = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tiny_http = "0.12"

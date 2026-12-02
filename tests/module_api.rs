@@ -1,0 +1,432 @@
+use graphwright::{
+    Engine, Graph, Result, Scenario,
+    audit::Status,
+    engine::{ExecutionSettings, Outcome, RunRequest},
+    graph::NodeOptions,
+    module,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn subtract(a: &f64, b: &f64) -> f64 {
+    a - b
+}
+
+fn multiply(a: &f64, b: &f64) -> f64 {
+    a * b
+}
+
+fn identity(value: &f64) -> f64 {
+    *value
+}
+
+fn sum(values: &[&f64]) -> f64 {
+    values.iter().map(|value| **value).sum()
+}
+
+fn label(value: &f64) -> String {
+    format!("{value:.0}")
+}
+
+fn income(population: &u32) -> f64 {
+    f64::from(*population) * 100.0
+}
+
+module! {
+    Economy(taxes: f64) {
+        pub node net_income: f64 = subtract(gross_income, taxes);
+        pub node gross_income: f64 = income(population);
+        pub input population: u32;
+    }
+}
+
+mod fiscal {
+    use super::{module, multiply};
+
+    module! {
+        pub Taxation(gross_income: f64) {
+            pub node taxes: f64 = multiply(gross_income, rate);
+            pub input rate: f64 = 0.25;
+        }
+    }
+}
+
+fn report(gross: &f64, net: &f64, taxes: &f64) -> String {
+    format!("{gross} gross, {net} net, {taxes} tax")
+}
+
+module! {
+    EconomicModel() {
+        pub module economy = Economy(taxation.taxes);
+        pub module taxation = fiscal::Taxation(economy.gross_income);
+
+        pub module outputs {
+            pub node report: String = report(economy.gross_income, economy.net_income, taxation.taxes);
+        }
+    }
+}
+
+#[test]
+fn mutual_module_references_follow_node_topology_and_preserve_unaffected_cache() -> Result<()> {
+    let (graph, model) = Graph::build(EconomicModel::build)?;
+    let positions: Vec<_> = graph
+        .order()
+        .iter()
+        .map(|id| graph.description().nodes[id].path.as_str())
+        .collect();
+    let position = |path| positions.iter().position(|name| *name == path).unwrap();
+    assert!(position("economy.gross_income") < position("taxation.taxes"));
+    assert!(position("taxation.taxes") < position("economy.net_income"));
+    assert!(position("economy.net_income") < position("outputs.report"));
+    assert_eq!(graph.description().ports.len(), 2);
+    assert_eq!(graph.order().len(), 6);
+
+    let engine = Engine::new(graph.clone())?;
+    let error = engine
+        .begin_run(RunRequest::All, ExecutionSettings::default(), false)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("missing required input economy.population")
+    );
+    engine.transaction(|tx| tx.set(model.economy.population, 10))?;
+    let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    assert_eq!(
+        baseline.execution.get(model.outputs.report)?,
+        "1000 gross, 750 net, 250 tax"
+    );
+
+    let (_, subscription) = engine.subscribe();
+    engine.transaction(|tx| tx.set(model.taxation.rate, 0.4))?;
+    let event = subscription.try_recv().unwrap();
+    assert_eq!(
+        *event.invalidated,
+        [
+            graph.node_id(model.taxation.rate)?.clone(),
+            graph.node_id(model.taxation.taxes)?.clone(),
+            graph.node_id(model.economy.net_income)?.clone(),
+            graph.node_id(model.outputs.report)?.clone(),
+        ]
+        .into()
+    );
+    let candidate = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    let gross = graph.node_id(model.economy.gross_income)?;
+    assert_eq!(candidate.snapshot.records[gross].outcome, Outcome::Reused);
+    assert_eq!(
+        candidate.execution.get(model.outputs.report)?,
+        "1000 gross, 600 net, 400 tax"
+    );
+    let scoped = baseline
+        .execution
+        .compare_module(&candidate.execution, model.economy.module_id())?;
+    let net = graph.node_id(model.economy.net_income)?;
+    assert_eq!(scoped.nodes[gross].status, Status::Equal);
+    assert_eq!(scoped.first_divergences(), &[net.clone()].into());
+    assert!(
+        candidate
+            .execution
+            .compare(&graph.run_all(&engine.view().scenario)?)?
+            .matches()
+    );
+    Ok(())
+}
+
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn expensive(base: &f64) -> f64 {
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    *base
+}
+
+fn proportion(capacity: &f64, total: &f64) -> f64 {
+    if *total == 0.0 {
+        0.0
+    } else {
+        (capacity / total).clamp(0.0, 1.0)
+    }
+}
+
+fn summarize(capacity: &f64, demands: &[&f64], labels: &[(&str, &String)]) -> String {
+    let summary = labels
+        .iter()
+        .zip(demands)
+        .map(|((key, label), demand)| format!("{key}={label}/{demand}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{capacity}: {summary}")
+}
+
+struct GroupSpec {
+    id: String,
+    population: f64,
+}
+
+fn spec(id: &str, population: f64) -> GroupSpec {
+    GroupSpec {
+        id: id.into(),
+        population,
+    }
+}
+
+module! {
+    DemandGroup(fraction: f64, shared: f64, config population: f64) {
+        pub input people: f64 = population;
+        pub node allocation: f64 = multiply(demand, fraction);
+        pub node label: String = label(demand);
+        node raw = identity(people);
+        pub node demand: f64 = multiply(raw, shared);
+    }
+}
+
+module! {
+    Allocation(config specs: Vec<GroupSpec>) {
+        pub module outputs {
+            pub module nested {
+                pub node total_allocated: f64 = sum(groups[*].allocation);
+            }
+            pub node table: String = summarize(capacity, groups[*].demand, keyed(groups[*].label));
+        }
+        pub module groups = for item in specs {
+            item.id => DemandGroup(fraction, shared, item.population)
+        };
+
+        node fraction = proportion(capacity, total_demand);
+        pub node total_demand: f64 = sum(groups[*].demand);
+        node shared = expensive(multiplier);
+        pub input multiplier: f64 = 2.0;
+        pub input capacity: f64 = 60.0;
+    }
+}
+
+#[test]
+fn ordered_wildcards_share_work_and_redistribute_across_the_same_instances() -> Result<()> {
+    let (graph, model) =
+        Graph::build(|g| Allocation::build(g, vec![spec("b", 20.0), spec("a.b", 30.0)]))?;
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        model.groups.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+        ["b", "a.b"]
+    );
+    assert!(model.groups.get("missing").is_err());
+    let a = model.groups.get("a.b")?;
+    let b = model.groups.get("b")?;
+    let a_demand = graph.node_id(a.demand)?;
+    let b_allocation = graph.node_id(b.allocation)?;
+    assert_eq!(
+        graph.description().find(r#"groups["a.b"].demand"#),
+        Some(a_demand)
+    );
+    assert_eq!(
+        graph.dependencies(model.total_demand)?,
+        &[graph.node_id(b.demand)?.clone(), a_demand.clone(),]
+    );
+    let members = graph.description().modules[model.groups.module_id()]
+        .members
+        .as_ref()
+        .unwrap();
+    assert_eq!(members, &[b.module_id().clone(), a.module_id().clone()]);
+
+    let engine = Engine::new(graph.clone())?;
+    let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        *baseline
+            .execution
+            .get(model.outputs.nested.total_allocated)?,
+        60.0
+    );
+    assert_eq!(*baseline.execution.get(b.allocation)?, 24.0);
+    assert_eq!(
+        baseline.execution.get(model.outputs.table)?,
+        "60: b=40/40, a.b=60/60"
+    );
+
+    engine.transaction(|tx| tx.set(b.people, 30.0))?;
+    let candidate = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        *candidate
+            .execution
+            .get(model.outputs.nested.total_allocated)?,
+        60.0
+    );
+    assert_eq!(*candidate.execution.get(a.allocation)?, 30.0);
+    assert_eq!(
+        candidate.snapshot.records[a_demand].outcome,
+        Outcome::Reused
+    );
+    assert_eq!(
+        candidate.snapshot.records[b_allocation].outcome,
+        Outcome::Evaluated
+    );
+    let a_allocation = graph.node_id(a.allocation)?;
+    assert_eq!(
+        candidate.snapshot.records[a_allocation].outcome,
+        Outcome::Evaluated
+    );
+    let a_raw = graph.description().find(r#"groups["a.b"].raw"#).unwrap();
+    assert!(!graph.description().nodes[a_raw].public);
+    assert_eq!(candidate.snapshot.records[a_raw].outcome, Outcome::Reused);
+
+    engine.transaction(|tx| tx.set(model.multiplier, 3.0))?;
+    let shared_edit = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(*shared_edit.execution.get(model.total_demand)?, 180.0);
+    assert_eq!(
+        shared_edit.snapshot.records[a_demand].outcome,
+        Outcome::Evaluated
+    );
+
+    let (empty, no_groups) = Graph::build(|g| Allocation::build(g, Vec::new()))?;
+    assert!(no_groups.groups.is_empty());
+    let empty_run = empty.run(&empty.scenario(), no_groups.outputs.nested.total_allocated)?;
+    assert_eq!(
+        *empty_run.get(no_groups.outputs.nested.total_allocated)?,
+        0.0
+    );
+    assert!(empty_run.get(no_groups.outputs.table).is_err());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+    assert!(
+        Graph::build(|g| Allocation::build(
+            g,
+            vec![spec("duplicate", 1.0), spec("duplicate", 2.0)]
+        ))
+        .is_err()
+    );
+    Ok(())
+}
+
+module! {
+    First @ "ordered"() {
+        pub node output: f64 = multiply(intermediate, factor);
+        node intermediate = identity(value);
+        pub input value: f64 = 3.0;
+        input factor: f64 = 2.0;
+    }
+}
+
+module! {
+    Reordered @ "ordered"() {
+        input factor: f64 = 2.0;
+        pub input value: f64 = 3.0;
+        node intermediate = identity(value);
+        pub node output: f64 = multiply(intermediate, factor);
+    }
+}
+
+#[test]
+fn declarations_can_reorder_without_changing_node_order_or_identity() -> Result<()> {
+    let (first, original) = Graph::build(First::build)?;
+    let (second, next) = Graph::build(Reordered::build)?;
+    assert_eq!(first.order(), second.order());
+    assert_eq!(first.description().nodes, second.description().nodes);
+    assert_eq!(
+        first.dependencies(original.output)?,
+        second.dependencies(next.output)?
+    );
+    let mut scenario = first.scenario();
+    assert!(scenario.set(next.value, 2.0).is_err());
+    assert!(first.run(&scenario, next.output).is_err());
+    assert!(
+        second
+            .run_all(&second.scenario())?
+            .get(original.output)
+            .is_err()
+    );
+    let (identical, other_interface) = Graph::build(First::build)?;
+    assert_eq!(identical.revision(), first.revision());
+    assert!(scenario.set(other_interface.value, 4.0).is_err());
+    scenario.set(original.value, 4.0)?;
+    let saved: Scenario = serde_json::from_slice(&serde_json::to_vec(&scenario)?)?;
+    assert_eq!(
+        *identical
+            .run(&saved, other_interface.output)?
+            .get(other_interface.output)?,
+        8.0
+    );
+    let mut restored = identical.restore_scenario(saved)?;
+    restored.set(other_interface.value, 5.0)?;
+    assert_eq!(
+        *identical.run_all(&restored)?.get(other_interface.output)?,
+        10.0
+    );
+    Ok(())
+}
+
+module! {
+    Cycle() {
+        pub module calculations {
+            pub node a: f64 = identity(b);
+            pub node b: f64 = identity(a);
+            pub node downstream: f64 = identity(b);
+        }
+    }
+}
+
+module! {
+    SelfLoop() {
+        node a = identity(a);
+    }
+}
+
+#[test]
+fn rejects_node_cycles_unbound_ports_alias_cycles_and_undefined_nodes() {
+    let error = Graph::build(Cycle::build).err().unwrap().to_string();
+    assert!(error.contains("calculations.a -> calculations.b -> calculations.a"));
+    assert!(!error.contains("downstream"));
+    assert!(
+        Graph::build(SelfLoop::build)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("a -> a")
+    );
+
+    for link_cycle in [true, false] {
+        let build = Graph::build(|g| {
+            let root = g.root("root", "root", "root@1")?;
+            let a = g.incoming::<f64>(&root, "a")?;
+            let b = g.incoming::<f64>(&root, "b")?;
+            g.bind(a, b)?;
+            if link_cycle {
+                g.bind(b, a)?;
+            }
+            Ok(())
+        });
+        let error = build.err().unwrap().to_string();
+        assert!(error.contains(if link_cycle {
+            "a -> b -> a"
+        } else {
+            "unbound incoming dependency b"
+        }));
+    }
+
+    let error = Graph::build(|g| {
+        let root = g.root("root", "root", "root@1")?;
+        g.reserve::<f64>(&root, "a", "a", NodeOptions::new("operation@1"))
+    })
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(error.contains("undefined node a"));
+}
+
+fn domain_error() -> std::result::Result<u32, String> {
+    Err("domain value".into())
+}
+
+module! {
+    ResultAsValue() {
+        pub node result: std::result::Result<u32, String> = domain_error();
+    }
+}
+
+#[test]
+fn result_is_a_value_without_try() -> Result<()> {
+    let (graph, model) = Graph::build(ResultAsValue::build)?;
+    let execution = graph.run_all(&graph.scenario())?;
+    assert_eq!(execution.get(model.result)?, &Err("domain value".into()));
+    assert!(!execution.snapshot().has_failures());
+    Ok(())
+}

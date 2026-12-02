@@ -1,0 +1,179 @@
+use graphwright::{
+    Error, Result,
+    engine::Snapshot,
+    graph::{Description, Inspection},
+    persistence::{Checkpoint, read_json, write_json},
+};
+use serde::Deserialize;
+use std::{collections::BTreeSet, fs::File, io, process::ExitCode};
+
+const USAGE: &str = "Usage
+  graphwright inspect ARTIFACT [PATH]
+  graphwright impact ARTIFACT NODE_PATH
+  graphwright diff BASELINE_SNAPSHOT CANDIDATE_SNAPSHOT [--module PATH]
+  graphwright graph ARTIFACT [--format dot] [--collapse MODULE_PATH]...
+
+ARTIFACT is a Graphwright topology, execution snapshot, or checkpoint JSON file.
+Omit PATH to inspect the whole topology.";
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Artifact {
+    Snapshot(Box<Snapshot>),
+    Checkpoint(Checkpoint<serde_json::Value>),
+    Topology(Description),
+}
+
+impl Artifact {
+    fn load(path: &str) -> Result<Self> {
+        read_json(io::BufReader::new(File::open(path)?))
+    }
+
+    fn topology(&self) -> Result<&Description> {
+        match self {
+            Self::Snapshot(snapshot) => Ok(&snapshot.graph),
+            Self::Checkpoint(checkpoint) => checkpoint
+                .current()
+                .map(|revision| revision.topology.as_ref())
+                .ok_or_else(|| Error::Query("checkpoint contains no revisions".into())),
+            Self::Topology(topology) => Ok(topology),
+        }
+    }
+
+    fn snapshot(&self) -> Option<&Snapshot> {
+        match self {
+            Self::Snapshot(snapshot) => Some(snapshot),
+            Self::Checkpoint(checkpoint) => checkpoint.current_snapshot().map(AsRef::as_ref),
+            Self::Topology(_) => None,
+        }
+    }
+}
+
+fn output(value: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write;
+    let mut stdout = io::stdout().lock();
+    write_json(value, &mut stdout)?;
+    writeln!(stdout)?;
+    Ok(())
+}
+
+fn inspect(file: &str, path: Option<&str>) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct View<'a> {
+        #[serde(flatten)]
+        inspection: Inspection<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        execution: Option<&'a graphwright::engine::NodeRecord>,
+    }
+
+    let artifact = Artifact::load(file)?;
+    let topology = artifact.topology()?;
+    match path {
+        None => output(topology),
+        Some(path) => {
+            let inspection = topology
+                .inspect(path)
+                .ok_or_else(|| unknown("path", path))?;
+            let execution = match &inspection {
+                Inspection::Node { id, .. } => {
+                    artifact.snapshot().and_then(|run| run.records.get(*id))
+                }
+                _ => None,
+            };
+            output(&View {
+                inspection,
+                execution,
+            })
+        }
+    }
+}
+
+fn impact(file: &str, path: &str) -> Result<()> {
+    let artifact = Artifact::load(file)?;
+    let graph = artifact.topology()?;
+    let id = graph.find(path).ok_or_else(|| unknown("node", path))?;
+    let paths: BTreeSet<_> = graph
+        .impact(id)?
+        .iter()
+        .map(|id| graph.nodes[id].path.as_str())
+        .collect();
+    output(&paths)
+}
+
+fn diff(baseline: &str, candidate: &str, path: Option<&str>) -> Result<()> {
+    let baseline: Snapshot = read_json(io::BufReader::new(File::open(baseline)?))?;
+    let candidate: Snapshot = read_json(io::BufReader::new(File::open(candidate)?))?;
+    let report = match path {
+        None => baseline.compare(&candidate)?,
+        Some(path) => {
+            let id = candidate
+                .graph
+                .find_module(path)
+                .or_else(|| baseline.graph.find_module(path))
+                .ok_or_else(|| unknown("module", path))?;
+            baseline.compare_module(&candidate, id)?
+        }
+    };
+    output(&report)
+}
+
+fn graph(file: &str, options: &[&str]) -> Result<()> {
+    use std::io::Write;
+    let artifact = Artifact::load(file)?;
+    let topology = artifact.topology()?;
+    let mut collapsed = BTreeSet::new();
+    let mut options = options;
+    while !options.is_empty() {
+        match options {
+            ["--format", "dot", rest @ ..] => options = rest,
+            ["--collapse", path, rest @ ..] => {
+                collapsed.insert(
+                    topology
+                        .find_module(path)
+                        .ok_or_else(|| unknown("module", path))?
+                        .clone(),
+                );
+                options = rest;
+            }
+            _ => return Err(Error::Query(USAGE.into())),
+        }
+    }
+    write!(
+        io::stdout().lock(),
+        "{}",
+        topology.dot_with_collapsed(&collapsed)?
+    )?;
+    Ok(())
+}
+
+fn unknown(kind: &str, path: &str) -> Error {
+    Error::Query(format!("unknown {kind} {path:?}"))
+}
+
+fn run(args: &[&str]) -> Result<()> {
+    match args {
+        [] | ["-h" | "--help"] => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        ["inspect", file] => inspect(file, None),
+        ["inspect", file, path] => inspect(file, Some(path)),
+        ["impact", file, path] => impact(file, path),
+        ["diff", baseline, candidate] => diff(baseline, candidate, None),
+        ["diff", baseline, candidate, "--module", path] => diff(baseline, candidate, Some(path)),
+        ["graph", file, options @ ..] => graph(file, options),
+        _ => Err(Error::Query(USAGE.into())),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
