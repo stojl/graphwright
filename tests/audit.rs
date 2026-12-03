@@ -81,6 +81,11 @@ fn fallible_nodes_preserve_diagnostics_and_block_only_their_consumers() -> Resul
         failed.snapshot.records[graph.node_id(model.total)?].blocked_by,
         std::slice::from_ref(id)
     );
+    let total = graph.node_id(model.total)?;
+    assert_eq!(
+        failed.snapshot.blocked_paths(total)?[id],
+        [total.clone(), id.clone()]
+    );
     assert!(failed.execution.get(model.total).is_err());
     assert_eq!(*failed.execution.get(model.independent)?, 5);
     assert_eq!(
@@ -376,8 +381,8 @@ module! {
 module! {
     NewProjection @ "projection"() {
         pub input amount: u32 = 200;
-        node intermediate: u32 = thrice(amount);
-        pub node total: u32 = identity(intermediate);
+        node adjusted @ "intermediate": u32 = thrice(amount);
+        pub node total: u32 = identity(adjusted);
     }
 }
 
@@ -407,7 +412,7 @@ fn saved_scenarios_and_private_intermediates_align_across_model_releases() -> Re
     assert_eq!(*candidate.get(updated.total)?, 30);
     let saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(baseline.snapshot())?)?;
     let differences = saved.compare(candidate.snapshot())?;
-    let intermediate = new.description().find("intermediate").unwrap();
+    let intermediate = new.description().find("adjusted").unwrap();
     assert_eq!(
         differences.first_divergences(),
         &[intermediate.clone()].into()

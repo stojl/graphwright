@@ -1,6 +1,6 @@
 use super::{
-    Execution, ExecutionSettings, InputState, Migration, RunRequest, Snapshot, StructureChange,
-    execution, reconcile,
+    Engine, Execution, ExecutionSettings, InputState, Migration, RunRequest, Snapshot,
+    StructureChange, execution::Prepared, reconcile, scenario::InputEdit,
 };
 use crate::identity::occurrence;
 
@@ -9,13 +9,12 @@ use crate::{
     graph::GraphRevision,
     persistence::{CHECKPOINT_FORMAT, Checkpoint, Revision},
 };
-use execution::{Cache, Prepared};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard,
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, SyncSender},
     },
     time::SystemTime,
 };
@@ -109,20 +108,42 @@ impl<C, M> Clone for View<C, M> {
 
 struct Live<C, M> {
     view: View<C, M>,
-    cache: Arc<Cache>,
-    subscribers: Vec<Sender<Event>>,
-    commits: Vec<Arc<Commit>>,
-    revisions: Vec<Revision<C>>,
-    snapshots: Vec<Arc<Snapshot>>,
+    retention: LiveRetention,
+    subscribers: Vec<SyncSender<Event>>,
+    commits: VecDeque<Arc<Commit>>,
+    revisions: VecDeque<Revision<C>>,
+    snapshots: VecDeque<Arc<Snapshot>>,
     retired: reconcile::Retired,
     next_run: u64,
     published_run: u64,
+}
+
+/// Entry limits for the optional live history client. The current view is
+/// always available. Callers retaining views or executions own those references.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveRetention {
+    pub cache_entries: usize,
+    pub commits: usize,
+    pub executions: usize,
+    pub subscriber_backlog: usize,
+}
+
+impl Default for LiveRetention {
+    fn default() -> Self {
+        Self {
+            cache_entries: 16_384,
+            commits: 256,
+            executions: 256,
+            subscriber_backlog: 64,
+        }
+    }
 }
 
 /// Optional live publication and history for applications with an active model.
 pub struct LiveHistory<C = (), M = ()> {
     live: Arc<Mutex<Live<C, M>>>,
     compiler: Option<Arc<Compiler<C, M>>>,
+    engine: Engine,
 }
 
 impl<C, M> Clone for LiveHistory<C, M> {
@@ -130,19 +151,31 @@ impl<C, M> Clone for LiveHistory<C, M> {
         Self {
             live: self.live.clone(),
             compiler: self.compiler.clone(),
+            engine: self.engine.clone(),
         }
     }
 }
 
 impl LiveHistory {
     pub fn new(graph: Graph) -> Result<Self> {
+        Self::new_with_retention(graph, LiveRetention::default())
+    }
+
+    pub fn new_with_retention(graph: Graph, retention: LiveRetention) -> Result<Self> {
         let scenario = InputState::with_defaults(&graph)?;
-        Ok(Self::from_parts(graph, (), (), scenario, None))
+        Ok(Self::from_parts(graph, (), (), scenario, None, retention))
     }
 
     pub fn with_scenario(graph: Graph, scenario: InputState) -> Result<Self> {
         let scenario = scenario.restore(&graph)?;
-        Ok(Self::from_parts(graph, (), (), scenario, None))
+        Ok(Self::from_parts(
+            graph,
+            (),
+            (),
+            scenario,
+            None,
+            LiveRetention::default(),
+        ))
     }
 
     /// Publish a graph already compiled by a lower-level client.
@@ -168,6 +201,14 @@ impl<C, M> LiveHistory<C, M> {
         config: C,
         compile: impl Fn(&mut GraphBuilder, &C) -> Result<M> + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::configured_with_retention(config, compile, LiveRetention::default())
+    }
+
+    pub fn configured_with_retention(
+        config: C,
+        compile: impl Fn(&mut GraphBuilder, &C) -> Result<M> + Send + Sync + 'static,
+        retention: LiveRetention,
+    ) -> Result<Self> {
         let (graph, model) = Graph::build(|builder| compile(builder, &config))?;
         let scenario = InputState::with_defaults(&graph)?;
         Ok(Self::from_parts(
@@ -176,15 +217,17 @@ impl<C, M> LiveHistory<C, M> {
             model,
             scenario,
             Some(Arc::new(compile)),
+            retention,
         ))
     }
 
-    pub(crate) fn from_parts(
+    fn from_parts(
         graph: Graph,
         config: C,
         model: M,
         scenario: InputState,
         compiler: Option<Arc<Compiler<C, M>>>,
+        retention: LiveRetention,
     ) -> Self {
         Self::from_view(
             View {
@@ -197,24 +240,30 @@ impl<C, M> LiveHistory<C, M> {
                 execution: None,
             },
             compiler,
+            retention,
         )
     }
 
-    fn from_view(view: View<C, M>, compiler: Option<Arc<Compiler<C, M>>>) -> Self {
+    fn from_view(
+        view: View<C, M>,
+        compiler: Option<Arc<Compiler<C, M>>>,
+        retention: LiveRetention,
+    ) -> Self {
         let initial = view.retained_revision();
         Self {
             live: Arc::new(Mutex::new(Live {
                 view,
-                cache: Arc::new(Cache::new()),
+                retention,
                 subscribers: Vec::new(),
-                commits: Vec::new(),
-                snapshots: Vec::new(),
-                revisions: vec![initial],
+                commits: VecDeque::new(),
+                snapshots: VecDeque::new(),
+                revisions: VecDeque::from([initial]),
                 retired: reconcile::Retired::default(),
                 next_run: 0,
                 published_run: 0,
             })),
             compiler,
+            engine: Engine::with_cache_capacity(retention.cache_entries),
         }
     }
 
@@ -226,20 +275,21 @@ impl<C, M> LiveHistory<C, M> {
         self.lock().view.clone()
     }
 
-    /// Observe the current model and subscribe without missing a publication in between.
+    /// Subscribe atomically with observing the current view. An observer that
+    /// fills its backlog is disconnected and can subscribe again for a new view.
     pub fn subscribe(&self) -> (View<C, M>, Receiver<Event>) {
-        let (sender, receiver) = mpsc::channel();
         let mut live = self.lock();
+        let (sender, receiver) = mpsc::sync_channel(live.retention.subscriber_backlog);
         live.subscribers.push(sender);
         (live.view.clone(), receiver)
     }
 
     pub fn history(&self) -> Vec<Arc<Commit>> {
-        self.lock().commits.clone()
+        self.lock().commits.iter().cloned().collect()
     }
 
     pub fn executions(&self) -> Vec<Arc<Snapshot>> {
-        self.lock().snapshots.clone()
+        self.lock().snapshots.iter().cloned().collect()
     }
 
     pub fn revision_history(&self) -> Vec<Revision<C>> {
@@ -253,8 +303,20 @@ impl<C, M> LiveHistory<C, M> {
         Checkpoint {
             format: CHECKPOINT_FORMAT,
             revisions: live.revisions.iter().map(Revision::clone).collect(),
-            commits: live.commits.clone(),
-            executions: live.snapshots.clone(),
+            commits: live.commits.iter().cloned().collect(),
+            executions: live.snapshots.iter().cloned().collect(),
+            latest: live
+                .view
+                .latest
+                .as_ref()
+                .filter(|latest| {
+                    !live
+                        .snapshots
+                        .iter()
+                        .any(|snapshot| snapshot.id == latest.id)
+                })
+                .cloned(),
+            retired: Some(live.retired.clone()),
         }
     }
 
@@ -262,6 +324,14 @@ impl<C, M> LiveHistory<C, M> {
     pub fn reopen(
         checkpoint: Checkpoint<C>,
         compile: impl Fn(&mut GraphBuilder, &C) -> Result<M> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::reopen_with_retention(checkpoint, compile, LiveRetention::default())
+    }
+
+    pub fn reopen_with_retention(
+        checkpoint: Checkpoint<C>,
+        compile: impl Fn(&mut GraphBuilder, &C) -> Result<M> + Send + Sync + 'static,
+        retention: LiveRetention,
     ) -> Result<Self> {
         validate_checkpoint(&checkpoint)?;
         let revision = checkpoint.current().unwrap();
@@ -285,13 +355,33 @@ impl<C, M> LiveHistory<C, M> {
             latest,
             execution: None,
         };
-        let engine = Self::from_view(view, Some(Arc::new(compile)));
+        let retired = checkpoint
+            .retired
+            .unwrap_or_else(|| reconcile::Retired::from_history(&checkpoint.commits));
+        retired.validate(&view.graph)?;
+        let engine = Self::from_view(view, Some(Arc::new(compile)), retention);
+        let prune_commits = checkpoint.commits.len().saturating_sub(retention.commits);
+        let prune_executions = checkpoint
+            .executions
+            .len()
+            .saturating_sub(retention.executions);
+        let revisions = checkpoint
+            .revisions
+            .into_iter()
+            .skip(prune_commits)
+            .collect();
+        let commits = checkpoint.commits.into_iter().skip(prune_commits).collect();
+        let snapshots = checkpoint
+            .executions
+            .into_iter()
+            .skip(prune_executions)
+            .collect();
         {
             let mut live = engine.lock();
-            live.retired = reconcile::Retired::from_history(&checkpoint.commits);
-            live.revisions = checkpoint.revisions;
-            live.commits = checkpoint.commits;
-            live.snapshots = checkpoint.executions;
+            live.retired = retired;
+            live.revisions = revisions;
+            live.commits = commits;
+            live.snapshots = snapshots;
         }
         Ok(engine)
     }
@@ -308,17 +398,15 @@ impl<C, M> LiveHistory<C, M> {
         let initial = self.view();
         let mut tx = LiveTransaction {
             scenario: initial.scenario.clone(),
-            revision: occurrence(),
             changed: BTreeSet::new(),
         };
+        tx.scenario.set_revision(occurrence());
         edit(&mut tx)?;
         if tx.changed.is_empty() {
             return Ok(());
         }
         tx.scenario.validate(&initial.graph)?;
 
-        let mut live = self.lock();
-        check_view(&live.view, &initial)?;
         let changes = input_changes(&initial.scenario, &tx.scenario, tx.changed.iter());
         let invalidated = Arc::new(initial.graph.affected(tx.changed));
         let commit = Arc::new(Commit {
@@ -334,10 +422,7 @@ impl<C, M> LiveHistory<C, M> {
             change: Change::Inputs(changes),
             invalidated,
         });
-        live.view.scenario = tx.scenario;
-        live.view.latest = None;
-        live.view.execution = None;
-        live.publish_commit(commit);
+        self.publish_inputs(&initial, tx.scenario, commit)?;
         Ok(())
     }
 
@@ -345,6 +430,7 @@ impl<C, M> LiveHistory<C, M> {
     pub fn restore(&self, scenario: InputState, context: EditContext) -> Result<Arc<Commit>> {
         let initial = self.view();
         let mut scenario = scenario.restore(&initial.graph)?;
+        scenario.set_lineage(initial.scenario.lineage());
         // A restoration is a new revision even when it restores historical value revisions.
         scenario.set_revision(occurrence());
         let touched: BTreeSet<_> = initial
@@ -369,14 +455,25 @@ impl<C, M> LiveHistory<C, M> {
             change: Change::Inputs(changes),
             invalidated,
         });
-        let mut live = self.lock();
-        check_view(&live.view, &initial)?;
-        live.view.scenario = scenario;
-        live.view.latest = None;
-        live.view.execution = None;
-        live.cache = Arc::new(Cache::new());
-        live.publish_commit(commit.clone());
+        self.publish_inputs(&initial, scenario, commit.clone())?;
         Ok(commit)
+    }
+
+    fn publish_inputs(
+        &self,
+        initial: &View<C, M>,
+        scenario: InputState,
+        commit: Arc<Commit>,
+    ) -> Result<()> {
+        let mut live = self.lock();
+        check_view(&live.view, initial)?;
+        let prior = std::mem::replace(&mut live.view.scenario, scenario);
+        let latest = live.view.latest.take();
+        let execution = live.view.execution.take();
+        let pruned = live.publish_commit(commit);
+        drop(live);
+        drop((prior, latest, execution, pruned));
+        Ok(())
     }
 
     /// Open an immutable execution against the current graph and input state.
@@ -387,17 +484,20 @@ impl<C, M> LiveHistory<C, M> {
         settings: ExecutionSettings,
         force_full: bool,
     ) -> Result<PendingRun<C, M>> {
-        let (structure, graph, scenario, cache, serial) = {
+        let (structure, graph, scenario, serial) = {
             let mut live = self.lock();
             live.next_run = live.next_run.checked_add(1).expect("run counter exhausted");
-            let cache = (!force_full).then(|| live.cache.clone());
             (
                 live.view.structure,
                 live.view.graph.clone(),
                 live.view.scenario.clone(),
-                cache,
                 live.next_run,
             )
+        };
+        let cache = if force_full {
+            None
+        } else {
+            self.engine.capture_cache(scenario.lineage())?
         };
         let scenario_revision = scenario.revision();
         let mut prepared = Prepared::new(graph, scenario, request, settings, cache)?;
@@ -445,15 +545,6 @@ impl<C, M> LiveHistory<C, M> {
             migrate,
             |_| Ok(()),
         )?;
-        if let Some(id) = plan.change.nodes.added.iter().find(|id| {
-            graph.description().nodes[*id].input.is_some()
-                && !plan.scenario.values().contains_key(*id)
-        }) {
-            return Err(crate::state(format!(
-                "missing required input {} in candidate structure",
-                graph.description().nodes[id].path
-            )));
-        }
         let structure = occurrence();
         let invalidated = Arc::new(plan.invalidated);
         let commit = Arc::new(Commit {
@@ -471,17 +562,22 @@ impl<C, M> LiveHistory<C, M> {
         });
         let mut live = self.lock();
         check_view(&live.view, &initial)?;
-        live.view = View {
-            configuration: Arc::new(config),
-            model: Arc::new(model),
-            graph,
-            structure,
-            scenario: plan.scenario,
-            latest: None,
-            execution: None,
-        };
+        let previous = std::mem::replace(
+            &mut live.view,
+            View {
+                configuration: Arc::new(config),
+                model: Arc::new(model),
+                graph,
+                structure,
+                scenario: plan.scenario,
+                latest: None,
+                execution: None,
+            },
+        );
         live.retired = plan.retired;
-        live.publish_commit(commit.clone());
+        let pruned = live.publish_commit(commit.clone());
+        drop(live);
+        drop((previous, pruned));
         Ok(commit)
     }
 }
@@ -515,7 +611,6 @@ impl<C: Clone, M> LiveHistory<C, M> {
 /// A staged input-value edit.
 pub struct LiveTransaction {
     scenario: InputState,
-    revision: Uuid,
     changed: BTreeSet<NodeId>,
 }
 
@@ -525,13 +620,25 @@ impl LiveTransaction {
     }
 
     pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
-        let id = self.scenario.apply(input, Some(value), self.revision)?;
+        let id = self
+            .scenario
+            .stage(input, InputEdit::Set(value), self.scenario.revision())?;
         self.changed.insert(id);
         Ok(())
     }
 
     pub fn reset<T: Value>(&mut self, input: Input<T>) -> Result<()> {
-        let id = self.scenario.apply(input, None, self.revision)?;
+        let id = self
+            .scenario
+            .stage(input, InputEdit::Reset, self.scenario.revision())?;
+        self.changed.insert(id);
+        Ok(())
+    }
+
+    pub fn clear<T: Value>(&mut self, input: Input<T>) -> Result<()> {
+        let id = self
+            .scenario
+            .stage(input, InputEdit::Clear, self.scenario.revision())?;
         self.changed.insert(id);
         Ok(())
     }
@@ -556,18 +663,32 @@ pub struct CompletedRun {
 impl<C, M> PendingRun<C, M> {
     pub fn execute(self) -> CompletedRun {
         let (mut execution, computed) = self.prepared.execute();
+        self.engine
+            .engine
+            .store_cache(
+                execution
+                    .snapshot()
+                    .lineage
+                    .expect("current executions carry a lineage"),
+                computed,
+            )
+            .expect("engine cache lock poisoned");
         let mut live = self.engine.lock();
         let current =
             live.view.structure == self.structure && live.view.scenario.revision() == self.scenario;
         let published = current && self.serial > live.published_run;
         execution.set_publication(published);
         let snapshot = execution.snapshot_arc();
-        live.snapshots.push(snapshot.clone());
-        if published {
+        live.snapshots.push_back(snapshot.clone());
+        let pruned = if live.snapshots.len() > live.retention.executions {
+            live.snapshots.pop_front()
+        } else {
+            None
+        };
+        let previous = if published {
             live.published_run = self.serial;
-            Arc::make_mut(&mut live.cache).extend(computed);
-            live.view.latest = Some(snapshot.clone());
-            live.view.execution = Some(Arc::new(execution.clone()));
+            let latest = live.view.latest.replace(snapshot.clone());
+            let execution = live.view.execution.replace(Arc::new(execution.clone()));
             live.notify(Event {
                 structure: self.structure,
                 graph: snapshot.graph.revision.clone(),
@@ -575,7 +696,12 @@ impl<C, M> PendingRun<C, M> {
                 invalidated: Arc::new(BTreeSet::new()),
                 kind: EventKind::RunPublished(snapshot.clone()),
             });
-        }
+            Some((latest, execution))
+        } else {
+            None
+        };
+        drop(live);
+        drop((previous, pruned));
         CompletedRun {
             execution,
             snapshot,
@@ -587,12 +713,12 @@ impl<C, M> PendingRun<C, M> {
 impl<C, M> Live<C, M> {
     fn notify(&mut self, event: Event) {
         self.subscribers
-            .retain(|subscriber| subscriber.send(event.clone()).is_ok());
+            .retain(|subscriber| subscriber.try_send(event.clone()).is_ok());
     }
 
-    fn publish_commit(&mut self, commit: Arc<Commit>) {
-        self.commits.push(commit.clone());
-        self.revisions.push(self.view.retained_revision());
+    fn publish_commit(&mut self, commit: Arc<Commit>) -> Option<Revision<C>> {
+        self.commits.push_back(commit.clone());
+        self.revisions.push_back(self.view.retained_revision());
         self.notify(Event {
             structure: commit.structure,
             graph: commit.graph.clone(),
@@ -600,6 +726,11 @@ impl<C, M> Live<C, M> {
             invalidated: commit.invalidated.clone(),
             kind: EventKind::Edited(commit),
         });
+        if self.commits.len() > self.retention.commits {
+            self.commits.pop_front();
+            return self.revisions.pop_front();
+        }
+        None
     }
 }
 

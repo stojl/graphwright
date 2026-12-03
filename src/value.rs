@@ -187,7 +187,7 @@ impl Registry {
     pub fn register<T: Value + Serialize + DeserializeOwned>(&mut self, schema: &str) {
         self.insert::<T>(
             schema,
-            |value| Ok(serde_json::to_value(value)?),
+            |value| Ok(crate::persistence::checked_json::encode(value)?),
             |value| Ok(serde_json::from_value(value.clone())?),
         );
     }

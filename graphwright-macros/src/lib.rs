@@ -1,6 +1,6 @@
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{
     Attribute, Error, Expr, Ident, LitStr, Member, Pat, Path, Result, Token, Type, Visibility,
@@ -430,6 +430,17 @@ fn internal(name: &str) -> Ident {
     Ident::new(name, Span::mixed_site())
 }
 
+fn private_field(base: &str, items: &[Item]) -> Ident {
+    let mut name = base.to_owned();
+    while items
+        .iter()
+        .any(|item| readable(&item.name).value() == name)
+    {
+        name.push('_');
+    }
+    internal(&name)
+}
+
 #[derive(Default)]
 struct Phases {
     structs: Vec<Tokens>,
@@ -479,6 +490,8 @@ fn expand(definition: Definition) -> Result<Tokens> {
     let interface = internal("__gw_interface");
     let incoming_args = internal("__gw_bindings");
     let defaults = internal("__gw_defaults");
+    let module_id = private_field("__gw_id", &items);
+    let incoming = private_field("__gw_incoming", &items);
     let root_key = key.unwrap_or_else(|| readable(&name));
     let name_string = readable(&name);
     let mut generator = Generator {
@@ -519,6 +532,8 @@ fn expand(definition: Definition) -> Result<Tokens> {
             let slot = generator.phases.slot();
             let index = syn::Index::from(incoming_slots.len());
             let text = readable(name);
+            let source =
+                quote_spanned!(name.span()=> ::core::file!(), ::core::line!(), ::core::column!());
             let passed = generator.phases.slot();
             incoming_names.insert(
                 text.value(),
@@ -538,11 +553,11 @@ fn expand(definition: Definition) -> Result<Tokens> {
             binding_values.push(quote!(#name.into()));
             config_pattern.push(quote!(()));
             binding_pattern.push(quote!(#passed));
-            generator
-                .phases
-                .declare
-                .push(quote!(let #slot = #builder.incoming::<#ty>(&#scope, #text)?;));
-            bind_statements.push(quote!(#builder.bind(#interface.__gw_incoming.#index, #passed)?;));
+            generator.phases.declare.push(quote! {
+                let #slot = #builder.incoming::<#ty>(&#scope, #text)?;
+                #builder.__source_location(#slot, #source)?;
+            });
+            bind_statements.push(quote!(#builder.bind(#interface.#incoming.#index, #passed)?;));
         }
     }
 
@@ -593,28 +608,31 @@ fn expand(definition: Definition) -> Result<Tokens> {
     Ok(quote! {
         #(#structs)*
         #visibility struct #name {
-            __gw_id: #gw::ModuleId,
-            __gw_incoming: (#(#incoming_types,)*),
+            #module_id: #gw::ModuleId,
+            #incoming: (#(#incoming_types,)*),
             #(#fields,)*
         }
         #root_definition
 
         impl #name {
-            pub fn module_id(&self) -> &#gw::ModuleId { &self.__gw_id }
+            pub fn module_id(&self) -> &#gw::ModuleId { &self.#module_id }
 
             pub fn build(#builder: &mut #gw::GraphBuilder, #(#build_params),*) -> #gw::Result<Self> {
-                #builder.__default_build_version(concat!(env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION")));
+                #builder.__default_build_version(::core::concat!(::core::env!("CARGO_PKG_NAME"), "@", ::core::env!("CARGO_PKG_VERSION")));
+                if let ::core::option::Option::Some(identity) = ::core::option_env!("GRAPHWRIGHT_BUILD_IDENTITY") {
+                    #builder.build_identity(identity)?;
+                }
                 let #scope = #builder.root(#root_key, #name_string, <Self as #gw::ModuleDefinition>::DEFINITION)?;
                 let #interface = <Self as #gw::ModuleDefinition>::declare(#builder, #scope, (#(#config_values,)*))?;
                 <Self as #gw::ModuleDefinition>::bind(#builder, &#interface, (#(#binding_values,)*))?;
-                Ok(#interface)
+                ::core::result::Result::Ok(#interface)
             }
         }
 
         impl #gw::ModuleDefinition for #name {
             type Construction = (#(#config_types,)*);
             type Bindings = (#(#binding_types,)*);
-            const DEFINITION: &'static str = concat!(module_path!(), "::", #root_key);
+            const DEFINITION: &'static str = ::core::concat!(::core::module_path!(), "::", #root_key);
 
             #[allow(unused_variables)]
             fn declare(
@@ -629,9 +647,9 @@ fn expand(definition: Definition) -> Result<Tokens> {
                 #(#declare)*
                 #(#wire)*
                 #(#finish)*
-                Ok(Self {
-                    __gw_id: #scope.module_id().clone(),
-                    __gw_incoming: (#(#incoming_slots,)*),
+                ::core::result::Result::Ok(Self {
+                    #module_id: #scope.module_id().clone(),
+                    #incoming: (#(#incoming_slots,)*),
                     #(#field_values,)*
                 })
             }
@@ -643,7 +661,7 @@ fn expand(definition: Definition) -> Result<Tokens> {
             ) -> #gw::Result<()> {
                 let (#(#binding_pattern,)*) = #incoming_args;
                 #(#bind_statements)*
-                Ok(())
+                ::core::result::Result::Ok(())
             }
         }
     })
@@ -654,12 +672,6 @@ impl Generator {
         let mut locals = Names::new();
         for item in items {
             let text = readable(&item.name).value();
-            if text == "__gw_id" || text == "__gw_incoming" {
-                return Err(Error::new(
-                    item.name.span(),
-                    "name is reserved by the module interface",
-                ));
-            }
             if locals.contains_key(&text) {
                 return Err(Error::new(item.name.span(), "duplicate module member"));
             }
@@ -726,24 +738,31 @@ impl Generator {
         let builder = self.builder.clone();
         let active = &self.active;
         let name = readable(&item.name);
+        let source =
+            quote_spanned!(item.name.span()=> ::core::file!(), ::core::line!(), ::core::column!());
         let key = item.key.as_ref().unwrap_or(&name);
         let member_name = &names[&name.value()];
         let slot = &member_name.slot;
         match &item.kind {
             Kind::Input { ty, default } => {
-                let default = default
-                    .as_ref()
-                    .map_or_else(|| quote!(None), |expr| quote!(Some(#expr)));
+                let default = default.as_ref().map_or_else(
+                    || quote!(::core::option::Option::None),
+                    |expr| quote!(::core::option::Option::Some(#expr)),
+                );
                 let options = options(item, &gw, quote!("input@1"), quote!(false), true)?;
                 self.phases.declare.push(quote! {
                     let #slot = #builder.input::<#ty>(&#scope, #key, #name, #default, #options)?;
+                    #builder.__source_location(#slot, #source)?;
                 });
                 Ok(quote!(#gw::Input<#ty>))
             }
             Kind::Constant { ty, value } => {
                 let options = options(item, &gw, quote!("constant@1"), quote!(false), false)?;
+                let annotations = annotations(item, &builder, slot, false)?;
                 self.phases.declare.push(quote! {
                     let #slot = #builder.constant::<#ty>(&#scope, #key, #name, #value, #options)?;
+                    #builder.__source_location(#slot, #source)?;
+                    #annotations
                 });
                 Ok(quote!(#gw::Node<#ty>))
             }
@@ -753,6 +772,7 @@ impl Generator {
                 let target = target.render(names, &gw, &mut self.phases)?;
                 self.phases.declare.push(quote! {
                     let #slot = #builder.alias::<#ty>(&#scope, #key, #name, #public)?;
+                    #builder.__source_location(#slot, #source)?;
                 });
                 self.phases
                     .wire
@@ -785,16 +805,19 @@ impl Generator {
                 } else {
                     quote!(false)
                 };
-                let implementation = quote!(concat!(
-                    module_path!(),
+                let implementation = quote!(::core::concat!(
+                    ::core::module_path!(),
                     "::",
-                    stringify!(#function),
+                    ::core::stringify!(#function),
                     "@",
-                    env!("CARGO_PKG_VERSION")
+                    ::core::env!("CARGO_PKG_VERSION")
                 ));
                 let options = options(item, &gw, implementation, output, false)?;
+                let annotations = annotations(item, &builder, slot, false)?;
                 self.phases.declare.push(quote! {
                     let #slot = #builder.reserve::<#ty>(&#scope, #key, #name, #options)?;
+                    #builder.__source_location(#slot, #source)?;
+                    #annotations
                 });
                 let define = if *fallible {
                     quote!(try_define)
@@ -822,17 +845,20 @@ impl Generator {
                 } else {
                     quote!(false)
                 };
-                let implementation = quote!(concat!(
-                    module_path!(),
+                let implementation = quote!(::core::concat!(
+                    ::core::module_path!(),
                     "::match ",
-                    stringify!(#(#patterns),*)
+                    ::core::stringify!(#(#patterns),*)
                 ));
                 let options = options(item, &gw, implementation, output, false)?;
+                let annotations = annotations(item, &builder, slot, false)?;
                 self.phases.declare.push(quote! {
                     let #slot = #builder.reserve::<#ty>(&#scope, #key, #name, #options)?;
+                    #builder.__source_location(#slot, #source)?;
+                    #annotations
                 });
                 self.phases.wire.push(quote! {
-                    #builder.define_conditional(
+                    #builder.define_inspectable_conditional(
                         #slot,
                         #selector,
                         [#(::core::convert::Into::<#gw::Node<#ty>>::into(#alternatives)),*],
@@ -842,11 +868,13 @@ impl Generator {
                 Ok(quote!(#gw::Node<#ty>))
             }
             Kind::Inline(items) => {
-                check_no_options(item)?;
                 let inline_type = format_ident!("{owner_type}__{}", name.value());
+                let module_id = private_field("__gw_id", items);
                 let child = self.phases.slot();
+                let annotations = annotations(item, &builder, &child, true)?;
                 self.phases.declare.push(quote! {
                     let #child = #builder.module(&#scope, #key, #name, "inline@1")?;
+                    #annotations
                 });
                 let (fields, values) = self.scope(
                     &inline_type,
@@ -860,21 +888,21 @@ impl Generator {
                 self.phases.structs.push(quote! {
                     #[allow(non_camel_case_types)]
                     #visibility struct #inline_type {
-                        __gw_id: #gw::ModuleId,
+                        #module_id: #gw::ModuleId,
                         #(#fields,)*
                     }
                     impl #inline_type {
-                        pub fn module_id(&self) -> &#gw::ModuleId { &self.__gw_id }
+                        pub fn module_id(&self) -> &#gw::ModuleId { &self.#module_id }
                     }
                 });
                 self.phases.finish.push(quote! {
-                    let #slot = #inline_type { __gw_id: #child.module_id().clone(), #(#values,)* };
+                    let #slot = #inline_type { #module_id: #child.module_id().clone(), #(#values,)* };
                 });
                 Ok(quote!(#inline_type))
             }
             Kind::Instance(instance) => {
-                check_no_options(item)?;
                 let child = self.phases.slot();
+                let annotations = annotations(item, &builder, &child, true)?;
                 let ty = &instance.ty;
                 let InstanceArgs {
                     config,
@@ -885,6 +913,7 @@ impl Generator {
                 self.phases.declare.push(quote! {
                     #(#captures)*
                     let #child = #builder.module(&#scope, #key, #name, <#ty as #gw::ModuleDefinition>::DEFINITION)?;
+                    #annotations
                     let #slot = <#ty as #gw::ModuleDefinition>::declare(#builder, #child, (#(#config,)*))?;
                 });
                 self.phases
@@ -898,8 +927,8 @@ impl Generator {
                 key: member_key,
                 instance,
             } => {
-                check_no_options(item)?;
                 let collection = self.phases.slot();
+                let annotations = annotations(item, &builder, &collection, true)?;
                 let child = self.phases.slot();
                 let key_slot = self.phases.slot();
                 let member = self.phases.slot();
@@ -931,6 +960,7 @@ impl Generator {
                 };
                 self.phases.declare.push(quote! {
                     let #collection = #builder.collection(&#scope, #key, #name)?;
+                    #annotations
                     let mut #declared = ::std::vec::Vec::new();
                     #before_loop
                     for #pattern in #values {
@@ -958,10 +988,34 @@ fn check_no_options(item: &Item) -> Result<()> {
     if let Some((name, _)) = item.options.first() {
         return Err(Error::new(
             name.span(),
-            "graph options apply to inputs and nodes",
+            "graph options apply to inputs, canonical nodes and modules",
         ));
     }
     Ok(())
+}
+
+fn annotations(item: &Item, builder: &Ident, target: &Ident, module: bool) -> Result<Tokens> {
+    let mut fields = BTreeMap::new();
+    for (field, expr) in &item.options {
+        let name = field.to_string();
+        if matches!(name.as_str(), "label" | "description") {
+            if fields.insert(name, quote!(#expr)).is_some() {
+                return Err(Error::new(field.span(), "duplicate graph option"));
+            }
+        } else if module {
+            return Err(Error::new(field.span(), "unknown module graph option"));
+        }
+    }
+    if fields.is_empty() {
+        return Ok(quote!());
+    }
+    let [label, description] =
+        ["label", "description"].map(|name| fields.remove(name).unwrap_or_else(|| quote!("")));
+    Ok(if module {
+        quote!(#builder.annotate_module(&#target, #label, #description)?;)
+    } else {
+        quote!(#builder.annotate_node(#target, #label, #description)?;)
+    })
 }
 
 fn options(
@@ -986,9 +1040,7 @@ fn options(
                 return Err(Error::new(field.span(), "inputs cannot be marked outputs"));
             }
             key if node.contains_key(key) => *node.get_mut(key).unwrap() = quote!(#expr),
-            key if input && fields.contains_key(key) => {
-                *fields.get_mut(key).unwrap() = quote!(#expr)
-            }
+            key if fields.contains_key(key) => *fields.get_mut(key).unwrap() = quote!(#expr),
             _ => return Err(Error::new(field.span(), "unknown graph option")),
         }
     }

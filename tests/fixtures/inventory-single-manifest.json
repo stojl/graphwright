@@ -1,0 +1,148 @@
+{
+  "format_version": 1,
+  "model_definition": "inventory",
+  "model_schema_version": 1,
+  "configuration_schema": "configuration@1",
+  "topology": {
+    "revision": "347e94af3785abaa23b977f190a568b3672410cf1314ed426095c5cab110541c",
+    "build": "inventory@1",
+    "root": "/m9:inventory",
+    "modules": {
+      "/m9:inventory": {
+        "path": "",
+        "name": "Inventory",
+        "local_key": "inventory",
+        "definition": "inventory",
+        "parent": null,
+        "entries": {
+          "original": {
+            "Module": "/m9:inventory/m8:original"
+          },
+          "spare": {
+            "Input": "/m9:inventory/n5:spare"
+          }
+        },
+        "members": null
+      },
+      "/m9:inventory/m8:original": {
+        "path": "original",
+        "name": "original",
+        "local_key": "original",
+        "definition": "collection@1",
+        "parent": "/m9:inventory",
+        "entries": {
+          "whole": {
+            "Module": "/m9:inventory/m8:original/m5:whole"
+          }
+        },
+        "members": [
+          "/m9:inventory/m8:original/m5:whole"
+        ]
+      },
+      "/m9:inventory/m8:original/m5:whole": {
+        "path": "original.whole",
+        "name": "whole",
+        "local_key": "whole",
+        "definition": "inventory-item",
+        "parent": "/m9:inventory/m8:original",
+        "entries": {
+          "quantity": {
+            "Input": "/m9:inventory/m8:original/m5:whole/n8:quantity"
+          },
+          "twice": {
+            "Computation": "/m9:inventory/m8:original/m5:whole/n5:twice"
+          }
+        },
+        "members": null
+      }
+    },
+    "nodes": {
+      "/m9:inventory/m8:original/m5:whole/n5:twice": {
+        "path": "original.whole.twice",
+        "name": "twice",
+        "local_key": "twice",
+        "module": "/m9:inventory/m8:original/m5:whole",
+        "schema": "i64@1",
+        "rust_type": "i64",
+        "implementation": "twice@1",
+        "callable": "v4_persistence::twice_inventory",
+        "public": true,
+        "output": false,
+        "input": null,
+        "constant": false,
+        "dependencies": [
+          "/m9:inventory/m8:original/m5:whole/n8:quantity"
+        ],
+        "arguments": [
+          {
+            "Scalar": "/m9:inventory/m8:original/m5:whole/n8:quantity"
+          }
+        ],
+        "incoming": [],
+        "fallible": false,
+        "conditional": false
+      },
+      "/m9:inventory/m8:original/m5:whole/n8:quantity": {
+        "path": "original.whole.quantity",
+        "name": "quantity",
+        "local_key": "quantity",
+        "module": "/m9:inventory/m8:original/m5:whole",
+        "schema": "i64@1",
+        "rust_type": "i64",
+        "implementation": "input@1",
+        "callable": null,
+        "public": true,
+        "output": false,
+        "input": {
+          "label": "quantity",
+          "description": "",
+          "has_default": true,
+          "default": 12
+        },
+        "constant": false,
+        "dependencies": [],
+        "arguments": [],
+        "incoming": [],
+        "fallible": false,
+        "conditional": false
+      },
+      "/m9:inventory/n5:spare": {
+        "path": "spare",
+        "name": "spare",
+        "local_key": "spare",
+        "module": "/m9:inventory",
+        "schema": "i64@1",
+        "rust_type": "i64",
+        "implementation": "input@1",
+        "callable": null,
+        "public": true,
+        "output": false,
+        "input": {
+          "label": "spare",
+          "description": "",
+          "has_default": true,
+          "default": 10
+        },
+        "constant": false,
+        "dependencies": [],
+        "arguments": [],
+        "incoming": [],
+        "fallible": false,
+        "conditional": false
+      }
+    },
+    "ports": {},
+    "validations": {
+      "nonempty": []
+    },
+    "validation_rules": {
+      "nonempty": {
+        "id": "/m9:inventory/v8:nonempty",
+        "implementation": "member-count@1",
+        "callable": "v4_persistence::check_inventory_size",
+        "kind": "Structural",
+        "structural_facts": 1
+      }
+    }
+  }
+}

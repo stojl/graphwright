@@ -5,7 +5,7 @@ mod builder;
 mod inspect;
 
 pub use adapter::{Arguments, Dependency, KeyedProjection, Projection};
-pub use builder::GraphBuilder;
+pub use builder::{BuildLimits, GraphBuilder};
 pub use inspect::Inspection;
 
 use crate::{
@@ -45,6 +45,7 @@ macro_rules! id {
 id!(NodeId);
 id!(ModuleId);
 id!(PortId);
+id!(ValidationRuleId);
 id!(GraphRevision);
 
 /// Type-erased identity of a checked typed handle, for heterogeneous requests.
@@ -128,6 +129,7 @@ pub struct Module {
     id: ModuleId,
     root: bool,
     path: String,
+    depth: usize,
 }
 impl Module {
     pub fn module_id(&self) -> &ModuleId {
@@ -326,12 +328,21 @@ fn decode_ordered_members<'de, D: serde::Deserializer<'de>>(
 pub struct NodeDescription {
     pub path: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     pub local_key: String,
     pub module: ModuleId,
     pub schema: Option<String>,
     pub rust_type: String,
     pub implementation: String,
     pub callable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
+    /// Binding is conservatively scoped to this in-memory compilation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_binding: bool,
     pub public: bool,
     pub output: bool,
     pub input: Option<InputDescription>,
@@ -343,6 +354,8 @@ pub struct NodeDescription {
         with = "crate::persistence::optional_json"
     )]
     pub constant_value: Option<Json>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_encoding_error: Option<String>,
     pub dependencies: Vec<NodeId>,
     pub arguments: Vec<Argument>,
     pub incoming: Vec<PortId>,
@@ -370,6 +383,10 @@ pub enum Entry {
 pub struct ModuleDescription {
     pub path: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     pub local_key: String,
     pub definition: String,
     #[serde(
@@ -414,19 +431,118 @@ pub struct PortDescription {
 pub struct Description {
     pub revision: GraphRevision,
     pub build: String,
+    /// Application-provided identity covering the relevant transitive build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_identity: Option<String>,
     pub root: ModuleId,
     pub modules: BTreeMap<ModuleId, ModuleDescription>,
     pub nodes: BTreeMap<NodeId, NodeDescription>,
     pub ports: BTreeMap<PortId, PortDescription>,
     #[serde(default)]
     pub validations: BTreeMap<String, Vec<Argument>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub validation_rules: BTreeMap<String, ValidationRule>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValidationKind {
+    RequirePresent,
+    AbsenceAware,
+    Structural,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ValidationRule {
+    pub id: ValidationRuleId,
+    pub implementation: String,
+    pub callable: String,
+    pub kind: ValidationKind,
+    pub structural_facts: Option<Json>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BuildCompatibility {
+    Same,
+    Changed,
+    #[default]
+    Unverified,
+}
+
+impl BuildCompatibility {
+    pub(crate) fn compare(
+        a_label: &str,
+        a_identity: Option<&str>,
+        b_label: &str,
+        b_identity: Option<&str>,
+    ) -> Self {
+        match (a_identity, b_identity) {
+            (Some(a), Some(b)) if a == b => Self::Same,
+            (Some(_), Some(_)) => Self::Changed,
+            _ if a_label != b_label => Self::Changed,
+            _ => Self::Unverified,
+        }
+    }
 }
 
 impl Description {
+    pub(crate) fn compatible_node(&self, previous: &Self, id: &NodeId) -> bool {
+        let Some((old, new)) = previous.nodes.get(id).zip(self.nodes.get(id)) else {
+            return false;
+        };
+        if old.module != new.module
+            || old.schema != new.schema
+            || (old.schema.is_none() && old.rust_type != new.rust_type)
+            || old.input.is_some() != new.input.is_some()
+            || old.constant != new.constant
+        {
+            return false;
+        }
+        let mut current = Some(&new.module);
+        let mut seen = BTreeSet::new();
+        while let Some(module) = current {
+            if !seen.insert(module) {
+                return false;
+            }
+            let Some((old, new)) = previous.modules.get(module).zip(self.modules.get(module))
+            else {
+                return false;
+            };
+            if old.definition != new.definition
+                || old.schema_version != new.schema_version
+                || old.parent != new.parent
+                || old.members.is_some() != new.members.is_some()
+            {
+                return false;
+            }
+            current = new.parent.as_ref();
+        }
+        true
+    }
+
     pub(crate) fn fingerprint(&mut self) -> Result<GraphRevision> {
         // The serialized description also carries annotations for inspection.
         // Leave those out of the content hashed for graph matching.
         let revision = std::mem::take(&mut self.revision.0);
+        let module_annotations: Vec<_> = self
+            .modules
+            .values_mut()
+            .map(|module| {
+                (
+                    std::mem::take(&mut module.label),
+                    std::mem::take(&mut module.description),
+                )
+            })
+            .collect();
+        let node_annotations: Vec<_> = self
+            .nodes
+            .values_mut()
+            .map(|node| {
+                (
+                    std::mem::take(&mut node.label),
+                    std::mem::take(&mut node.description),
+                )
+            })
+            .collect();
         let annotations: Vec<_> = self
             .nodes
             .values_mut()
@@ -440,6 +556,14 @@ impl Description {
             .collect();
         let encoded = serde_json::to_vec(self);
         self.revision.0 = revision;
+        for (module, (label, description)) in self.modules.values_mut().zip(module_annotations) {
+            module.label = label;
+            module.description = description;
+        }
+        for (node, (label, description)) in self.nodes.values_mut().zip(node_annotations) {
+            node.label = label;
+            node.description = description;
+        }
         for (input, (label, description)) in self
             .nodes
             .values_mut()
@@ -530,16 +654,26 @@ type BranchSelector = dyn Fn(&Erased) -> Result<usize> + Send + Sync;
 #[derive(Clone)]
 pub(crate) enum Computation {
     Apply(Arc<Operation>),
-    Conditional(Arc<BranchSelector>),
+    Conditional {
+        select: Arc<BranchSelector>,
+        inspectable: bool,
+    },
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum CallableBinding {
+    Static(TypeId),
+    Declared(TypeId, String),
+    Local(TypeId, GraphRevisionId),
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct OperationSignature {
     build: String,
-    module_definition: String,
-    module_schema_version: u32,
+    build_identity: Option<String>,
+    module_contract: Vec<(String, u32)>,
     implementation: String,
-    callable: Option<TypeId>,
+    callable: CallableBinding,
     output_type: TypeId,
     output_schema: Option<String>,
     configuration: Option<String>,
@@ -551,16 +685,24 @@ pub(crate) struct OperationSignature {
 impl OperationSignature {
     fn new(
         build: &str,
-        module: &ModuleDescription,
+        build_identity: Option<&str>,
+        modules: &BTreeMap<ModuleId, ModuleDescription>,
         node: &NodeDescription,
-        callable: Option<TypeId>,
+        callable: CallableBinding,
         output_type: TypeId,
         configuration: Option<String>,
     ) -> Self {
+        let mut current = Some(&node.module);
+        let mut module_contract = Vec::new();
+        while let Some(id) = current {
+            let module = &modules[id];
+            module_contract.push((module.definition.clone(), module.schema_version));
+            current = module.parent.as_ref();
+        }
         Self {
             build: build.into(),
-            module_definition: module.definition.clone(),
-            module_schema_version: module.schema_version,
+            build_identity: build_identity.map(str::to_owned),
+            module_contract,
             implementation: node.implementation.clone(),
             callable,
             output_type,
@@ -574,8 +716,8 @@ impl OperationSignature {
 
     pub(crate) fn same_implementation(&self, candidate: &Self) -> bool {
         self.build == candidate.build
-            && self.module_definition == candidate.module_definition
-            && self.module_schema_version == candidate.module_schema_version
+            && self.build_identity == candidate.build_identity
+            && self.module_contract == candidate.module_contract
             && self.implementation == candidate.implementation
             && self.callable == candidate.callable
             && self.configuration == candidate.configuration
@@ -596,8 +738,35 @@ pub(crate) struct CompiledNode {
 
 pub(crate) struct CandidateValidator {
     pub path: String,
+    pub id: ValidationRuleId,
     pub dependencies: Vec<NodeId>,
-    pub operation: Arc<Operation>,
+    pub operation: ValidatorOperation,
+}
+
+type OptionalValidator = dyn Fn(&CandidateSources<'_>) -> Result<()> + Send + Sync;
+
+pub(crate) enum ValidatorOperation {
+    Present(Arc<Operation>),
+    Optional(Box<OptionalValidator>),
+}
+
+/// View of the declared sources for an absence-aware validator.
+pub struct CandidateSources<'a> {
+    pub(crate) graph: &'a Graph,
+    pub(crate) dependencies: &'a [NodeId],
+    pub(crate) values: &'a [Option<&'a Erased>],
+}
+
+impl CandidateSources<'_> {
+    pub fn get<T: Value>(&self, node: impl Into<Node<T>>) -> Result<Option<&T>> {
+        let id = self.graph.node_id(node)?;
+        let index = self
+            .dependencies
+            .iter()
+            .position(|dependency| dependency == id)
+            .ok_or_else(|| query(format!("undeclared validation source {id}")))?;
+        self.values[index].map(crate::value::downcast).transpose()
+    }
 }
 
 #[derive(Clone)]
@@ -669,18 +838,27 @@ impl Graph {
     }
 
     pub(crate) fn target_id(&self, Target(slot, expected): Target) -> Result<&NodeId> {
+        if slot.owner != self.0.owner {
+            return Err(crate::Error::ForeignHandle {
+                expected: self.0.owner,
+                actual: slot.owner,
+            });
+        }
         let id = self
             .0
             .by_slot
             .get(slot.index)
-            .filter(|_| slot.owner == self.0.owner)
-            .ok_or_else(|| query("handle belongs to another graph"))?;
+            .ok_or_else(|| query("invalid graph handle slot"))?;
         if self.compiled(id).type_id != expected {
-            return Err(query("incompatible handle schema"));
+            return Err(crate::Error::IncompatibleHandle {
+                path: self.description().nodes[id].path.clone(),
+            });
         }
         Ok(id)
     }
 
+    /// Resolve a relative ID inside this graph, with a Rust type check. Use
+    /// [Self::refresh] when the ID came from another graph revision.
     pub fn rebind<T: Value>(&self, id: &NodeId) -> Result<Node<T>> {
         let &index = self
             .0
@@ -688,10 +866,9 @@ impl Graph {
             .get(id)
             .ok_or_else(|| query(format!("unknown node {id}")))?;
         if self.compiled(id).type_id != TypeId::of::<T>() {
-            return Err(query(format!(
-                "incompatible schema for {}",
-                self.description().nodes[id].path
-            )));
+            return Err(crate::Error::IncompatibleHandle {
+                path: self.description().nodes[id].path.clone(),
+            });
         }
         Ok(Node::new(Slot {
             owner: self.0.owner,
@@ -702,31 +879,34 @@ impl Graph {
     pub fn rebind_input<T: Value>(&self, id: &NodeId) -> Result<Input<T>> {
         let node = self.rebind(id)?;
         if self.description().nodes[id].input.is_none() {
-            return Err(query(format!(
-                "{} is not an input",
-                self.description().nodes[id].path
-            )));
+            return Err(crate::Error::ReadOnlyHandle {
+                path: self.description().nodes[id].path.clone(),
+            });
         }
         Ok(Input(node))
     }
 
-    /// Rebind using a previous graph's handle and persistent schema.
+    /// Rebind using a previous graph's handle and declared schemas. At a
+    /// scenario boundary, use `Scenario::refresh` to also check lineage.
     pub fn refresh<T: Value>(&self, previous: &Graph, node: impl Into<Node<T>>) -> Result<Node<T>> {
         let id = previous.node_id(node)?;
-        let descriptor = &previous.description().nodes[id];
         let refreshed = self.rebind(id)?;
-        let next = &self.description().nodes[id];
-        if next.schema != descriptor.schema
-            || next.input.is_some() != descriptor.input.is_some()
-            || next.constant != descriptor.constant
-        {
-            return Err(query(format!("incompatible schema for {}", next.path)));
+        if !self.compatible_node(previous, id) {
+            return Err(crate::Error::IncompatibleHandle {
+                path: self.description().nodes[id].path.clone(),
+            });
         }
         Ok(refreshed)
     }
 
     pub fn refresh_input<T: Value>(&self, previous: &Graph, input: Input<T>) -> Result<Input<T>> {
         Ok(Input(self.refresh(previous, input)?))
+    }
+
+    pub(crate) fn compatible_node(&self, previous: &Graph, id: &NodeId) -> bool {
+        self.description()
+            .compatible_node(previous.description(), id)
+            && previous.compiled(id).type_id == self.compiled(id).type_id
     }
 
     pub(crate) fn description_arc(&self) -> Arc<Description> {
@@ -776,4 +956,23 @@ impl Graph {
         }
         Ok(required)
     }
+}
+
+pub(crate) fn same_bindings(a: &Description, b: &Description, ports: &[PortId]) -> bool {
+    let mut pending: Vec<_> = ports.iter().collect();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if seen.insert(id) {
+            let Some((a, b)) = a.ports.get(id).zip(b.ports.get(id)) else {
+                return false;
+            };
+            if a.binding != b.binding || a.schema != b.schema || a.rust_type != b.rust_type {
+                return false;
+            }
+            if let Binding::Port(next) = &a.binding {
+                pending.push(next);
+            }
+        }
+    }
+    true
 }

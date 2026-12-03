@@ -2,8 +2,8 @@ use graphwright::{
     Engine, GraphBuilder, Input, ModelDefinition, Node, Result, Value,
     graph::{InputOptions, NodeOptions},
     persistence::{
-        ExternalArtifact, InputRecordState, MigrationRegistry, ScenarioArtifact, read_json,
-        write_json, write_json_atomic,
+        ExternalArtifact, InputRecord, InputRecordState, MigrationRegistry, ScenarioArtifact,
+        read_json, write_json, write_json_atomic,
     },
 };
 
@@ -468,5 +468,326 @@ fn encoding_limits_do_not_prevent_typed_execution_or_cache_reuse() -> Result<()>
         graphwright::engine::Outcome::Reused
     );
     assert!(engine.save(&scenario).is_err());
+    Ok(())
+}
+
+#[test]
+fn explicit_wire_compatibility_is_distinct_from_transforming_input_values() -> Result<()> {
+    let engine = Engine::new();
+    let state = engine.create::<DollarAccounts>(())?;
+    let saved = engine.save(&state)?;
+    let id = state.graph().node_id(state.model().left)?.clone();
+    let right = state.graph().node_id(state.model().right)?.clone();
+    let mut registry = MigrationRegistry::default();
+    let target = engine.create::<MemberAccounts<1, 100>>(())?;
+    for id in [&id, &right] {
+        let old = saved.inputs.iter().find(|input| &input.id == id).unwrap();
+        let new = target.graph().description().nodes[id]
+            .schema
+            .as_deref()
+            .unwrap();
+        registry.approve_value_schema(&saved.model_definition, id.clone(), &old.schema, new)?;
+    }
+    assert!(engine.restore::<MemberAccounts<1, 100>>(&saved).is_err());
+    let upgrade = engine.upgrade::<MemberAccounts<1, 100>>(&saved, &registry)?;
+    assert_eq!(
+        upgrade.report.approved_compatible,
+        [id.clone(), right].into()
+    );
+    assert!(upgrade.report.transformed.is_empty());
+    let restored = engine.restore::<MemberAccounts<1, 100>>(&upgrade.scenario)?;
+    assert_eq!(
+        restored.get(restored.model().left)?.0,
+        state.get(state.model().left)?.0
+    );
+    let mut invalid = saved.clone();
+    invalid
+        .inputs
+        .iter_mut()
+        .find(|input| input.id == id)
+        .unwrap()
+        .state = InputRecordState::Present((-1).into());
+    assert!(matches!(
+        engine.upgrade::<MemberAccounts<1, 100>>(&invalid, &registry),
+        Err(graphwright::Error::Serialization(_))
+    ));
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Inventory<const VERSION: u32>;
+
+impl<const VERSION: u32> ModelDefinition for Inventory<VERSION> {
+    type Config = (String, Vec<String>);
+    const SCHEMA_VERSION: u32 = VERSION;
+
+    fn build(builder: &mut GraphBuilder, (parent, members): Self::Config) -> Result<Self> {
+        let root = builder.root("inventory", "Inventory", "inventory")?;
+        builder.build_version("inventory@1");
+        builder.input(
+            &root,
+            "spare",
+            "spare",
+            Some(10_i64),
+            InputOptions::default(),
+        )?;
+        if VERSION == 3 {
+            builder.input::<i64>(&root, "required", "required", None, InputOptions::default())?;
+        }
+        let container = builder.collection(&root, &parent, &parent)?;
+        builder.validate_structure(
+            &root,
+            "nonempty",
+            "member-count@1",
+            members.len(),
+            check_inventory_size,
+        )?;
+        for member in members {
+            let item = builder.module(&container, &member, &member, "inventory-item")?;
+            let quantity = builder.input(
+                &item,
+                "quantity",
+                "quantity",
+                Some(12_i64),
+                InputOptions::default(),
+            )?;
+            builder.compute(
+                &item,
+                "twice",
+                NodeOptions::new("twice@1"),
+                (quantity,),
+                twice_inventory,
+            )?;
+        }
+        Ok(Self)
+    }
+}
+
+fn twice_inventory(n: &i64) -> i64 {
+    2 * n
+}
+
+fn check_inventory_size(count: &usize) -> Result<()> {
+    (*count > 0)
+        .then_some(())
+        .ok_or_else(|| graphwright::Error::State("inventory must have members".into()))
+}
+
+fn one_inventory() -> (String, Vec<String>) {
+    ("original".into(), vec!["whole".into()])
+}
+
+fn two_inventory() -> (String, Vec<String>) {
+    ("split".into(), vec!["first".into(), "second".into()])
+}
+
+#[test]
+fn explicit_cross_parent_split_and_merge_record_structure_and_original_sources() -> Result<()> {
+    use graphwright::engine::{SourceKind, UpgradePolicy};
+    let engine = Engine::new();
+    let original = engine.create::<Inventory<1>>(one_inventory())?;
+    let expected_split = engine.create::<Inventory<2>>(two_inventory())?;
+    let merged_config = ("merged".to_owned(), vec!["combined".to_owned()]);
+    let expected_merge = engine.create::<Inventory<3>>(merged_config.clone())?;
+    let old = original
+        .graph()
+        .description()
+        .find("original.whole.quantity")
+        .unwrap()
+        .clone();
+    let first = expected_split
+        .graph()
+        .description()
+        .find("split.first.quantity")
+        .unwrap()
+        .clone();
+    let second = expected_split
+        .graph()
+        .description()
+        .find("split.second.quantity")
+        .unwrap()
+        .clone();
+    let merged = expected_merge
+        .graph()
+        .description()
+        .find("merged.combined.quantity")
+        .unwrap()
+        .clone();
+    let required = expected_merge
+        .graph()
+        .description()
+        .find("required")
+        .unwrap()
+        .clone();
+    let source_module = original
+        .graph()
+        .description()
+        .find_module("original.whole")
+        .unwrap()
+        .clone();
+    let split_modules = ["split.first", "split.second"].map(|path| {
+        expected_split
+            .graph()
+            .description()
+            .find_module(path)
+            .unwrap()
+            .clone()
+    });
+    let merged_module = expected_merge
+        .graph()
+        .description()
+        .find_module("merged.combined")
+        .unwrap()
+        .clone();
+    let saved = engine.save(&original)?;
+    let mut registry = MigrationRegistry::default();
+    registry.register("inventory", 1, 2, {
+        let (old, first, second, split_modules) = (
+            old.clone(),
+            first.clone(),
+            second.clone(),
+            split_modules.clone(),
+        );
+        move |draft| {
+            draft.configuration = serde_json::to_value(two_inventory())?;
+            let value = match &draft.input(&old).unwrap().state {
+                InputRecordState::Present(value) => value.as_i64().unwrap(),
+                InputRecordState::Missing => {
+                    return Err(graphwright::Error::State("missing original".into()));
+                }
+            };
+            draft.map_modules(std::slice::from_ref(&source_module), &split_modules)?;
+            draft.transform_inputs(
+                std::slice::from_ref(&old),
+                vec![
+                    InputRecord {
+                        id: first.clone(),
+                        schema: "i64@1".into(),
+                        state: InputRecordState::Present((value / 3).into()),
+                    },
+                    InputRecord {
+                        id: second.clone(),
+                        schema: "i64@1".into(),
+                        state: InputRecordState::Present((value - value / 3).into()),
+                    },
+                ],
+            )
+        }
+    })?;
+    registry.register("inventory", 2, 3, {
+        let (first, second, merged, required) = (
+            first.clone(),
+            second.clone(),
+            merged.clone(),
+            required.clone(),
+        );
+        move |draft| {
+            draft.configuration = serde_json::to_value(&merged_config)?;
+            let sum = [&first, &second]
+                .into_iter()
+                .map(|id| match &draft.input(id).unwrap().state {
+                    InputRecordState::Present(value) => value.as_i64().unwrap(),
+                    InputRecordState::Missing => 0,
+                })
+                .sum::<i64>();
+            draft.map_modules(&split_modules, std::slice::from_ref(&merged_module))?;
+            draft.transform_inputs(
+                &[first.clone(), second.clone()],
+                vec![InputRecord {
+                    id: merged.clone(),
+                    schema: "i64@1".into(),
+                    state: InputRecordState::Present(sum.into()),
+                }],
+            )?;
+            draft.add(InputRecord {
+                id: required.clone(),
+                schema: "i64@1".into(),
+                state: InputRecordState::Missing,
+            })
+        }
+    })?;
+    let split = engine.upgrade::<Inventory<2>>(&saved, &registry)?;
+    assert_eq!(
+        split.report.identities.inputs[&old],
+        [first.clone(), second.clone()].into()
+    );
+    assert_eq!(
+        split.report.topology.as_ref().unwrap().nodes.removed.len(),
+        2
+    );
+    assert_eq!(split.report.topology.as_ref().unwrap().nodes.added.len(), 4);
+    assert!(!split.report.modules.removed.is_empty());
+    assert!(matches!(
+        engine.upgrade_with_policy::<Inventory<3>>(&split.scenario, &registry, UpgradePolicy::RequireComplete),
+        Err(graphwright::Error::MigrationUnresolved { slots }) if slots == [required.clone()]
+    ));
+    let combined = engine.upgrade::<Inventory<3>>(&split.scenario, &registry)?;
+    let direct = engine.upgrade::<Inventory<3>>(&saved, &registry)?;
+    assert_eq!(
+        direct.report.identities.inputs[&old],
+        [merged.clone()].into()
+    );
+    assert_eq!(direct.scenario.inputs, combined.scenario.inputs);
+    assert_eq!(combined.report.unresolved, [required].into());
+    assert_eq!(
+        combined.report.identities.inputs[&first],
+        [merged.clone()].into()
+    );
+    assert_eq!(
+        combined.report.identities.inputs[&second],
+        [merged.clone()].into()
+    );
+    let state = engine.restore::<Inventory<3>>(&combined.scenario)?;
+    let input = state.graph().rebind_input::<i64>(&merged)?;
+    assert_eq!(*state.get(input)?, 12);
+    let run = engine.run_all(&state)?;
+    assert_eq!(run.snapshot().identity_migrations.len(), 2);
+    assert_eq!(run.snapshot().migrations, [(1, 2), (2, 3)]);
+    let provenance = &run.record(input)?.source_history;
+    assert!(
+        provenance
+            .iter()
+            .any(|origin| origin.node == old && origin.kind == SourceKind::Default)
+    );
+    assert_eq!(provenance.last().unwrap().kind, SourceKind::Restore);
+    assert_eq!(engine.save(&original)?.inputs, saved.inputs);
+    Ok(())
+}
+
+#[test]
+fn malformed_artifact_headers_and_inventory_are_rejected() -> Result<()> {
+    let engine = Engine::new();
+    let scenario = engine.create::<Inventory<1>>(one_inventory())?;
+    let original = engine.save(&scenario)?;
+    let mut json = serde_json::to_value(&original)?;
+    json["unexpected"] = true.into();
+    assert!(serde_json::from_value::<ScenarioArtifact>(json).is_err());
+    let mut disagrees = original.clone();
+    disagrees.topology.as_mut().unwrap().nodes.clear();
+    assert!(matches!(
+        engine.restore::<Inventory<1>>(&disagrees),
+        Err(graphwright::Error::State(message)) if message.contains("inventory")
+    ));
+    assert_eq!(engine.save(&scenario)?.inputs, original.inputs);
+    Ok(())
+}
+
+#[test]
+fn configured_inventory_manifests_match_reviewed_matrix() -> Result<()> {
+    let engine = Engine::new();
+    let single = engine.create::<Inventory<1>>(one_inventory())?.manifest();
+    let split = engine.create::<Inventory<2>>(two_inventory())?.manifest();
+    for (manifest, expected) in [
+        (
+            single,
+            include_str!("fixtures/inventory-single-manifest.json"),
+        ),
+        (
+            split,
+            include_str!("fixtures/inventory-split-manifest.json"),
+        ),
+    ] {
+        assert_eq!(manifest, serde_json::from_str(expected)?);
+    }
     Ok(())
 }

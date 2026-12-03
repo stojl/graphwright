@@ -92,10 +92,15 @@ impl Value for Basis {}
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct UsdLiability(f64);
 impl Value for UsdLiability {}
+impl UsdLiability {
+    pub fn as_usd(self) -> f64 {
+        self.0
+    }
+}
 
 impl fmt::Display for UsdLiability {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
+        fmt::Display::fmt(&self.as_usd(), formatter)
     }
 }
 

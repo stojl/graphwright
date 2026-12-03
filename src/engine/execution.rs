@@ -1,5 +1,6 @@
 use super::{
-    ExecutionId, ExternalArtifact, InputState, ModelLineageId, ScenarioId, scenario::InputValue,
+    ExecutionId, ExternalArtifact, IdentityMigration, InputState, ModelLineageId, ModuleUpgrade,
+    ScenarioId, SourceKind, SourceOrigin, scenario::InputValue,
 };
 use crate::identity::occurrence;
 use crate::{
@@ -115,6 +116,10 @@ pub struct NodeRecord {
         with = "crate::persistence::optional_json"
     )]
     pub error_details: Option<Json>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_encoding_error: Option<String>,
+    #[serde(default, skip_serializing_if = "<[SourceOrigin]>::is_empty")]
+    pub source_history: Arc<[SourceOrigin]>,
     pub blocked_by: Vec<NodeId>,
     #[serde(default)]
     pub actual_dependencies: Vec<NodeId>,
@@ -147,6 +152,7 @@ pub struct Snapshot {
     pub graph_revision_id: GraphRevisionId,
     #[serde(default)]
     pub lineage: Option<ModelLineageId>,
+    #[serde(default)]
     pub structure: Option<Uuid>,
     pub scenario: Uuid,
     pub started_at: SystemTime,
@@ -161,6 +167,14 @@ pub struct Snapshot {
     pub pending_validations: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub input_sources: BTreeMap<NodeId, ExternalArtifact>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unavailable_producers: BTreeSet<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migrations: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module_migrations: Vec<ModuleUpgrade>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_migrations: Vec<IdentityMigration>,
     pub records: BTreeMap<NodeId, NodeRecord>,
 }
 
@@ -179,12 +193,62 @@ impl Snapshot {
     pub fn external_producer_ids(&self) -> BTreeSet<Uuid> {
         self.records
             .values()
-            .filter_map(|record| record.provenance.as_ref())
-            .flat_map(|origin| {
-                std::iter::once(origin.execution).chain(origin.dependency_producers.iter().copied())
+            .flat_map(|record| {
+                record
+                    .provenance
+                    .iter()
+                    .flat_map(|origin| {
+                        std::iter::once(origin.execution)
+                            .chain(origin.dependency_producers.iter().copied())
+                    })
+                    .chain(
+                        record
+                            .observations
+                            .iter()
+                            .map(|observation| observation.producer),
+                    )
             })
+            .chain(self.unavailable_producers.iter().copied())
             .filter(|id| *id != self.id)
             .collect()
+    }
+
+    /// One actual dependency path from the blocked node to each original
+    /// failure or missing input, including both endpoints.
+    pub fn blocked_paths(&self, id: &NodeId) -> Result<BTreeMap<NodeId, Vec<NodeId>>> {
+        let record = self
+            .records
+            .get(id)
+            .ok_or_else(|| query(format!("unknown node {id}")))?;
+        let mut paths = BTreeMap::new();
+        let mut parents = BTreeMap::from([(id, None)]);
+        let mut pending = vec![id];
+        while let Some(node) = pending.pop() {
+            if let Some(record) = self.records.get(node) {
+                for dependency in record.actual_dependencies.iter().rev() {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        parents.entry(dependency)
+                    {
+                        entry.insert(Some(node));
+                        pending.push(dependency);
+                    }
+                }
+            }
+        }
+        for root in &record.blocked_by {
+            if !parents.contains_key(root) {
+                continue;
+            }
+            let mut path = vec![root.clone()];
+            let mut next = root;
+            while let Some(parent) = parents[next] {
+                path.push(parent.clone());
+                next = parent;
+            }
+            path.reverse();
+            paths.insert(root.clone(), path);
+        }
+        Ok(paths)
     }
 
     /// Omit encoded values while preserving outcomes and provenance.
@@ -244,7 +308,18 @@ impl Snapshot {
         graph: &Graph,
         module: Option<&ModuleId>,
     ) -> Result<Report> {
-        audit::compare(self, candidate, module, Alignment::Lineage, |id| {
+        self.compare_using_with(candidate, graph, module, Alignment::Lineage)
+    }
+
+    /// Compare saved domain values under an explicit alignment policy.
+    pub fn compare_using_with(
+        &self,
+        candidate: &Self,
+        graph: &Graph,
+        module: Option<&ModuleId>,
+        alignment: Alignment,
+    ) -> Result<Report> {
+        audit::compare(self, candidate, module, alignment, |id| {
             self.compare_encoded(candidate, id, compatible_comparison(graph, candidate, id))
         })
     }
@@ -426,9 +501,11 @@ pub(crate) struct Prepared {
     settings: ExecutionSettings,
     context: Arc<str>,
     pub(super) structure: Option<Uuid>,
-    pub(super) lineage: Option<ModelLineageId>,
     pub(super) retention: Retention,
     pub(super) external_artifacts: Arc<BTreeMap<NodeId, ExternalArtifact>>,
+    pub(super) migrations: Arc<[(u32, u32)]>,
+    pub(super) module_migrations: Arc<[ModuleUpgrade]>,
+    pub(super) identity_migrations: Arc<[IdentityMigration]>,
     cache: Option<Arc<Cache>>,
 }
 
@@ -464,9 +541,11 @@ impl Prepared {
             settings,
             context,
             structure: None,
-            lineage: None,
             retention: Retention::All,
             external_artifacts: Arc::default(),
+            migrations: Arc::default(),
+            module_migrations: Arc::default(),
+            identity_migrations: Arc::default(),
             cache,
         })
     }
@@ -479,7 +558,7 @@ impl Prepared {
                 id: occurrence(),
                 graph: self.graph.description_arc(),
                 graph_revision_id: self.graph.revision_id(),
-                lineage: self.lineage,
+                lineage: Some(self.scenario.lineage()),
                 structure: self.structure,
                 scenario: self.scenario.revision(),
                 started_at: SystemTime::now(),
@@ -488,8 +567,12 @@ impl Prepared {
                 published: None,
                 settings: self.settings,
                 requested: self.targets.clone(),
-                pending_validations: self.scenario.pending_validations().to_vec(),
+                pending_validations: Vec::new(),
                 input_sources: BTreeMap::new(),
+                unavailable_producers: BTreeSet::new(),
+                migrations: self.migrations.to_vec(),
+                module_migrations: self.module_migrations.to_vec(),
+                identity_migrations: self.identity_migrations.to_vec(),
                 records: BTreeMap::new(),
             },
             values: BTreeMap::new(),
@@ -500,6 +583,24 @@ impl Prepared {
 
         for target in &self.targets {
             run.demand(target, &self.graph, &self.scenario, self.cache.as_deref());
+        }
+        run.snapshot.unavailable_producers = run.snapshot.external_producer_ids();
+        let pending = self.scenario.pending_validations();
+        if !pending.is_empty() {
+            let pending: BTreeSet<_> = pending.iter().collect();
+            run.snapshot.pending_validations = self
+                .graph
+                .validations()
+                .iter()
+                .filter(|rule| {
+                    pending.contains(&rule.path)
+                        && rule
+                            .dependencies
+                            .iter()
+                            .any(|id| run.snapshot.records.contains_key(id))
+                })
+                .map(|rule| rule.path.clone())
+                .collect();
         }
         run.snapshot.input_sources = self
             .external_artifacts
@@ -581,6 +682,12 @@ impl Run {
                         self.values.insert(id.clone(), value.clone());
                         NodeRecord {
                             provenance: Some(self.provenance(*version, Vec::new())),
+                            source_history: Arc::from([SourceOrigin {
+                                node: id.clone(),
+                                scenario: None,
+                                value_revision: Some(*version),
+                                kind: SourceKind::Constant(graph.revision_id()),
+                            }]),
                             ..record(Outcome::Constant)
                         }
                     } else if let Some(operation) = &compiled.operation {
@@ -590,7 +697,7 @@ impl Run {
                                 stack.push(Work::Apply(id, None));
                                 stack.extend(nodes.iter().rev().map(Work::Demand));
                             }
-                            Computation::Conditional(_) => {
+                            Computation::Conditional { .. } => {
                                 stack.push(Work::Select(id));
                                 stack.push(Work::Demand(&nodes[0]));
                             }
@@ -608,7 +715,8 @@ impl Run {
                     if let Some(blocked) = self.blocked(dependencies) {
                         (id, blocked)
                     } else {
-                        let Some(Computation::Conditional(select)) = &compiled.operation else {
+                        let Some(Computation::Conditional { select, .. }) = &compiled.operation
+                        else {
                             unreachable!("only conditionals select branches");
                         };
                         match select(&self.values[selector]) {
@@ -688,6 +796,7 @@ impl Run {
         self.values.insert(id.clone(), input.value.clone());
         NodeRecord {
             provenance: Some(self.provenance(input.revision, Vec::new())),
+            source_history: input.history.clone(),
             ..record(Outcome::Input)
         }
     }
@@ -766,7 +875,7 @@ impl Run {
         let instant = Instant::now();
         let result = match graph.compiled(id).operation.as_ref().unwrap() {
             Computation::Apply(operation) => operation(&args),
-            Computation::Conditional(_) => Ok(ComputedValue {
+            Computation::Conditional { .. } => Ok(ComputedValue {
                 value: args[1].clone(),
                 diagnostics: Vec::new(),
             }),
@@ -795,9 +904,15 @@ impl Run {
             }
             Err(error) => {
                 let mut details = None;
+                let mut encoding_error = None;
                 if let Some(diagnostic) = error.diagnostic {
                     if let Some(codec) = graph.codec(diagnostic.as_ref().type_id()) {
-                        details = codec.encode(&diagnostic).ok();
+                        match codec.encode(&diagnostic) {
+                            Ok(encoded) => details = Some(encoded),
+                            Err(error) => encoding_error = Some(error.to_string()),
+                        }
+                    } else {
+                        encoding_error = Some("no registered codec for typed error".into());
                     }
                     self.errors.insert(id.clone(), diagnostic);
                 }
@@ -806,6 +921,7 @@ impl Run {
                     error: Some(error.message),
                     error_type: error.rust_type.map(str::to_owned),
                     error_details: details,
+                    error_encoding_error: encoding_error,
                     actual_dependencies: dependencies.to_vec(),
                     selected_branch,
                     ..record(Outcome::Failed)
@@ -823,6 +939,8 @@ fn record(outcome: Outcome) -> NodeRecord {
         error: None,
         error_type: None,
         error_details: None,
+        error_encoding_error: None,
+        source_history: Arc::default(),
         blocked_by: Vec::new(),
         actual_dependencies: Vec::new(),
         observations: Vec::new(),

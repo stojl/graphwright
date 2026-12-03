@@ -1,6 +1,9 @@
-use super::{Change, Commit, InputChange, InputState, input_changes, scenario::InputValue};
+use super::{
+    Change, Commit, InputChange, InputState, input_changes,
+    scenario::{InputValue, SourceKind},
+};
 use crate::identity::occurrence;
-use crate::{Graph, Input, ModuleId, NodeId, Result, Value, state};
+use crate::{Graph, Input, ModuleId, NodeId, Result, Value, graph::same_bindings, state};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,7 +20,7 @@ pub struct IdChanges<T: Ord> {
 }
 
 impl<T: Ord + Clone> IdChanges<T> {
-    fn between<D: PartialEq>(previous: &BTreeMap<T, D>, next: &BTreeMap<T, D>) -> Self {
+    pub(super) fn between<D: PartialEq>(previous: &BTreeMap<T, D>, next: &BTreeMap<T, D>) -> Self {
         Self {
             retained: next
                 .keys()
@@ -67,12 +70,60 @@ pub struct StructureChange {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(super) struct Retired {
+pub(crate) struct Retired {
     nodes: BTreeSet<NodeId>,
     modules: BTreeSet<ModuleId>,
 }
 
 impl Retired {
+    pub(super) fn restore_active(
+        &mut self,
+        graph: &Graph,
+        nodes: &BTreeSet<NodeId>,
+        modules: &BTreeSet<ModuleId>,
+    ) -> Result<()> {
+        let desc = graph.description();
+        if nodes
+            .iter()
+            .any(|id| !self.nodes.contains(id) || !desc.nodes.contains_key(id))
+            || modules
+                .iter()
+                .any(|id| !self.modules.contains(id) || !desc.modules.contains_key(id))
+        {
+            return Err(state(
+                "restoration must name retired identities in the candidate topology",
+            ));
+        }
+        self.nodes.retain(|id| {
+            !nodes.contains(id) && !modules.iter().any(|module| desc.contains_node(module, id))
+        });
+        self.modules.retain(|id| {
+            !modules
+                .iter()
+                .any(|module| desc.contains_module(module, id))
+        });
+        self.validate(graph)
+    }
+
+    pub(super) fn record_removals(
+        &mut self,
+        graph: &Graph,
+        nodes: impl IntoIterator<Item = NodeId>,
+        modules: impl IntoIterator<Item = ModuleId>,
+    ) {
+        let current = graph.description();
+        self.nodes.extend(
+            nodes
+                .into_iter()
+                .filter(|id| !current.nodes.contains_key(id)),
+        );
+        self.modules.extend(
+            modules
+                .into_iter()
+                .filter(|id| !current.modules.contains_key(id)),
+        );
+    }
+
     pub(super) fn validate(&self, graph: &Graph) -> Result<()> {
         let desc = graph.description();
         if self.nodes.iter().any(|id| desc.nodes.contains_key(id))
@@ -108,6 +159,7 @@ pub struct Migration<'a> {
     previous_graph: &'a Graph,
     previous: &'a InputState,
     candidate: &'a Graph,
+    revision: uuid::Uuid,
     values: BTreeMap<NodeId, Option<InputValue>>,
     remapped_inputs: BTreeMap<NodeId, NodeId>,
     dropped_inputs: BTreeSet<NodeId>,
@@ -128,26 +180,34 @@ impl<'a> Migration<'a> {
 
     pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
         let id = self.candidate.node_id(input)?.clone();
-        let value = InputValue {
-            value: Arc::new(value),
-            revision: occurrence(),
-        };
+        let history = self
+            .previous
+            .values()
+            .get(&id)
+            .into_iter()
+            .flat_map(|input| input.history.iter().cloned());
+        let value = InputValue::new(
+            Arc::new(value),
+            &id,
+            self.revision,
+            SourceKind::Migration,
+            history,
+        );
         self.values.insert(id, Some(value));
         Ok(())
     }
 
     pub fn reset<T: Value>(&mut self, input: Input<T>) -> Result<()> {
         let id = self.candidate.node_id(input)?.clone();
-        let value = self
-            .candidate
-            .compiled(&id)
-            .default
-            .as_ref()
-            .map(|value| InputValue {
-                value: value.clone(),
-                revision: occurrence(),
-            });
-        self.values.insert(id, value);
+        let value = InputState::default_value(self.candidate, &id)?;
+        let value = InputValue::new(value, &id, self.revision, SourceKind::Reset, []);
+        self.values.insert(id, Some(value));
+        Ok(())
+    }
+
+    pub fn clear<T: Value>(&mut self, input: Input<T>) -> Result<()> {
+        let id = self.candidate.node_id(input)?.clone();
+        self.values.insert(id, None);
         Ok(())
     }
 
@@ -173,7 +233,10 @@ impl<'a> Migration<'a> {
         {
             return Err(state("input move must map one source to one destination"));
         }
-        let value = self.previous.values().get(from).cloned();
+        let value = self.previous.values().get(from).cloned().map(|mut value| {
+            value.transfer(to, self.revision);
+            value
+        });
         self.values.insert(to.clone(), value);
         self.remapped_inputs.insert(from.clone(), to.clone());
         Ok(())
@@ -272,6 +335,7 @@ pub(super) fn prepare(
         previous_graph: previous,
         previous: scenario,
         candidate: next,
+        revision,
         values: BTreeMap::new(),
         remapped_inputs: BTreeMap::new(),
         dropped_inputs: BTreeSet::new(),
@@ -308,29 +372,22 @@ pub(super) fn prepare(
 
     let mut values = BTreeMap::new();
     let mut dirty = nodes.added.clone();
+    let mut unresolved = BTreeSet::new();
     for (id, descriptor) in &new.nodes {
         let prior = old.nodes.get(id);
         if descriptor.input.is_some() {
-            let compatible = prior.is_some_and(|prior| {
-                prior.input.is_some()
-                    && prior.schema == descriptor.schema
-                    && previous.compiled(id).type_id == next.compiled(id).type_id
-                    && same_module_schema(old, new, &descriptor.module)
-            });
             let value = if let Some(value) = migration.values.remove(id) {
                 dirty.insert(id.clone());
                 value
-            } else if compatible {
+            } else if next.compatible_node(previous, id) {
                 scenario.values().get(id).cloned()
             } else if prior.is_some() {
-                return Err(state(format!(
-                    "incompatible input {} requires explicit migration",
-                    descriptor.path
-                )));
+                dirty.insert(id.clone());
+                unresolved.insert(id.clone());
+                None
             } else {
-                next.compiled(id).default.as_ref().map(|value| InputValue {
-                    value: value.clone(),
-                    revision: occurrence(),
+                next.compiled(id).default.as_ref().map(|value| {
+                    InputValue::new(value.clone(), id, revision, SourceKind::Default, [])
                 })
             };
             if let Some(value) = value {
@@ -356,8 +413,23 @@ pub(super) fn prepare(
         }
     }
 
-    let mut next_scenario = InputState::attached(next.clone(), values, revision);
+    let mut next_scenario =
+        InputState::attached(next.clone(), values, revision, scenario.lineage());
     initialize(&mut next_scenario)?;
+    if let Some(id) = unresolved
+        .iter()
+        .find(|id| !next_scenario.values().contains_key(*id))
+    {
+        return Err(state(format!(
+            "incompatible input {} requires explicit migration or replacement",
+            new.nodes[id].path
+        )));
+    }
+    for id in unresolved {
+        if let Some(prior) = scenario.values().get(&id) {
+            next_scenario.link_replacement(&id, prior);
+        }
+    }
     next_scenario.validate(next)?;
     let values = next_scenario.values();
     let inputs: BTreeSet<_> = values
@@ -388,12 +460,7 @@ pub(super) fn prepare(
         {
             rewired.insert(id.clone());
         }
-        if before.schema != after.schema
-            || before_node.type_id != after_node.type_id
-            || before.constant != after.constant
-            || before.input.is_some() != after.input.is_some()
-            || !same_module_schema(old, new, &after.module)
-        {
+        if !next.compatible_node(previous, id) {
             schema_changed.insert(id.clone());
         }
         if let Some((before, after)) = before_node
@@ -412,10 +479,19 @@ pub(super) fn prepare(
         .changed
         .iter()
         .filter(|id| {
+            let old = &old.nodes[*id];
+            let new = &new.nodes[*id];
+            let same_default = old
+                .input
+                .as_ref()
+                .zip(new.input.as_ref())
+                .is_none_or(|(a, b)| a.has_default == b.has_default && a.default == b.default);
             !rewired.contains(*id)
                 && !schema_changed.contains(*id)
                 && !implementation_changed.contains(*id)
                 && !refreshed_constants.contains(*id)
+                && same_default
+                && old.source_encoding_error == new.source_encoding_error
         })
         .cloned()
         .collect();
@@ -459,44 +535,4 @@ fn same_computation(previous: &Graph, candidate: &Graph, id: &NodeId) -> bool {
         && old_node.signature == new_node.signature
         && old.incoming == new.incoming
         && same_bindings(a, b, &old.incoming)
-}
-
-fn same_module_schema(
-    a: &crate::graph::Description,
-    b: &crate::graph::Description,
-    module: &ModuleId,
-) -> bool {
-    let mut current = Some(module);
-    while let Some(id) = current {
-        let old = &a.modules[id];
-        let new = &b.modules[id];
-        if old.schema_version != new.schema_version {
-            return false;
-        }
-        current = new.parent.as_ref();
-    }
-    true
-}
-
-fn same_bindings(
-    a: &crate::graph::Description,
-    b: &crate::graph::Description,
-    ports: &[crate::graph::PortId],
-) -> bool {
-    let mut pending: Vec<_> = ports.iter().collect();
-    let mut seen = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if seen.insert(id) {
-            let Some((a, b)) = a.ports.get(id).zip(b.ports.get(id)) else {
-                return false;
-            };
-            if a.binding != b.binding || a.schema != b.schema || a.rust_type != b.rust_type {
-                return false;
-            }
-            if let crate::graph::Binding::Port(next) = &a.binding {
-                pending.push(next);
-            }
-        }
-    }
-    true
 }

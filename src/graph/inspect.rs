@@ -1,6 +1,6 @@
 use super::{
     Description, Entry, ModuleDescription, ModuleId, NodeDescription, NodeId, PortDescription,
-    PortId,
+    PortId, ValidationRule,
 };
 use crate::{Result, query};
 use serde::Serialize;
@@ -24,6 +24,10 @@ pub enum Inspection<'a> {
         id: &'a PortId,
         port: &'a PortDescription,
     },
+    Validation {
+        rule: &'a ValidationRule,
+        arguments: &'a [super::Argument],
+    },
 }
 
 impl Description {
@@ -37,6 +41,11 @@ impl Description {
             Some(Inspection::Module {
                 id,
                 module: &self.modules[id],
+            })
+        } else if let Some(rule) = self.validation_rules.get(path) {
+            Some(Inspection::Validation {
+                rule,
+                arguments: self.validations.get(path).map_or(&[], Vec::as_slice),
             })
         } else {
             self.ports
@@ -118,18 +127,23 @@ impl Description {
                     let Some(module) = self.modules.get(id) else {
                         continue;
                     };
+                    let label = if module.label.is_empty() {
+                        &module.name
+                    } else {
+                        &module.label
+                    };
                     if collapsed.contains(id) {
                         writeln!(
                             dot,
                             "  {} [label={}, shape=box];",
                             quote(id.as_str()),
-                            quote(&module.name)
+                            quote(label)
                         )
                         .unwrap();
                         continue;
                     }
                     writeln!(dot, "  subgraph {} {{", quote(&format!("cluster_{id}"))).unwrap();
-                    writeln!(dot, "    label={};", quote(&module.name)).unwrap();
+                    writeln!(dot, "    label={};", quote(label)).unwrap();
                     stack.push(Visit::EndModule);
                     stack.extend(
                         module
@@ -149,13 +163,13 @@ impl Description {
                 Visit::EndModule => dot.push_str("  }\n"),
                 Visit::Node(id) => {
                     if let Some(node) = self.nodes.get(id) {
-                        writeln!(
-                            dot,
-                            "    {} [label={}];",
-                            quote(id.as_str()),
-                            quote(&node.name)
-                        )
-                        .unwrap();
+                        let label = node
+                            .input
+                            .as_ref()
+                            .map_or(&node.label, |input| &input.label);
+                        let label = if label.is_empty() { &node.name } else { label };
+                        writeln!(dot, "    {} [label={}];", quote(id.as_str()), quote(label))
+                            .unwrap();
                     }
                 }
             }

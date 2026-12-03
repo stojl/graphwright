@@ -125,6 +125,8 @@ fn mutual_module_references_follow_node_topology_and_preserve_unaffected_cache()
     let net = graph.node_id(model.economy.net_income)?;
     assert_eq!(scoped.nodes[gross].status, Status::Equal);
     assert_eq!(scoped.first_divergences(), &[net.clone()].into());
+    assert!(scoped.candidate_external_links[net].contains(graph.node_id(model.taxation.rate)?));
+    assert!(scoped.candidate_external_links[net].contains(graph.node_id(model.taxation.taxes)?));
     assert!(
         candidate
             .execution

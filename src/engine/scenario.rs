@@ -1,7 +1,10 @@
+use super::ModelLineageId;
 use crate::identity::occurrence;
 use crate::{
     Error, Graph, Input, NodeId, Result, Value,
-    graph::GraphRevision,
+    graph::{
+        CandidateSources, GraphRevision, GraphRevisionId, ValidationRuleId, ValidatorOperation,
+    },
     query, state,
     value::{Erased, downcast},
 };
@@ -23,6 +26,8 @@ struct StoredInput {
 struct StoredValue {
     revision: Uuid,
     value: Json,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    history: Vec<SourceOrigin>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -30,6 +35,10 @@ struct StoredScenario {
     format: u32,
     graph: GraphRevision,
     revision: Uuid,
+    #[serde(default)]
+    lineage: Option<ModelLineageId>,
+    #[serde(default)]
+    definition: Option<String>,
     inputs: BTreeMap<NodeId, StoredInput>,
 }
 
@@ -37,12 +46,76 @@ struct StoredScenario {
 pub(crate) struct InputValue {
     pub value: Erased,
     pub revision: Uuid,
+    pub history: Arc<[SourceOrigin]>,
 }
 
+/// One recorded origin or transfer of a source occurrence. Older formats may
+/// identify the saved scenario without the original occurrence ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceOrigin {
+    pub node: NodeId,
+    pub scenario: Option<Uuid>,
+    pub value_revision: Option<Uuid>,
+    pub kind: SourceKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceKind {
+    Default,
+    Set,
+    Reset,
+    Import,
+    Migration,
+    Restore,
+    Historical,
+    Constant(GraphRevisionId),
+}
+
+impl InputValue {
+    pub(super) fn new(
+        value: Erased,
+        id: &NodeId,
+        scenario: Uuid,
+        kind: SourceKind,
+        history: impl IntoIterator<Item = SourceOrigin>,
+    ) -> Self {
+        let revision = occurrence();
+        let history = history
+            .into_iter()
+            .chain([SourceOrigin {
+                node: id.clone(),
+                scenario: Some(scenario),
+                value_revision: Some(revision),
+                kind,
+            }])
+            .collect();
+        Self {
+            value,
+            revision,
+            history,
+        }
+    }
+
+    pub(super) fn transfer(&mut self, id: &NodeId, scenario: Uuid) {
+        self.history = self
+            .history
+            .iter()
+            .cloned()
+            .chain([SourceOrigin {
+                node: id.clone(),
+                scenario: Some(scenario),
+                value_revision: Some(self.revision),
+                kind: SourceKind::Migration,
+            }])
+            .collect();
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationViolation {
+    pub rule: ValidationRuleId,
     pub path: String,
     pub message: String,
+    pub affected: Vec<NodeId>,
 }
 
 #[derive(Clone)]
@@ -60,6 +133,7 @@ enum Data {
 pub struct InputState {
     data: Data,
     revision: Uuid,
+    lineage: ModelLineageId,
     pending_validations: Arc<[String]>,
 }
 
@@ -89,21 +163,19 @@ impl InputState {
                 graph.compiled(id).default.as_ref().map(|value| {
                     (
                         id.clone(),
-                        InputValue {
-                            value: value.clone(),
-                            revision: occurrence(),
-                        },
+                        InputValue::new(value.clone(), id, revision, SourceKind::Default, []),
                     )
                 })
             })
             .collect();
-        Self::attached(graph, values, revision)
+        Self::attached(graph, values, revision, ModelLineageId::new())
     }
 
     pub(crate) fn attached(
         graph: Graph,
         values: BTreeMap<NodeId, InputValue>,
         revision: Uuid,
+        lineage: ModelLineageId,
     ) -> Self {
         Self {
             data: Data::Attached {
@@ -111,12 +183,21 @@ impl InputState {
                 values: Arc::new(values),
             },
             revision,
+            lineage,
             pending_validations: Arc::default(),
         }
     }
 
     pub fn revision(&self) -> Uuid {
         self.revision
+    }
+
+    pub fn lineage(&self) -> ModelLineageId {
+        self.lineage
+    }
+
+    pub(super) fn set_lineage(&mut self, lineage: ModelLineageId) {
+        self.lineage = lineage;
     }
 
     pub(super) fn set_revision(&mut self, revision: Uuid) {
@@ -143,59 +224,74 @@ impl InputState {
         downcast(
             &values
                 .get(id)
-                .ok_or_else(|| {
-                    state(format!(
-                        "missing required input {}",
-                        graph.description().nodes[id].path
-                    ))
+                .ok_or_else(|| Error::MissingInput {
+                    path: graph.description().nodes[id].path.clone(),
                 })?
                 .value,
         )
     }
 
     pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
-        self.apply(input, Some(value), occurrence()).map(|_| ())
+        let revision = occurrence();
+        self.stage(input, InputEdit::Set(value), revision)?;
+        self.revision = revision;
+        Ok(())
     }
 
     pub fn reset<T: Value>(&mut self, input: Input<T>) -> Result<()> {
-        self.apply(input, None, occurrence()).map(|_| ())
+        let revision = occurrence();
+        self.stage(input, InputEdit::Reset, revision)?;
+        self.revision = revision;
+        Ok(())
     }
 
-    pub(super) fn stage<T: Value>(&mut self, input: Input<T>, edit: InputEdit<T>) -> Result<()> {
+    pub fn clear<T: Value>(&mut self, input: Input<T>) -> Result<()> {
+        let revision = occurrence();
+        self.stage(input, InputEdit::Clear, revision)?;
+        self.revision = revision;
+        Ok(())
+    }
+
+    pub(super) fn default_value(graph: &Graph, id: &NodeId) -> Result<Erased> {
+        graph
+            .compiled(id)
+            .default
+            .clone()
+            .ok_or_else(|| Error::MissingDefault {
+                path: graph.description().nodes[id].path.clone(),
+            })
+    }
+
+    pub(super) fn stage<T: Value>(
+        &mut self,
+        input: Input<T>,
+        edit: InputEdit<T>,
+        scenario: Uuid,
+    ) -> Result<NodeId> {
         let Data::Attached { graph, values } = &mut self.data else {
             return Err(state("restore the scenario before editing it"));
         };
         let id = graph.node_id(input)?.clone();
         let value = match edit {
-            InputEdit::Set(value) => Some(Arc::new(value) as Erased),
+            InputEdit::Set(value) => Some((Arc::new(value) as Erased, SourceKind::Set)),
+            InputEdit::Import(value) => Some((Arc::new(value) as Erased, SourceKind::Import)),
             InputEdit::Clear => None,
-            InputEdit::Reset => Some(graph.compiled(&id).default.clone().ok_or_else(|| {
-                state(format!(
-                    "no default for {}",
-                    graph.description().nodes[&id].path
-                ))
-            })?),
+            InputEdit::Reset => Some((Self::default_value(graph, &id)?, SourceKind::Reset)),
         };
         let values = Arc::make_mut(values);
-        if let Some(value) = value {
-            values.insert(
-                id,
-                InputValue {
-                    value,
-                    revision: occurrence(),
-                },
-            );
+        if let Some((value, kind)) = value {
+            values.insert(id.clone(), InputValue::new(value, &id, scenario, kind, []));
         } else {
             values.remove(&id);
         }
-        Ok(())
+        Ok(id)
     }
 
     pub(super) fn validate(&mut self, graph: &Graph) -> Result<()> {
         let mut violations = Vec::new();
         let mut pending = Vec::new();
         for validator in graph.validations() {
-            let values: Option<Vec<_>> = validator
+            let values: Vec<_> = validator
                 .dependencies
                 .iter()
                 .map(|id| {
@@ -207,15 +303,31 @@ impl InputState {
                         .or_else(|| self.values().get(id).map(|input| &input.value))
                 })
                 .collect();
-            if let Some(values) = values {
-                if let Err(error) = (validator.operation)(&values) {
-                    violations.push(ValidationViolation {
-                        path: validator.path.clone(),
-                        message: error.message,
-                    });
+            let check = match &validator.operation {
+                ValidatorOperation::Present(operation) => {
+                    if let Some(values) = values.into_iter().collect::<Option<Vec<_>>>() {
+                        operation(&values)
+                            .map(|_| ())
+                            .map_err(|error| error.message)
+                    } else {
+                        pending.push(validator.path.clone());
+                        continue;
+                    }
                 }
-            } else {
-                pending.push(validator.path.clone());
+                ValidatorOperation::Optional(operation) => operation(&CandidateSources {
+                    graph,
+                    dependencies: &validator.dependencies,
+                    values: &values,
+                })
+                .map_err(|error| error.to_string()),
+            };
+            if let Err(message) = check {
+                violations.push(ValidationViolation {
+                    rule: validator.id.clone(),
+                    path: validator.path.clone(),
+                    message,
+                    affected: validator.dependencies.clone(),
+                });
             }
         }
         if !violations.is_empty() {
@@ -225,46 +337,26 @@ impl InputState {
         Ok(())
     }
 
-    pub(super) fn finalize(&mut self, graph: &Graph) -> Result<()> {
-        self.validate(graph)?;
-        self.revision = occurrence();
-        Ok(())
-    }
-
     pub(super) fn pending_validations(&self) -> &[String] {
         &self.pending_validations
     }
 
-    pub(super) fn apply<T: Value>(
-        &mut self,
-        input: Input<T>,
-        value: Option<T>,
-        revision: Uuid,
-    ) -> Result<NodeId> {
-        let Data::Attached { graph, values } = &mut self.data else {
-            return Err(state("restore the scenario before editing it"));
-        };
-        let id = graph.node_id(input)?.clone();
-        let value = value
-            .map(|value| Arc::new(value) as Erased)
-            .or_else(|| graph.compiled(&id).default.clone());
-        if let Some(value) = value {
-            Arc::make_mut(values).insert(
-                id.clone(),
-                InputValue {
-                    value,
-                    revision: occurrence(),
-                },
-            );
-        } else {
-            Arc::make_mut(values).remove(&id);
-        }
-        self.revision = revision;
-        Ok(id)
-    }
-
     pub(super) fn values(&self) -> &BTreeMap<NodeId, InputValue> {
         self.live().expect("internal scenarios are attached").1
+    }
+
+    pub(super) fn link_replacement(&mut self, id: &NodeId, prior: &InputValue) {
+        let Data::Attached { values, .. } = &mut self.data else {
+            unreachable!("candidate scenarios are attached");
+        };
+        if let Some(value) = Arc::make_mut(values).get_mut(id) {
+            value.history = prior
+                .history
+                .iter()
+                .cloned()
+                .chain(value.history.iter().cloned())
+                .collect();
+        }
     }
 
     fn live(&self) -> Result<(&Graph, &BTreeMap<NodeId, InputValue>)> {
@@ -305,6 +397,9 @@ impl InputState {
         }
         let decoded = decode(graph, &saved)?;
         let mut next = Self::new(graph.clone());
+        if same_saved_definition(graph, &saved) {
+            next.lineage = decoded.lineage;
+        }
         if let Data::Attached { values, .. } = &mut next.data {
             let values = Arc::make_mut(values);
             values.retain(|id, _| !saved.inputs.contains_key(id));
@@ -337,6 +432,7 @@ impl InputState {
                         Some(StoredValue {
                             revision: input.revision,
                             value: codec.encode(&input.value)?,
+                            history: input.history.to_vec(),
                         })
                     }
                 };
@@ -354,6 +450,12 @@ impl InputState {
             format: FORMAT,
             graph: graph.revision().clone(),
             revision: self.revision,
+            lineage: Some(self.lineage),
+            definition: Some(
+                graph.description().modules[&graph.description().root]
+                    .definition
+                    .clone(),
+            ),
             inputs,
         })
     }
@@ -361,6 +463,7 @@ impl InputState {
 
 pub(super) enum InputEdit<T> {
     Set(T),
+    Import(T),
     Clear,
     Reset,
 }
@@ -406,16 +509,33 @@ fn decode(graph: &Graph, saved: &StoredScenario) -> Result<InputState> {
                 state(format!("missing codec for saved input {}", metadata.path,))
             })?;
             let value = codec.decode(&stored_value.value)?;
+            let history = if stored_value.history.is_empty() {
+                vec![SourceOrigin {
+                    node: id.clone(),
+                    scenario: Some(saved.revision),
+                    value_revision: Some(stored_value.revision),
+                    kind: SourceKind::Historical,
+                }]
+            } else {
+                stored_value.history.clone()
+            };
             inputs.insert(
                 id.clone(),
-                InputValue {
-                    value,
-                    revision: occurrence(),
-                },
+                InputValue::new(value, id, saved.revision, SourceKind::Restore, history),
             );
         }
     }
-    Ok(InputState::attached(graph.clone(), inputs, saved.revision))
+    Ok(InputState::attached(
+        graph.clone(),
+        inputs,
+        saved.revision,
+        saved.lineage.unwrap_or_else(ModelLineageId::new),
+    ))
+}
+
+fn same_saved_definition(graph: &Graph, saved: &StoredScenario) -> bool {
+    let desc = graph.description();
+    saved.definition.as_ref() == Some(&desc.modules[&desc.root].definition)
 }
 
 impl Serialize for InputState {
@@ -428,12 +548,14 @@ impl Serialize for InputState {
 
 impl<'de> Deserialize<'de> for InputState {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let saved = StoredScenario::deserialize(deserializer)?;
+        let mut saved = StoredScenario::deserialize(deserializer)?;
         if saved.format != FORMAT {
             return Err(serde::de::Error::custom("unsupported scenario format"));
         }
+        let lineage = *saved.lineage.get_or_insert_with(ModelLineageId::new);
         Ok(Self {
             revision: saved.revision,
+            lineage,
             data: Data::Detached(saved),
             pending_validations: Arc::default(),
         })

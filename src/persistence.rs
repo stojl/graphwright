@@ -8,10 +8,12 @@ use std::{
     path::Path,
 };
 
+pub(crate) mod checked_json;
+
 pub use crate::engine::{
-    ExternalArtifact, InputRecord, InputRecordState, MigrationDraft, MigrationRegistry,
-    ModelManifest, ModuleMigration, ModuleRecord, ModuleUpgrade, ScenarioArtifact, Upgrade,
-    UpgradeReport,
+    ExternalArtifact, IdentityMigration, InputRecord, InputRecordState, MigrationDraft,
+    MigrationRegistry, ModelManifest, ModuleMigration, ModuleRecord, ModuleUpgrade, RestorePolicy,
+    ScenarioArtifact, Upgrade, UpgradePolicy, UpgradeReport, UpgradeTopology,
 };
 
 /// Write a portable artifact as JSON.
@@ -30,6 +32,13 @@ pub fn read_json<T: DeserializeOwned>(reader: impl Read) -> Result<T> {
 /// replace the destination after the file has been flushed.
 pub fn write_json_atomic(value: &impl Serialize, path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
+    #[cfg(unix)]
+    let directory = {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        std::fs::File::open(parent.unwrap_or_else(|| Path::new(".")))?
+    };
     let temporary = path.with_file_name(format!(".graphwright-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -40,6 +49,8 @@ pub fn write_json_atomic(value: &impl Serialize, path: impl AsRef<Path>) -> Resu
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temporary, path)?;
+        #[cfg(unix)]
+        directory.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
@@ -79,11 +90,22 @@ pub(crate) const CHECKPOINT_FORMAT: u32 = 1;
 
 /// A record of the configuration, graph, and scenario observed at a commit.
 #[derive(Serialize, Deserialize)]
+#[serde(bound(serialize = "C: Serialize"))]
 pub struct Revision<C> {
     pub structure: Uuid,
     pub topology: Arc<Description>,
+    #[serde(serialize_with = "serialize_configuration")]
     pub configuration: Arc<C>,
     pub scenario: InputState,
+}
+
+fn serialize_configuration<C: Serialize, S: serde::Serializer>(
+    value: &C,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    checked_json::encode(value)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
 }
 
 impl<C> Clone for Revision<C> {
@@ -105,6 +127,10 @@ pub struct Checkpoint<C> {
     pub revisions: Vec<Revision<C>>,
     pub commits: Vec<Arc<Commit>>,
     pub executions: Vec<Arc<Snapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) latest: Option<Arc<Snapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retired: Option<crate::engine::Retired>,
 }
 
 impl<C> Checkpoint<C> {
@@ -114,11 +140,14 @@ impl<C> Checkpoint<C> {
 
     pub fn current_snapshot(&self) -> Option<&Arc<Snapshot>> {
         let current = self.current()?;
-        self.executions.iter().rev().find(|snapshot| {
-            snapshot.published == Some(true)
-                && snapshot.structure == Some(current.structure)
-                && snapshot.scenario == current.scenario.revision()
-                && snapshot.graph.revision == current.topology.revision
-        })
+        self.latest
+            .iter()
+            .chain(self.executions.iter().rev())
+            .find(|snapshot| {
+                snapshot.published == Some(true)
+                    && snapshot.structure == Some(current.structure)
+                    && snapshot.scenario == current.scenario.revision()
+                    && snapshot.graph.revision == current.topology.revision
+            })
     }
 }

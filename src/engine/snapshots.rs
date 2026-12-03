@@ -4,7 +4,11 @@ use super::{
     reconcile::{self, Retired},
     scenario::InputEdit,
 };
-use crate::{Graph, GraphBuilder, Input, Node, NodeId, Result, Value, graph::Target, query, state};
+use crate::{
+    Graph, GraphBuilder, Input, Node, NodeId, Result, Value,
+    graph::{BuildCompatibility, Target},
+    query, state,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -15,9 +19,9 @@ use uuid::Uuid;
 mod artifact;
 mod sweep;
 pub use artifact::{
-    ExternalArtifact, InputRecord, InputRecordState, MigrationDraft, MigrationRegistry,
-    ModelManifest, ModuleMigration, ModuleRecord, ModuleUpgrade, ScenarioArtifact, Upgrade,
-    UpgradeReport,
+    ExternalArtifact, IdentityMigration, InputRecord, InputRecordState, MigrationDraft,
+    MigrationRegistry, ModelManifest, ModuleMigration, ModuleRecord, ModuleUpgrade, RestorePolicy,
+    ScenarioArtifact, Upgrade, UpgradePolicy, UpgradeReport, UpgradeTopology,
 };
 pub use sweep::{SweepCase, SweepEvaluation};
 
@@ -32,6 +36,27 @@ pub trait ModelDefinition: Sized {
     /// Schema of the serialized configuration, versioned separately from values.
     const CONFIG_SCHEMA: &'static str = "configuration@1";
 
+    /// Encode configuration losslessly under [Self::CONFIG_SCHEMA]. Override
+    /// this and [Self::decode_configuration] together for a custom format. The
+    /// default Serde codec rejects non-finite floats and options that encode a
+    /// present value as null. Custom Serde implementations must preserve all
+    /// configuration state that affects compilation or analysis.
+    fn encode_configuration(config: &Self::Config) -> Result<serde_json::Value>
+    where
+        Self::Config: Serialize,
+    {
+        Ok(crate::persistence::checked_json::encode(config)?)
+    }
+
+    /// Decode configuration under [Self::CONFIG_SCHEMA], including domain
+    /// validation. Strict restore and upgrade use the same decoder.
+    fn decode_configuration(data: &serde_json::Value) -> Result<Self::Config>
+    where
+        Self::Config: serde::de::DeserializeOwned,
+    {
+        Ok(serde_json::from_value(data.clone())?)
+    }
+
     fn build(builder: &mut GraphBuilder, config: Self::Config) -> Result<Self>;
 }
 
@@ -39,6 +64,12 @@ pub trait ModelDefinition: Sized {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ModelLineageId(Uuid);
+
+impl ModelLineageId {
+    pub(super) fn new() -> Self {
+        Self(crate::identity::occurrence())
+    }
+}
 
 macro_rules! runtime_id {
     ($name:ident) => {
@@ -54,10 +85,12 @@ runtime_id!(ScenarioId);
 runtime_id!(ValueVersionId);
 runtime_id!(ExecutionId);
 
-/// Potential missing inputs reachable from requested targets without evaluation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Known and possible missing inputs reachable without evaluating a node.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Readiness {
     pub missing: BTreeSet<NodeId>,
+    pub potential_missing: BTreeSet<NodeId>,
+    pub unresolved_conditionals: BTreeSet<NodeId>,
     pub conditional: bool,
 }
 
@@ -86,12 +119,13 @@ pub struct Scenario<M: ModelDefinition> {
     model: Arc<M>,
     config: Arc<M::Config>,
     inputs: InputState,
-    lineage: ModelLineageId,
     retired: Arc<Retired>,
     structure_change: Option<Arc<StructureChange>>,
     migrations: Arc<[(u32, u32)]>,
     module_migrations: Arc<[ModuleUpgrade]>,
+    identity_migrations: Arc<[IdentityMigration]>,
     external_artifacts: Arc<BTreeMap<NodeId, ExternalArtifact>>,
+    restored_implementation: Option<BuildCompatibility>,
 }
 
 impl<M: ModelDefinition> Clone for Scenario<M> {
@@ -101,12 +135,13 @@ impl<M: ModelDefinition> Clone for Scenario<M> {
             model: self.model.clone(),
             config: self.config.clone(),
             inputs: self.inputs.clone(),
-            lineage: self.lineage,
             retired: self.retired.clone(),
             structure_change: self.structure_change.clone(),
             migrations: self.migrations.clone(),
             module_migrations: self.module_migrations.clone(),
+            identity_migrations: self.identity_migrations.clone(),
             external_artifacts: self.external_artifacts.clone(),
+            restored_implementation: self.restored_implementation,
         }
     }
 }
@@ -117,7 +152,7 @@ impl<M: ModelDefinition> Scenario<M> {
     }
 
     pub fn lineage(&self) -> ModelLineageId {
-        self.lineage
+        self.inputs.lineage()
     }
 
     pub fn graph(&self) -> &Graph {
@@ -146,6 +181,26 @@ impl<M: ModelDefinition> Scenario<M> {
         self.inputs.pending_validations()
     }
 
+    /// Require every committed input and every validation rule to be resolved.
+    pub fn check_complete(&self) -> Result<()> {
+        let missing: Vec<_> = self
+            .graph
+            .description()
+            .nodes
+            .iter()
+            .filter(|(id, node)| node.input.is_some() && !self.inputs.values().contains_key(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let pending = self.pending_validations();
+        if missing.is_empty() && pending.is_empty() {
+            return Ok(());
+        }
+        Err(crate::Error::Incomplete {
+            missing,
+            pending: pending.to_vec(),
+        })
+    }
+
     pub fn structure_change(&self) -> Option<&StructureChange> {
         self.structure_change.as_deref()
     }
@@ -154,19 +209,82 @@ impl<M: ModelDefinition> Scenario<M> {
         &self.external_artifacts
     }
 
+    /// Implementation compatibility reported at the last restore boundary.
+    pub fn restored_implementation(&self) -> Option<BuildCompatibility> {
+        self.restored_implementation
+    }
+
+    /// Refresh a typed handle from a compatible scenario in this lineage.
+    pub fn refresh<T: Value>(&self, previous: &Self, node: impl Into<Node<T>>) -> Result<Node<T>> {
+        if self.lineage() != previous.lineage() {
+            return Err(query("handle refresh requires a common model lineage"));
+        }
+        self.graph.refresh(&previous.graph, node)
+    }
+
+    pub fn refresh_input<T: Value>(&self, previous: &Self, input: Input<T>) -> Result<Input<T>> {
+        if self.lineage() != previous.lineage() {
+            return Err(query("handle refresh requires a common model lineage"));
+        }
+        self.graph.refresh_input(&previous.graph, input)
+    }
+
     pub fn readiness(&self, targets: Targets) -> Result<Readiness> {
-        let required = self.graph.required(targets.resolve(self.graph())?)?;
-        let mut readiness = Readiness {
-            missing: BTreeSet::new(),
-            conditional: false,
-        };
-        for id in required {
+        let mut stack: Vec<_> = targets
+            .resolve(self.graph())?
+            .into_iter()
+            .map(|id| (id, true))
+            .collect();
+        let mut readiness = Readiness::default();
+        let mut seen = BTreeSet::new();
+        while let Some((id, required)) = stack.pop() {
+            if !seen.insert((id.clone(), required)) {
+                continue;
+            }
             let node = &self.graph.description().nodes[&id];
-            readiness.conditional |= node.conditional;
+            let compiled = self.graph.compiled(&id);
             if node.input.is_some() && !self.inputs.values().contains_key(&id) {
-                readiness.missing.insert(id);
+                if required {
+                    readiness.missing.insert(id);
+                } else {
+                    readiness.potential_missing.insert(id);
+                }
+            } else if let Some(crate::graph::Computation::Conditional {
+                select,
+                inspectable,
+            }) = &compiled.operation
+            {
+                readiness.conditional = true;
+                let (selector, alternatives) = compiled
+                    .argument_nodes
+                    .split_first()
+                    .expect("conditional has a selector");
+                stack.push((selector.clone(), required));
+                let source = self
+                    .inputs
+                    .values()
+                    .get(selector)
+                    .map(|input| &input.value)
+                    .or_else(|| {
+                        self.graph
+                            .compiled(selector)
+                            .constant
+                            .as_ref()
+                            .map(|(value, _)| value)
+                    });
+                if let Some(value) = source.filter(|_| *inspectable) {
+                    stack.push((alternatives[select(value)?].clone(), required));
+                } else {
+                    readiness.unresolved_conditionals.insert(id);
+                    stack.extend(alternatives.iter().cloned().map(|id| (id, false)));
+                }
+            } else {
+                stack.extend(node.dependencies.iter().cloned().map(|id| (id, required)));
             }
         }
+        readiness
+            .potential_missing
+            .retain(|id| !readiness.missing.contains(id));
         Ok(readiness)
     }
 
@@ -174,7 +292,7 @@ impl<M: ModelDefinition> Scenario<M> {
     where
         M::Config: PartialEq,
     {
-        if self.lineage != candidate.lineage {
+        if self.lineage() != candidate.lineage() {
             return Err(query("scenario comparison requires a common model lineage"));
         }
         let old_nodes = &self.graph.description().nodes;
@@ -195,11 +313,7 @@ impl<M: ModelDefinition> Scenario<M> {
                 .get(id)
                 .map(|input| ValueVersionId(input.revision));
             let difference = match (old, new) {
-                (Some(old), Some(new))
-                    if old.schema != new.schema
-                        || self.graph.compiled(id).type_id
-                            != candidate.graph.compiled(id).type_id =>
-                {
+                (Some(_), Some(_)) if !candidate.graph.compatible_node(&self.graph, id) => {
                     InputDifference::Incompatible
                 }
                 (Some(_), Some(_)) if baseline != next => InputDifference::Changed {
@@ -254,28 +368,31 @@ impl<M: ModelDefinition> Transaction<M> {
         source: ExternalArtifact,
     ) -> Result<()> {
         source.check_identity()?;
-        let id = self.candidate.graph.node_id(input)?.clone();
-        self.candidate.inputs.stage(input, InputEdit::Set(value))?;
+        let revision = self.candidate.inputs.revision();
+        let id = self
+            .candidate
+            .inputs
+            .stage(input, InputEdit::Import(value), revision)?;
         Arc::make_mut(&mut self.candidate.external_artifacts).insert(id, source);
         Ok(())
     }
 
     fn stage<T: Value>(&mut self, input: Input<T>, edit: InputEdit<T>) -> Result<()> {
-        let id = self.candidate.graph.node_id(input)?.clone();
-        self.candidate.inputs.stage(input, edit)?;
+        let revision = self.candidate.inputs.revision();
+        let id = self.candidate.inputs.stage(input, edit, revision)?;
         Arc::make_mut(&mut self.candidate.external_artifacts).remove(&id);
         Ok(())
     }
 
     fn commit(mut self) -> Result<Scenario<M>> {
-        self.candidate.inputs.finalize(&self.candidate.graph)?;
+        self.candidate.inputs.validate(&self.candidate.graph)?;
         Ok(self.candidate)
     }
 }
 
 /// A heterogeneous request of revision-checked typed handles.
 #[derive(Clone, Default)]
-pub struct Targets(Vec<Target>);
+pub struct Targets(pub(crate) Vec<Target>);
 
 impl Targets {
     pub fn new() -> Self {
@@ -330,7 +447,7 @@ impl<M: ModelDefinition> Session<M> {
                 "session scenario changed during the transaction".into(),
             ));
         }
-        if candidate.lineage != current.lineage {
+        if candidate.lineage() != current.lineage() {
             return Err(state("candidate belongs to a different model lineage"));
         }
         let previous = std::mem::replace(&mut *current, candidate);
@@ -433,12 +550,13 @@ impl Engine {
             model: Arc::new(model),
             config: Arc::new(config),
             inputs,
-            lineage: ModelLineageId(Uuid::new_v4()),
             retired: Arc::default(),
             structure_change: None,
             migrations: Arc::default(),
             module_migrations: Arc::default(),
+            identity_migrations: Arc::default(),
             external_artifacts: Arc::default(),
+            restored_implementation: None,
         })
     }
 
@@ -450,6 +568,9 @@ impl Engine {
         let mut tx = Transaction {
             candidate: base.clone(),
         };
+        tx.candidate
+            .inputs
+            .set_revision(crate::identity::occurrence());
         edit(&mut tx)?;
         tx.commit()
     }
@@ -498,11 +619,12 @@ impl Engine {
                         model: model.clone(),
                         config: config.clone(),
                         inputs: inputs.clone(),
-                        lineage: base.lineage,
                         retired: base.retired.clone(),
                         structure_change: None,
                         migrations: base.migrations.clone(),
                         module_migrations: base.module_migrations.clone(),
+                        identity_migrations: base.identity_migrations.clone(),
+                        restored_implementation: base.restored_implementation,
                         external_artifacts: Arc::new(
                             base.external_artifacts
                                 .iter()
@@ -538,17 +660,33 @@ impl Engine {
                 Arc::make_mut(&mut external_artifacts).insert(new.clone(), artifact.clone());
             }
         }
+        let mut identity_migrations = base.identity_migrations.to_vec();
+        let identities = IdentityMigration {
+            inputs: plan
+                .change
+                .remapped_inputs
+                .iter()
+                .map(|(old, new)| (old.clone(), BTreeSet::from([new.clone()])))
+                .collect(),
+            restored_nodes: plan.change.restored_nodes.clone(),
+            restored_modules: plan.change.restored_modules.clone(),
+            ..IdentityMigration::default()
+        };
+        if identities != IdentityMigration::default() {
+            identity_migrations.push(identities);
+        }
         Ok(Scenario {
             graph,
             model,
             config,
             inputs: plan.scenario,
-            lineage: base.lineage,
             retired: Arc::new(plan.retired),
             structure_change: Some(Arc::new(plan.change)),
             migrations: base.migrations.clone(),
             module_migrations: base.module_migrations.clone(),
+            identity_migrations: identity_migrations.into(),
             external_artifacts,
+            restored_implementation: base.restored_implementation,
         })
     }
 
@@ -634,13 +772,7 @@ impl Engine {
         settings: ExecutionSettings,
         retention: Retention,
     ) -> Result<Execution> {
-        let cache = self
-            .cache
-            .lock()
-            .map_err(|_| state("cache lock poisoned"))?
-            .partitions
-            .get(&scenario.lineage)
-            .cloned();
+        let cache = self.capture_cache(scenario.lineage())?;
         let mut prepared = Prepared::new(
             scenario.graph.clone(),
             scenario.inputs.clone(),
@@ -648,21 +780,38 @@ impl Engine {
             settings,
             cache,
         )?;
-        prepared.lineage = Some(scenario.lineage);
         prepared.external_artifacts = scenario.external_artifacts.clone();
+        prepared.migrations = scenario.migrations.clone();
+        prepared.module_migrations = scenario.module_migrations.clone();
+        prepared.identity_migrations = scenario.identity_migrations.clone();
         prepared.retention = retention;
         let (execution, computed) = prepared.execute();
+        self.store_cache(scenario.lineage(), computed)?;
+        Ok(execution)
+    }
+
+    pub(super) fn capture_cache(&self, lineage: ModelLineageId) -> Result<Option<Arc<Cache>>> {
+        Ok(self
+            .cache
+            .lock()
+            .map_err(|_| state("cache lock poisoned"))?
+            .partitions
+            .get(&lineage)
+            .cloned())
+    }
+
+    pub(super) fn store_cache(&self, lineage: ModelLineageId, computed: Cache) -> Result<()> {
         if !computed.is_empty() {
             let mut cache = self
                 .cache
                 .lock()
                 .map_err(|_| state("cache lock poisoned"))?;
             if cache.capacity != 0 {
-                let discarded = cache.insert(scenario.lineage, computed);
+                let discarded = cache.insert(lineage, computed);
                 drop(cache);
                 drop(discarded);
             }
         }
-        Ok(execution)
+        Ok(())
     }
 }

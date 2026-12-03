@@ -1,0 +1,217 @@
+{
+  "format_version": 1,
+  "model_definition": "inventory",
+  "model_schema_version": 2,
+  "configuration_schema": "configuration@1",
+  "topology": {
+    "revision": "caed3b6dee2642e923627a84767cf8bb1e6105798eb6182cf05be368c3d796b4",
+    "build": "inventory@1",
+    "root": "/m9:inventory",
+    "modules": {
+      "/m9:inventory": {
+        "path": "",
+        "name": "Inventory",
+        "local_key": "inventory",
+        "definition": "inventory",
+        "parent": null,
+        "entries": {
+          "spare": {
+            "Input": "/m9:inventory/n5:spare"
+          },
+          "split": {
+            "Module": "/m9:inventory/m5:split"
+          }
+        },
+        "members": null
+      },
+      "/m9:inventory/m5:split": {
+        "path": "split",
+        "name": "split",
+        "local_key": "split",
+        "definition": "collection@1",
+        "parent": "/m9:inventory",
+        "entries": {
+          "first": {
+            "Module": "/m9:inventory/m5:split/m5:first"
+          },
+          "second": {
+            "Module": "/m9:inventory/m5:split/m6:second"
+          }
+        },
+        "members": [
+          "/m9:inventory/m5:split/m5:first",
+          "/m9:inventory/m5:split/m6:second"
+        ]
+      },
+      "/m9:inventory/m5:split/m5:first": {
+        "path": "split.first",
+        "name": "first",
+        "local_key": "first",
+        "definition": "inventory-item",
+        "parent": "/m9:inventory/m5:split",
+        "entries": {
+          "quantity": {
+            "Input": "/m9:inventory/m5:split/m5:first/n8:quantity"
+          },
+          "twice": {
+            "Computation": "/m9:inventory/m5:split/m5:first/n5:twice"
+          }
+        },
+        "members": null
+      },
+      "/m9:inventory/m5:split/m6:second": {
+        "path": "split.second",
+        "name": "second",
+        "local_key": "second",
+        "definition": "inventory-item",
+        "parent": "/m9:inventory/m5:split",
+        "entries": {
+          "quantity": {
+            "Input": "/m9:inventory/m5:split/m6:second/n8:quantity"
+          },
+          "twice": {
+            "Computation": "/m9:inventory/m5:split/m6:second/n5:twice"
+          }
+        },
+        "members": null
+      }
+    },
+    "nodes": {
+      "/m9:inventory/m5:split/m5:first/n5:twice": {
+        "path": "split.first.twice",
+        "name": "twice",
+        "local_key": "twice",
+        "module": "/m9:inventory/m5:split/m5:first",
+        "schema": "i64@1",
+        "rust_type": "i64",
+        "implementation": "twice@1",
+        "callable": "v4_persistence::twice_inventory",
+        "public": true,
+        "output": false,
+        "input": null,
+        "constant": false,
+        "dependencies": [
+          "/m9:inventory/m5:split/m5:first/n8:quantity"
+        ],
+        "arguments": [
+          {
+            "Scalar": "/m9:inventory/m5:split/m5:first/n8:quantity"
+          }
+        ],
+        "incoming": [],
+        "fallible": false,
+        "conditional": false
+      },
+      "/m9:inventory/m5:split/m5:first/n8:quantity": {
+        "path": "split.first.quantity",
+        "name": "quantity",
+        "local_key": "quantity",
+        "module": "/m9:inventory/m5:split/m5:first",
+        "schema": "i64@1",
+        "rust_type": "i64",
+        "implementation": "input@1",
+        "callable": null,
+        "public": true,
+        "output": false,
+        "input": {
+          "label": "quantity",
+          "description": "",
+          "has_default": true,
+          "default": 12
+        },
+        "constant": false,
+        "dependencies": [],
+        "arguments": [],
+        "incoming": [],
+        "fallible": false,
+        "conditional": false
+      },
+      "/m9:inventory/m5:split/m6:second/n5:twice": {
+        "path": "split.second.twice",
+        "name": "twice",
+        "local_key": "twice",
+        "module": "/m9:inventory/m5:split/m6:second",
+        "schema": "i64@1",
+        "rust_type": "i64",
+        "implementation": "twice@1",
+        "callable": "v4_persistence::twice_inventory",
+        "public": true,
+        "output": false,
+        "input": null,
+        "constant": false,
+        "dependencies": [
+          "/m9:inventory/m5:split/m6:second/n8:quantity"
+        ],
+        "arguments": [
+          {
+            "Scalar": "/m9:inventory/m5:split/m6:second/n8:quantity"
+          }
+        ],
+        "incoming": [],
+        "fallible": false,
+        "conditional": false
+      },
+      "/m9:inventory/m5:split/m6:second/n8:quantity": {
+        "path": "split.second.quantity",
+        "name": "quantity",
+        "local_key": "quantity",
+        "module": "/m9:inventory/m5:split/m6:second",
+        "schema": "i64@1",
+        "rust_type": "i64",
+        "implementation": "input@1",
+        "callable": null,
+        "public": true,
+        "output": false,
+        "input": {
+          "label": "quantity",
+          "description": "",
+          "has_default": true,
+          "default": 12
+        },
+        "constant": false,
+        "dependencies": [],
+        "arguments": [],
+        "incoming": [],
+        "fallible": false,
+        "conditional": false
+      },
+      "/m9:inventory/n5:spare": {
+        "path": "spare",
+        "name": "spare",
+        "local_key": "spare",
+        "module": "/m9:inventory",
+        "schema": "i64@1",
+        "rust_type": "i64",
+        "implementation": "input@1",
+        "callable": null,
+        "public": true,
+        "output": false,
+        "input": {
+          "label": "spare",
+          "description": "",
+          "has_default": true,
+          "default": 10
+        },
+        "constant": false,
+        "dependencies": [],
+        "arguments": [],
+        "incoming": [],
+        "fallible": false,
+        "conditional": false
+      }
+    },
+    "ports": {},
+    "validations": {
+      "nonempty": []
+    },
+    "validation_rules": {
+      "nonempty": {
+        "id": "/m9:inventory/v8:nonempty",
+        "implementation": "member-count@1",
+        "callable": "v4_persistence::check_inventory_size",
+        "kind": "Structural",
+        "structural_facts": 2
+      }
+    }
+  }
+}

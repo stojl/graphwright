@@ -2,8 +2,8 @@
 
 use crate::{
     ModuleId, NodeId, Result,
-    engine::{Outcome, SNAPSHOT_FORMAT, Snapshot},
-    graph::{GraphRevision, NodeDescription},
+    engine::{NodeRecord, Outcome, SNAPSHOT_FORMAT, Snapshot},
+    graph::{BuildCompatibility, GraphRevision, NodeDescription},
     query,
     value::ValueComparison,
 };
@@ -41,8 +41,16 @@ pub struct NodeDifference {
     pub candidate_outcome: Option<Outcome>,
     pub metadata_changed: bool,
     pub input_changed: bool,
+    /// Committed occurrence change when both sides observed the slot within
+    /// one lineage, independently of any retained content comparison.
+    #[serde(default)]
+    pub input_occurrence_changed: Option<bool>,
     pub structure_changed: bool,
+    #[serde(default)]
+    pub schema_changed: bool,
     pub implementation_changed: bool,
+    #[serde(default)]
+    pub implementation_unverified: bool,
     pub outcome_changed: bool,
     pub diagnostics_changed: bool,
     pub unexplained_divergence: bool,
@@ -54,14 +62,26 @@ pub struct Report {
     pub baseline_graph: GraphRevision,
     pub candidate_graph: GraphRevision,
     pub settings_changed: bool,
+    #[serde(default)]
+    pub implementation: BuildCompatibility,
     pub alignment: Alignment,
     pub module: Option<ModuleId>,
     pub modules_changed: BTreeSet<ModuleId>,
     pub nodes: BTreeMap<NodeId, NodeDifference>,
     pub baseline_first_divergences: BTreeSet<NodeId>,
+    #[serde(default)]
+    pub source_changes: BTreeSet<NodeId>,
+    #[serde(default)]
+    pub baseline_computed_frontier: BTreeSet<NodeId>,
+    #[serde(default)]
+    pub candidate_computed_frontier: BTreeSet<NodeId>,
     pub baseline_evidence_gaps: BTreeSet<NodeId>,
     pub candidate_evidence_gaps: BTreeSet<NodeId>,
     pub external_dependencies: BTreeSet<NodeId>,
+    #[serde(default)]
+    pub baseline_external_links: BTreeMap<NodeId, BTreeSet<NodeId>>,
+    #[serde(default)]
+    pub candidate_external_links: BTreeMap<NodeId, BTreeSet<NodeId>>,
     first: BTreeSet<NodeId>,
 }
 
@@ -94,7 +114,7 @@ pub(crate) fn compare(
             a.format_version, b.format_version,
         )));
     }
-    if a.lineage != b.lineage {
+    if a.lineage.is_none() || a.lineage != b.lineage {
         let definition = |snapshot: &Snapshot| {
             snapshot
                 .graph
@@ -102,7 +122,8 @@ pub(crate) fn compare(
                 .get(&snapshot.graph.root)
                 .map(|module| module.definition.clone())
         };
-        if alignment != Alignment::StableKeys || definition(a) != definition(b) {
+        let baseline = definition(a);
+        if alignment != Alignment::StableKeys || baseline.is_none() || baseline != definition(b) {
             return Err(query(
                 "executions belong to different model lineages; explicit stable-key alignment requires the same model definition",
             ));
@@ -115,6 +136,14 @@ pub(crate) fn compare(
         return Err(query(format!("unknown module {module}")));
     }
     let ids: BTreeSet<_> = a.graph.nodes.keys().chain(b.graph.nodes.keys()).collect();
+    let implementation = BuildCompatibility::compare(
+        &a.graph.build,
+        a.graph.build_identity.as_deref(),
+        &b.graph.build,
+        b.graph.build_identity.as_deref(),
+    );
+    let same_compilation =
+        a.graph_revision_id != Default::default() && a.graph_revision_id == b.graph_revision_id;
     let mut nodes = BTreeMap::new();
     for id in ids {
         if let Some(scope) = scope
@@ -128,10 +157,11 @@ pub(crate) fn compare(
         let old_record = a.records.get(id);
         let new_record = b.records.get(id);
 
+        let schema_changed = old.zip(new).is_some() && !b.graph.compatible_node(&a.graph, id);
         let (status, detail) = match (old, new) {
             (None, _) => (Status::Added, None),
             (_, None) => (Status::Removed, None),
-            (Some(old), Some(new)) if incompatible(old, new) => (Status::Incompatible, None),
+            _ if schema_changed => (Status::Incompatible, None),
             (_, Some(_)) => {
                 use Outcome::{Blocked, Failed, MissingInput, Skipped};
                 match (old_record, new_record) {
@@ -161,18 +191,45 @@ pub(crate) fn compare(
         };
         let structure_changed = old.zip(new).is_none_or(|(a, b)| {
             a.arguments != b.arguments || a.incoming != b.incoming || a.conditional != b.conditional
+        }) || old.zip(new).is_some_and(|(node, _)| {
+            !crate::graph::same_bindings(&a.graph, &b.graph, &node.incoming)
         });
-        let implementation_changed = old.zip(new).is_some_and(|(old, new)| {
-            a.graph.build != b.graph.build
+        let computation = |node: &NodeDescription| node.input.is_none() && !node.constant;
+        let operations = old
+            .filter(|node| computation(node))
+            .zip(new.filter(|node| computation(node)));
+        let implementation_changed = operations.is_some_and(|(old, new)| {
+            implementation == BuildCompatibility::Changed
                 || old.implementation != new.implementation
                 || old.callable != new.callable
+                || old.binding != new.binding
                 || old.configuration.as_ref().map(ToString::to_string)
                     != new.configuration.as_ref().map(ToString::to_string)
                 || old.fallible != new.fallible
         });
+        let implementation_unverified = !implementation_changed
+            && !same_compilation
+            && operations.is_some_and(|(old, new)| {
+                implementation == BuildCompatibility::Unverified
+                    || old.local_binding
+                    || new.local_binding
+            });
+        let input_occurrence_changed = if a.lineage.is_some()
+            && a.lineage == b.lineage
+            && old
+                .zip(new)
+                .is_some_and(|(old, new)| old.input.is_some() && new.input.is_some())
+        {
+            observed_input(old_record)
+                .zip(observed_input(new_record))
+                .map(|(old, new)| old != new)
+        } else {
+            None
+        };
         let unexplained_divergence = status == Status::Changed
             && !structure_changed
             && !implementation_changed
+            && !implementation_unverified
             && a.settings == b.settings
             && old.is_some_and(|node| node.input.is_none() && !node.constant)
             && old_record.zip(new_record).is_some_and(|(before, after)| {
@@ -191,27 +248,39 @@ pub(crate) fn compare(
                 candidate_path: new.map(|node| node.path.clone()),
                 baseline_outcome: old_record.map(|record| record.outcome),
                 candidate_outcome: new_record.map(|record| record.outcome),
-                metadata_changed: old != new,
+                metadata_changed: old
+                    .zip(new)
+                    .is_some_and(|(old, new)| metadata_changed(old, new)),
                 input_changed: (old.is_some_and(|node| node.input.is_some())
                     || new.is_some_and(|node| node.input.is_some()))
-                    && (matches!(
-                        status,
-                        Status::Changed
-                            | Status::WithinTolerance
-                            | Status::Added
-                            | Status::Removed
-                            | Status::Incompatible
-                    ) || old_record
-                        .zip(new_record)
-                        .is_some_and(|(a, b)| normalize(a.outcome) != normalize(b.outcome))),
+                    && (input_occurrence_changed == Some(true)
+                        || matches!(
+                            status,
+                            Status::Changed
+                                | Status::WithinTolerance
+                                | Status::Added
+                                | Status::Removed
+                                | Status::Incompatible
+                        )
+                        || old_record.zip(new_record).is_some_and(|(a, b)| {
+                            matches!(
+                                (a.outcome, b.outcome),
+                                (Outcome::Input, Outcome::MissingInput)
+                                    | (Outcome::MissingInput, Outcome::Input)
+                            )
+                        })),
+                input_occurrence_changed,
                 structure_changed,
+                schema_changed,
                 implementation_changed,
+                implementation_unverified,
                 outcome_changed: old_record.map(|record| normalize(record.outcome))
                     != new_record.map(|record| normalize(record.outcome)),
                 diagnostics_changed: old_record.zip(new_record).is_some_and(|(a, b)| {
                     a.diagnostics != b.diagnostics
                         || a.error != b.error
                         || a.error_details != b.error_details
+                        || a.error_encoding_error != b.error_encoding_error
                         || a.blocked_by != b.blocked_by
                 }),
                 unexplained_divergence,
@@ -226,20 +295,39 @@ pub(crate) fn compare(
         .collect();
     let (baseline_first_divergences, baseline_evidence_gaps) = frontier(a, &divergent, &nodes);
     let (first, candidate_evidence_gaps) = frontier(b, &divergent, &nodes);
-    let external_dependencies = if scope.is_some() {
-        [a, b]
+    let source = |id: &NodeId| {
+        a.graph
+            .nodes
+            .get(id)
             .into_iter()
-            .flat_map(|snapshot| {
-                nodes
-                    .keys()
-                    .flat_map(move |id| actual_dependencies(snapshot, id))
-            })
-            .filter(|id| !nodes.contains_key(*id))
-            .cloned()
-            .collect()
-    } else {
-        BTreeSet::new()
+            .chain(b.graph.nodes.get(id))
+            .any(|node| node.input.is_some() || node.constant)
     };
+    let source_changes = nodes
+        .iter()
+        .filter(|(id, row)| {
+            source(id)
+                && (row.input_changed
+                    || row.outcome_changed
+                    || row.schema_changed
+                    || matches!(
+                        row.status,
+                        Status::Changed | Status::Added | Status::Removed
+                    ))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let computed: BTreeSet<_> = divergent.iter().filter(|id| !source(id)).cloned().collect();
+    let (baseline_computed_frontier, _) = frontier(a, &computed, &nodes);
+    let (candidate_computed_frontier, _) = frontier(b, &computed, &nodes);
+    let baseline_external_links = scope.map_or_else(BTreeMap::new, |_| external_links(a, &nodes));
+    let candidate_external_links = scope.map_or_else(BTreeMap::new, |_| external_links(b, &nodes));
+    let external_dependencies = baseline_external_links
+        .values()
+        .chain(candidate_external_links.values())
+        .flatten()
+        .cloned()
+        .collect();
     let modules_changed = a
         .graph
         .modules
@@ -256,23 +344,68 @@ pub(crate) fn compare(
         baseline_graph: a.graph.revision.clone(),
         candidate_graph: b.graph.revision.clone(),
         settings_changed: a.settings != b.settings,
+        implementation,
         alignment,
         module: scope.cloned(),
         modules_changed,
         nodes,
         baseline_first_divergences,
+        source_changes,
+        baseline_computed_frontier,
+        candidate_computed_frontier,
         baseline_evidence_gaps,
         candidate_evidence_gaps,
         external_dependencies,
+        baseline_external_links,
+        candidate_external_links,
         first,
     })
 }
 
-fn incompatible(old: &NodeDescription, new: &NodeDescription) -> bool {
-    old.schema != new.schema
-        || (old.schema.is_none() && old.rust_type != new.rust_type)
-        || old.input.is_some() != new.input.is_some()
-        || old.constant != new.constant
+fn observed_input(record: Option<&NodeRecord>) -> Option<Option<uuid::Uuid>> {
+    let record = record?;
+    match record.outcome {
+        Outcome::Input => Some(Some(record.provenance.as_ref()?.value_revision)),
+        Outcome::MissingInput => Some(None),
+        _ => None,
+    }
+}
+
+fn metadata_changed(old: &NodeDescription, new: &NodeDescription) -> bool {
+    old.path != new.path
+        || old.name != new.name
+        || old.label != new.label
+        || old.description != new.description
+        || old.public != new.public
+        || old.output != new.output
+        || old
+            .input
+            .as_ref()
+            .zip(new.input.as_ref())
+            .is_some_and(|(old, new)| old.label != new.label || old.description != new.description)
+}
+
+fn external_links(
+    snapshot: &Snapshot,
+    scope: &BTreeMap<NodeId, NodeDifference>,
+) -> BTreeMap<NodeId, BTreeSet<NodeId>> {
+    scope
+        .keys()
+        .filter_map(|id| {
+            let mut stack: Vec<_> = actual_dependencies(snapshot, id).iter().collect();
+            let mut seen = BTreeSet::from([id]);
+            let mut external = BTreeSet::new();
+            while let Some(upstream) = stack.pop() {
+                if seen.insert(upstream) {
+                    if !scope.contains_key(upstream) {
+                        external.insert(upstream.clone());
+                    }
+                    stack.extend(actual_dependencies(snapshot, upstream));
+                }
+            }
+            (!external.is_empty()).then(|| (id.clone(), external))
+        })
+        .collect()
 }
 
 fn normalize(outcome: Outcome) -> Outcome {

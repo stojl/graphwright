@@ -28,6 +28,26 @@ pub enum Error {
     State(String),
     #[error("candidate validation failed: {0:?}")]
     Validation(Vec<engine::ValidationViolation>),
+    #[error("no default for {path}")]
+    MissingDefault { path: String },
+    #[error("incomplete scenario (missing inputs: {missing:?}, pending rules: {pending:?})")]
+    Incomplete {
+        missing: Vec<NodeId>,
+        pending: Vec<String>,
+    },
+    #[error("unresolved migration inputs: {slots:?}")]
+    MigrationUnresolved { slots: Vec<NodeId> },
+    #[error("handle belongs to another graph")]
+    ForeignHandle {
+        expected: GraphRevisionId,
+        actual: GraphRevisionId,
+    },
+    #[error("incompatible handle schema for {path}")]
+    IncompatibleHandle { path: String },
+    #[error("{path} is not an input")]
+    ReadOnlyHandle { path: String },
+    #[error("missing required input {path}")]
+    MissingInput { path: String },
     #[error("{0}")]
     Query(String),
     #[error("{path} has no retained result ({state:?})")]
@@ -59,7 +79,7 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 
 /// Define a reusable computational module.
 ///
-/// Public computed nodes need explicit result types. Dependencies must match the
+/// Computed nodes need explicit result types. Dependencies must match the
 /// ordinary Rust function's borrowed argument types.
 ///
 /// ```compile_fail
