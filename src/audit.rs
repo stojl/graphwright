@@ -2,10 +2,10 @@
 
 use crate::{
     ModuleId, NodeId, Result,
-    engine::{Outcome, Snapshot},
+    engine::{Outcome, SNAPSHOT_FORMAT, Snapshot},
     graph::{GraphRevision, NodeDescription},
     query,
-    value::{Policy, ValueComparison, serde_compare},
+    value::ValueComparison,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -84,13 +84,15 @@ pub(crate) fn compare(
     b: &Snapshot,
     scope: Option<&ModuleId>,
     alignment: Alignment,
-    policy: Option<Policy>,
-    compare_live: impl Fn(&NodeId, Policy, bool) -> Option<Result<ValueComparison>>,
+    compare_values: impl Fn(&NodeId) -> Result<Option<ValueComparison>>,
 ) -> Result<Report> {
     a.check_format()?;
     b.check_format()?;
-    if policy.is_some_and(|policy| !policy.valid()) {
-        return Err(query("invalid comparison tolerances"));
+    if a.format_version != SNAPSHOT_FORMAT || b.format_version != SNAPSHOT_FORMAT {
+        return Err(query(format!(
+            "execution comparison requires evidence format {SNAPSHOT_FORMAT} (baseline {}, candidate {})",
+            a.format_version, b.format_version,
+        )));
     }
     if a.lineage != b.lineage {
         let definition = |snapshot: &Snapshot| {
@@ -130,7 +132,7 @@ pub(crate) fn compare(
             (None, _) => (Status::Added, None),
             (_, None) => (Status::Removed, None),
             (Some(old), Some(new)) if incompatible(old, new) => (Status::Incompatible, None),
-            (_, Some(new)) => {
+            (_, Some(_)) => {
                 use Outcome::{Blocked, Failed, MissingInput, Skipped};
                 match (old_record, new_record) {
                     (Some(a), Some(b)) if [a.outcome, b.outcome].contains(&Failed) => (
@@ -142,18 +144,7 @@ pub(crate) fn compare(
                             .iter()
                             .any(|s| matches!(s, Blocked | MissingInput | Skipped)) =>
                     {
-                        let policy = policy.unwrap_or(new.policy);
-                        let compared =
-                            if let Some(result) = compare_live(id, policy, new.schema.is_none()) {
-                                Some(result?)
-                            } else {
-                                a.value
-                                    .as_ref()
-                                    .zip(b.value.as_ref())
-                                    .map(|(a, b)| compare_saved(a, b, new, policy))
-                                    .transpose()?
-                            };
-                        match compared {
+                        match compare_values(id)? {
                             Some(ValueComparison::Equal) => (Status::Equal, None),
                             Some(ValueComparison::WithinTolerance(detail)) => {
                                 (Status::WithinTolerance, Some(detail))
@@ -284,33 +275,6 @@ fn incompatible(old: &NodeDescription, new: &NodeDescription) -> bool {
         || old.constant != new.constant
 }
 
-fn compare_saved(
-    a: &Json,
-    b: &Json,
-    descriptor: &NodeDescription,
-    policy: Policy,
-) -> Result<ValueComparison> {
-    if matches!(descriptor.schema.as_deref(), Some("f64@1" | "f32@1")) {
-        let decode = |json: &Json| -> Result<f64> {
-            if let Some(number) = json.as_f64() {
-                return Ok(number);
-            }
-            let bits = json
-                .as_str()
-                .ok_or_else(|| query("invalid persisted floating-point value"))?;
-            match descriptor.schema.as_deref() {
-                Some("f32@1") => {
-                    u32::from_str_radix(bits, 16).map(|bits| f64::from(f32::from_bits(bits)))
-                }
-                _ => u64::from_str_radix(bits, 16).map(f64::from_bits),
-            }
-            .map_err(|error| query(format!("invalid persisted floating-point value: {error}")))
-        };
-        return Ok(policy.compare_f64(decode(a)?, decode(b)?));
-    }
-    Ok(serde_compare(a, b, policy))
-}
-
 fn normalize(outcome: Outcome) -> Outcome {
     if outcome == Outcome::Reused {
         Outcome::Evaluated
@@ -320,17 +284,10 @@ fn normalize(outcome: Outcome) -> Outcome {
 }
 
 fn actual_dependencies<'a>(snapshot: &'a Snapshot, id: &NodeId) -> &'a [NodeId] {
-    let Some(record) = snapshot.records.get(id) else {
-        return &[];
-    };
-    if snapshot.format_version == 0
-        && record.outcome != Outcome::Skipped
-        && let Some(node) = snapshot.graph.nodes.get(id)
-        && !node.conditional
-    {
-        return &node.dependencies;
-    }
-    &record.actual_dependencies
+    snapshot
+        .records
+        .get(id)
+        .map_or(&[], |record| record.actual_dependencies.as_slice())
 }
 
 fn frontier(

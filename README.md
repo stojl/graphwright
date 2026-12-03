@@ -2,18 +2,34 @@
 
 Graphwright is a headless Rust library for typed computational models. Write domain mathematics as ordinary Rust functions, describe dependencies with `module!` or the typed builder, and evaluate immutable scenarios.
 
-```rust
-use graphwright::{Engine, Result, module};
+Graphwright tracks computational structure. Rust domain types define units, currencies, and what makes a value valid. Use constructors and validated deserialization for individual values. Use `validate` to check relationships across the candidate's inputs and constants.
 
-fn present_value(amount: &f64, rate: &f64, years: &u32) -> f64 {
-    amount / (1.0 + rate).powf(f64::from(*years))
+```rust
+use graphwright::{Engine, Result, Value, module};
+
+#[derive(Debug, PartialEq)]
+pub struct Usd(f64);
+impl Value for Usd {}
+
+pub struct DiscountRate(f64);
+impl Value for DiscountRate {}
+
+impl DiscountRate {
+    fn from_fraction(value: f64) -> Option<Self> {
+        (0.0..=1.0).contains(&value).then_some(Self(value))
+    }
+}
+
+fn present_value(amount: &Usd, rate: &DiscountRate, years: &u32) -> Usd {
+    Usd(amount.0 / (1.0 + rate.0).powf(f64::from(*years)))
 }
 
 module! {
     pub Payment() {
-        pub node value: f64 = present_value(amount, rate, years);
-        pub input amount: f64 = 100.0;
-        pub input rate: f64 = 0.05;
+        pub node value: Usd = present_value(amount, rate, years);
+        pub input amount: Usd = Usd(100.0);
+        pub input rate: DiscountRate =
+            DiscountRate::from_fraction(0.05).expect("valid default rate");
         pub input years: u32 = 10;
     }
 }
@@ -21,11 +37,11 @@ module! {
 fn main() -> Result<()> {
     let engine = Engine::new();
     let initial = engine.create::<Payment>(())?;
-    let scenario = engine.edit(&initial, |tx| tx.set(tx.model().amount, 250.0))?;
+    let scenario = engine.edit(&initial, |tx| tx.set(tx.model().amount, Usd(250.0)))?;
     let value = scenario.model().value;
     let run = engine.evaluate(&scenario, value)?;
-    assert!((*run.get(value)? - 153.48).abs() < 0.01);
-    assert_eq!(*initial.get(initial.model().amount)?, 100.0);
+    assert!((run.get(value)?.0 - 153.48).abs() < 0.01);
+    assert_eq!(initial.get(initial.model().amount)?, &Usd(100.0));
     Ok(())
 }
 ```
@@ -85,9 +101,9 @@ Use `@ "stable-key"` before a declaration's type or body to preserve its identit
 ## Inspect and save
 
 - `Graph::description`, `upstream`, and `downstream` expose potential dependencies. `Execution::record` exposes actual dependencies, provenance, outcomes, and diagnostics. Evaluations retain target values by default. `run_all` retains all values, and `Retention::Evidence` keeps outcome records without value contents.
-- `Execution::compare` aligns canonical nodes within a lineage. `compare_with` can explicitly align stable keys across lineages of the same model definition. The report includes observed divergence frontiers and missing evidence for both executions.
+- `Execution::compare` aligns canonical nodes within a lineage. `compare_with` can explicitly align stable keys across lineages of the same model definition. The report includes observed divergence frontiers and missing evidence for both executions. Register a typed comparator for a domain value with `GraphBuilder::register_comparator`. For saved domain values, use `Snapshot::compare_using` with a graph that has the matching codecs and comparators. Standalone snapshot and CLI comparisons use the built-in comparators and show unavailable results for custom types.
 - `Engine::save` creates an authoritative scenario artifact with committed input states and configuration. Use `persistence::write_json_atomic` for file replacement, `Engine::restore` for strict restoration, and `MigrationRegistry` with `Engine::upgrade` for explicit schema changes. `Scenario::manifest` records the schemas and topology of a configuration for review. Serialize `Execution::snapshot` separately to retain run evidence.
-- Domain value types implement `Value` to opt in to semantic immutability. Common primitives and containers implement it already. Persistable domain values need registered schemas and codecs. The typed builder can register operations and validators with tuples of up to twelve arguments.
+- Domain value types implement `Value` to opt in to semantic immutability. Common primitives and containers implement it already. Use `GraphBuilder::register` for Serde codecs or `register_codec` for custom encodings. Decode domain values through their validated constructors. Schema IDs identify the declared value contract and migrations implement changes in ordinary Rust. Comparison is registered separately from persistence. Input labels and descriptions appear in inspection and reports.
 - Operations must derive their results from declared arguments or recorded immutable configuration. Set `GraphBuilder::build_version` to a release identifier that covers the model and its relevant dependencies. Version individual operations through `#[graph(implementation = "operation@2")]` or builder options.
 
 The CLI reads saved topology, execution, and session checkpoint JSON.
@@ -101,4 +117,4 @@ graphwright graph snapshot.json --format dot --collapse groups
 
 ## Examples
 
-Run `cargo run --example portfolio` for a headless discounted-cashflow example with nested groups, shared market inputs, and a methodology change. Run `cargo run --example reserve_rollforward` for a keyed temporal recurrence. The existing `cargo run --example solar-lab` serves an interactive solar feasibility example on port 8080 and uses `LiveHistory` for checkpoint and event history. Use `Session` to publish a typed scenario with an expected base ID.
+Run `cargo run --example portfolio` for a headless discounted-cashflow example with typed assumptions, nested groups, sensitivity analysis, and snapshot restoration. Run `cargo run --example reserve_rollforward` for a keyed temporal recurrence. The existing `cargo run --example solar-lab` serves an interactive solar feasibility example on port 8080 and uses `LiveHistory` for checkpoint and event history. Use `Session` to publish a typed scenario with an expected base ID.

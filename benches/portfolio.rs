@@ -1,11 +1,11 @@
 #[path = "../examples/portfolio/model.rs"]
 mod model;
 
-use graphwright::{Engine, Result, engine::Outcome};
-use model::{Basis, GroupSpec, Portfolio, groups};
+use graphwright::{Engine, engine::Outcome};
+use model::{AnnualPayment, Basis, GroupSpec, Portfolio, ProjectionYears, Rate, groups};
 use std::{hint::black_box, time::Instant};
 
-fn main() -> Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Engine::new();
     let started = Instant::now();
     let baseline = engine.create::<Portfolio>(groups(30, 40))?;
@@ -23,24 +23,26 @@ fn main() -> Result<()> {
     }
     let warm = started.elapsed() / 10;
 
+    let rate_shock = Rate::from_fraction(0.01)?;
     let stress = engine.edit(&baseline, |tx| {
         tx.set(tx.model().market.basis, Basis::Stress)?;
-        tx.set(tx.model().market.shock, 0.01)
+        tx.set(tx.model().market.shock, rate_shock)
     })?;
     let started = Instant::now();
     let stress_run = engine.evaluate(&stress, target)?;
     let stress_time = started.elapsed();
     assert!(stress_run.get(target)? > &base_value);
 
+    let new_group = GroupSpec {
+        id: "new".into(),
+        annual_payment: AnnualPayment::from_usd(1_000.0)?,
+        years: ProjectionYears::try_from(10)?,
+    };
     let started = Instant::now();
     let expanded = engine.reconfigure(
         &baseline,
         |companies| {
-            companies[0].groups.push(GroupSpec {
-                id: "new".into(),
-                annual_payment: 1_000.0,
-                years: 10,
-            });
+            companies[0].groups.push(new_group);
             Ok(())
         },
         |_| Ok(()),

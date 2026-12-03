@@ -267,7 +267,9 @@ impl<C, M> LiveHistory<C, M> {
         let revision = checkpoint.current().unwrap();
         let config = revision.configuration.clone();
         let (graph, model) = Graph::build(|builder| compile(builder, &config))?;
-        if graph.description() != revision.topology.as_ref() {
+        if graph.revision() != &revision.topology.revision
+            || graph.revision() != &revision.topology.as_ref().clone().fingerprint()?
+        {
             return Err(crate::state(
                 "compiled topology differs from the saved checkpoint",
             ));
@@ -523,9 +525,7 @@ impl LiveTransaction {
     }
 
     pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
-        let id = self
-            .scenario
-            .apply(input, Some(Arc::new(value)), self.revision)?;
+        let id = self.scenario.apply(input, Some(value), self.revision)?;
         self.changed.insert(id);
         Ok(())
     }

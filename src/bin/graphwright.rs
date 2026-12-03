@@ -136,7 +136,7 @@ fn diff(baseline: &str, candidate: &str, mut options: &[&str]) -> Result<()> {
             _ => return Err(Error::Query(USAGE.into())),
         }
     }
-    let report = baseline.compare_with(&candidate, module, alignment, None)?;
+    let report = baseline.compare_with(&candidate, module, alignment)?;
     output(&report)
 }
 

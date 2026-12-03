@@ -34,7 +34,6 @@ struct PendingNode {
     metadata: NodeDescription,
     default: Option<Erased>,
     constant: Option<Erased>,
-    validator: Option<Arc<Validator>>,
     arguments: Vec<Slots>,
     operation: Option<Computation>,
     configuration_signature: Option<String>,
@@ -143,6 +142,7 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// Register a schema and Serde codec. Deserialization must enforce the type's invariants.
     pub fn register<T: Value + Serialize + DeserializeOwned>(
         &mut self,
         schema: &str,
@@ -152,22 +152,22 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// Register a schema and application-supplied codec for persisted values.
     pub fn register_codec<T: Value>(
         &mut self,
         schema: &str,
         encode: impl Fn(&T) -> Result<Json> + Send + Sync + 'static,
         decode: impl Fn(&Json) -> Result<T> + Send + Sync + 'static,
-        compare: impl Fn(&T, &T, Policy) -> ValueComparison + Send + Sync + 'static,
     ) -> Result<()> {
         self.check_schema::<T>(schema)?;
-        self.registry.insert(schema, encode, decode, compare);
+        self.registry.insert(schema, encode, decode);
         Ok(())
     }
 
     /// Register comparison independently of persistence support.
     pub fn register_comparator<T: Value>(
         &mut self,
-        compare: impl Fn(&T, &T, Policy) -> ValueComparison + Send + Sync + 'static,
+        compare: impl Fn(&T, &T) -> ValueComparison + Send + Sync + 'static,
     ) {
         self.registry.register_comparator(compare);
     }
@@ -461,10 +461,8 @@ impl GraphBuilder {
                 options.label.into()
             },
             description: options.description.into(),
-            unit: options.unit.map(str::to_owned),
             has_default: default.is_some(),
             default: None,
-            validation: None,
         };
         Ok(Input(self.add_node(
             module,
@@ -501,10 +499,8 @@ impl GraphBuilder {
         options: NodeOptions<'_>,
         source: Source,
     ) -> Result<Node<T>> {
-        if options.implementation.is_empty() || !options.policy.valid() {
-            return Err(build(format!(
-                "invalid implementation identity or comparison policy for {name}"
-            )));
+        if options.implementation.is_empty() {
+            return Err(build(format!("empty implementation identity for {name}")));
         }
         if matches!(source, Source::Input(..)) && options.output {
             return Err(build(format!("input {name} cannot be marked an output")));
@@ -536,7 +532,6 @@ impl GraphBuilder {
                 rust_type: type_name::<T>().into(),
                 implementation: options.implementation.into(),
                 callable: None,
-                policy: options.policy,
                 public: options.public,
                 output: options.output,
                 input,
@@ -551,7 +546,6 @@ impl GraphBuilder {
             },
             default,
             constant,
-            validator: None,
             arguments: Vec::new(),
             operation: None,
             configuration_signature: None,
@@ -581,31 +575,9 @@ impl GraphBuilder {
         Ok(())
     }
 
-    pub fn validate_input<T: Value, E: fmt::Display>(
-        &mut self,
-        input: Input<T>,
-        version: &str,
-        validate: impl Fn(&T) -> std::result::Result<(), E> + Send + Sync + 'static,
-    ) -> Result<()> {
-        if version.is_empty() {
-            return Err(build("validator identity must be nonempty"));
-        }
-        let node = self.pending_node(input.0.raw)?;
-        if node.validator.is_some() {
-            return Err(build(format!(
-                "multiple validators for {}",
-                node.metadata.path
-            )));
-        }
-        node.metadata.input.as_mut().unwrap().validation = Some(version.into());
-        node.validator = Some(Arc::new(move |value| {
-            validate(downcast(value)?).map_err(|error| crate::state(error.to_string()))
-        }));
-        Ok(())
-    }
-
-    /// Validate a candidate using borrowed inputs. Missing dependencies leave
-    /// the constraint pending. Computed dependencies are rejected at compile time.
+    /// Check relationships in the whole candidate using borrowed inputs and
+    /// constants. Missing dependencies leave the rule pending. Computed
+    /// dependencies are rejected at compile time.
     pub fn validate_candidate<F: 'static, E: fmt::Display + 'static>(
         &mut self,
         module: &Module,
@@ -845,16 +817,14 @@ impl GraphBuilder {
                     let mut metadata = node.metadata.clone();
                     metadata.schema = schema;
                     if let Some(input) = &mut metadata.input {
-                        if let Some(default) = &node.default
-                            && let Some(codec) = &codec
-                        {
-                            input.default = Some(codec.encode(default)?);
-                        }
-                    } else if let Some(value) = &node.constant {
-                        metadata.constant_value = codec
+                        input.default = node
+                            .default
                             .as_ref()
-                            .map(|codec| codec.encode(value))
-                            .transpose()?;
+                            .zip(codec.as_ref())
+                            .and_then(|(default, codec)| codec.encode(default).ok());
+                    } else if let Some(value) = &node.constant {
+                        metadata.constant_value =
+                            codec.as_ref().and_then(|codec| codec.encode(value).ok());
                     } else if node.operation.is_none() {
                         return Err(build(format!("undefined node {}", metadata.path)));
                     }
@@ -896,7 +866,6 @@ impl GraphBuilder {
                             codec,
                             default: node.default.clone(),
                             constant: node.constant.clone().map(|value| (value, occurrence())),
-                            validator: node.validator.clone(),
                             operation: node.operation.clone(),
                             signature,
                             argument_nodes,
@@ -942,8 +911,7 @@ impl GraphBuilder {
             ports,
             validations: validation_descriptions,
         };
-        let digest = blake3::hash(&serde_json::to_vec(&description)?);
-        description.revision = GraphRevision(digest.to_hex().to_string());
+        description.revision = description.fingerprint()?;
         Ok(Graph(Arc::new(Compiled {
             owner: self.owner,
             description: Arc::new(description),
@@ -979,17 +947,6 @@ fn resolve_argument(argument: &Slots, slots: &[NodeId]) -> (Vec<NodeId>, Argumen
 fn check_names(key: &str, name: &str) -> Result<()> {
     if key.is_empty() || name.is_empty() {
         return Err(build("stable keys and names must be nonempty"));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_input(
-    path: &str,
-    validator: Option<&Validator>,
-    value: &Erased,
-) -> Result<()> {
-    if let Some(validate) = validator {
-        validate(value).map_err(|error| crate::state(format!("invalid input {path}: {error}")))?;
     }
     Ok(())
 }

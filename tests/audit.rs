@@ -5,7 +5,7 @@ use graphwright::{
     graph::InputOptions,
     module,
     persistence::{read_json, write_json},
-    value::{Policy, ValueComparison},
+    value::ValueComparison,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -114,7 +114,6 @@ module! {
     Reading() {
         pub input amount: f64 = 10.0;
 
-        #[graph(policy = Policy::tolerance(0.1, 0.0))]
         pub node measurement: Measurement = value(amount);
 
         pub node null: () = unit();
@@ -128,20 +127,24 @@ fn not_a_number() -> f64 {
 }
 
 #[test]
-fn heterogeneous_live_and_saved_comparison_respect_registered_policies() -> Result<()> {
+fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
     let (graph, model) = Graph::build(|g| {
         g.register_codec::<Measurement>(
             "measurement@1",
             |measurement| Ok(serde_json::to_value(measurement)?),
             |json| Ok(serde_json::from_value(json.clone())?),
-            |a, b, policy| {
-                if a.id == b.id {
-                    policy.compare_f64(a.amount, b.amount)
-                } else {
-                    ValueComparison::Different(serde_json::json!({ "id": [a.id, b.id] }))
-                }
-            },
         )?;
+        g.register_comparator::<Measurement>(|a, b| {
+            let delta = (a.amount - b.amount).abs();
+            let detail = serde_json::json!({ "ids": [a.id, b.id], "absolute_delta": delta });
+            if a.id != b.id || delta > 0.1 {
+                ValueComparison::Different(detail)
+            } else if delta == 0.0 {
+                ValueComparison::Equal
+            } else {
+                ValueComparison::WithinTolerance(detail)
+            }
+        });
         Reading::build(g)
     })?;
     let mut scenario = InputState::with_defaults(&graph)?;
@@ -168,6 +171,30 @@ fn heterogeneous_live_and_saved_comparison_respect_registered_policies() -> Resu
             .status,
         Status::WithinTolerance
     );
+    assert_eq!(
+        saved.compare(candidate.snapshot())?.nodes[id].status,
+        Status::Unavailable
+    );
+    let mut historical = saved.clone();
+    historical.format_version = 1;
+    historical.check_format()?;
+    assert!(historical.compare(candidate.snapshot()).is_err());
+
+    let (serde_only, serde_only_model) = Graph::build(|g| {
+        g.register::<Measurement>("measurement@1")?;
+        Reading::build(g)
+    })?;
+    let run = run_all(&serde_only, &InputState::with_defaults(&serde_only)?)?;
+    assert_eq!(run.get(serde_only_model.measurement)?.amount, 10.0);
+    assert_eq!(run.compare(&run)?.nodes[id].status, Status::Unavailable);
+    assert_eq!(
+        saved
+            .compare_using(candidate.snapshot(), &serde_only, None)?
+            .nodes[id]
+            .status,
+        Status::Unavailable
+    );
+
     assert_eq!(
         saved.compare(candidate.snapshot())?.nodes[graph.node_id(model.nan)?].status,
         Status::Equal

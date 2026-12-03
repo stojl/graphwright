@@ -6,6 +6,7 @@ mod scenario;
 mod session;
 mod snapshots;
 
+pub(crate) use execution::SNAPSHOT_FORMAT;
 pub use execution::{
     DependencyRevision, Execution, ExecutionSettings, NodeRecord, Observation, Outcome, Provenance,
     ResultState, Retention, RunRequest, Snapshot,

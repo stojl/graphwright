@@ -6,12 +6,11 @@ mod inspect;
 
 pub use adapter::{Arguments, Dependency, KeyedProjection, Projection};
 pub use builder::GraphBuilder;
-pub(crate) use builder::validate_input;
 pub use inspect::Inspection;
 
 use crate::{
     Result, query,
-    value::{Codec, Compare, Erased, Policy, Value},
+    value::{Codec, Compare, Erased, Value},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -257,7 +256,6 @@ impl<M> ModuleCollection<M> {
 #[derive(Clone, Copy, Debug)]
 pub struct NodeOptions<'a> {
     pub implementation: &'a str,
-    pub policy: Policy,
     pub public: bool,
     pub output: bool,
 }
@@ -265,7 +263,6 @@ impl<'a> NodeOptions<'a> {
     pub const fn new(implementation: &'a str) -> Self {
         Self {
             implementation,
-            policy: Policy::EXACT,
             public: true,
             output: false,
         }
@@ -277,7 +274,6 @@ pub struct InputOptions<'a> {
     pub node: NodeOptions<'a>,
     pub label: &'a str,
     pub description: &'a str,
-    pub unit: Option<&'a str>,
 }
 impl Default for InputOptions<'_> {
     fn default() -> Self {
@@ -285,7 +281,6 @@ impl Default for InputOptions<'_> {
             node: NodeOptions::new("input@1"),
             label: "",
             description: "",
-            unit: None,
         }
     }
 }
@@ -294,8 +289,6 @@ impl Default for InputOptions<'_> {
 pub struct InputDescription {
     pub label: String,
     pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
     pub has_default: bool,
     #[serde(
         default,
@@ -303,7 +296,6 @@ pub struct InputDescription {
         with = "crate::persistence::optional_json"
     )]
     pub default: Option<Json>,
-    pub validation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -340,7 +332,6 @@ pub struct NodeDescription {
     pub rust_type: String,
     pub implementation: String,
     pub callable: Option<String>,
-    pub policy: Policy,
     pub public: bool,
     pub output: bool,
     pub input: Option<InputDescription>,
@@ -432,6 +423,35 @@ pub struct Description {
 }
 
 impl Description {
+    pub(crate) fn fingerprint(&mut self) -> Result<GraphRevision> {
+        // The serialized description also carries annotations for inspection.
+        // Leave those out of the content hashed for graph matching.
+        let revision = std::mem::take(&mut self.revision.0);
+        let annotations: Vec<_> = self
+            .nodes
+            .values_mut()
+            .filter_map(|node| node.input.as_mut())
+            .map(|input| {
+                (
+                    std::mem::take(&mut input.label),
+                    std::mem::take(&mut input.description),
+                )
+            })
+            .collect();
+        let encoded = serde_json::to_vec(self);
+        self.revision.0 = revision;
+        for (input, (label, description)) in self
+            .nodes
+            .values_mut()
+            .filter_map(|node| node.input.as_mut())
+            .zip(annotations)
+        {
+            input.label = label;
+            input.description = description;
+        }
+        Ok(GraphRevision(blake3::hash(&encoded?).to_hex().to_string()))
+    }
+
     pub fn find(&self, path: &str) -> Option<&NodeId> {
         self.nodes
             .iter()
@@ -506,7 +526,6 @@ pub struct ComputedValue {
 type Operation =
     dyn Fn(&[&Erased]) -> std::result::Result<ComputedValue, OperationFailure> + Send + Sync;
 type BranchSelector = dyn Fn(&Erased) -> Result<usize> + Send + Sync;
-type Validator = dyn Fn(&Erased) -> Result<()> + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) enum Computation {
@@ -570,7 +589,6 @@ pub(crate) struct CompiledNode {
     pub codec: Option<Codec>,
     pub default: Option<Erased>,
     pub constant: Option<(Erased, uuid::Uuid)>,
-    pub validator: Option<Arc<Validator>>,
     pub operation: Option<Computation>,
     pub signature: Option<Arc<OperationSignature>>,
     pub argument_nodes: Vec<NodeId>,
@@ -606,6 +624,7 @@ impl Graph {
     pub fn description(&self) -> &Description {
         &self.0.description
     }
+    /// Fingerprint of the recorded model structure, excluding input labels and descriptions.
     pub fn revision(&self) -> &GraphRevision {
         &self.description().revision
     }

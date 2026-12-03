@@ -218,7 +218,7 @@ fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result
         type Config = ();
         fn build(builder: &mut graphwright::GraphBuilder, (): ()) -> Result<Self> {
             let root = builder.root("report", "Report", "report")?;
-            builder.register_comparator::<Opaque>(|a, b, _| {
+            builder.register_comparator::<Opaque>(|a, b| {
                 if a.0 == b.0 {
                     ValueComparison::Equal
                 } else {
@@ -287,7 +287,7 @@ fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result
     assert!(original.compare(&other_run).is_err());
     assert_eq!(
         original
-            .compare_with(&other_run, None, Alignment::StableKeys, None)?
+            .compare_with(&other_run, None, Alignment::StableKeys)?
             .nodes[id]
             .status,
         Status::Equal

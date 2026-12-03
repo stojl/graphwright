@@ -4,7 +4,7 @@
   "model_schema_version": 3,
   "configuration_schema": "configuration@1",
   "topology": {
-    "revision": "14e30dd141195d56d2fb20122b326afd8f0fc6c7156ddb64edbacd383c48771e",
+    "revision": "8d108caac8899d160a9c701bea4b3eb814f5c8e7a6d7e61f41d1739d55b6c92c",
     "build": "accounts@3",
     "root": "/m7:account",
     "modules": {
@@ -41,11 +41,6 @@
         "rust_type": "i64",
         "implementation": "after-tax@1",
         "callable": "<v4_persistence::Account as graphwright::engine::snapshots::ModelDefinition>::build::{{closure}}",
-        "policy": {
-          "absolute": 0,
-          "relative": 0,
-          "equal_nan": true
-        },
         "public": true,
         "output": false,
         "input": null,
@@ -75,19 +70,13 @@
         "rust_type": "i64",
         "implementation": "input@1",
         "callable": null,
-        "policy": {
-          "absolute": 0,
-          "relative": 0,
-          "equal_nan": true
-        },
         "public": true,
         "output": false,
         "input": {
           "label": "tax",
           "description": "",
           "has_default": true,
-          "default": 2,
-          "validation": null
+          "default": 2
         },
         "constant": false,
         "dependencies": [],
@@ -105,18 +94,12 @@
         "rust_type": "i64",
         "implementation": "input@1",
         "callable": null,
-        "policy": {
-          "absolute": 0,
-          "relative": 0,
-          "equal_nan": true
-        },
         "public": true,
         "output": false,
         "input": {
           "label": "unused",
           "description": "",
-          "has_default": false,
-          "validation": null
+          "has_default": false
         },
         "constant": false,
         "dependencies": [],
@@ -134,19 +117,13 @@
         "rust_type": "i64",
         "implementation": "input@1",
         "callable": null,
-        "policy": {
-          "absolute": 0,
-          "relative": 0,
-          "equal_nan": true
-        },
         "public": true,
         "output": false,
         "input": {
           "label": "principal",
           "description": "",
           "has_default": true,
-          "default": 500,
-          "validation": null
+          "default": 500
         },
         "constant": false,
         "dependencies": [],

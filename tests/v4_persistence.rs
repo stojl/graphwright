@@ -1,5 +1,5 @@
 use graphwright::{
-    Engine, GraphBuilder, Input, ModelDefinition, Node, Result,
+    Engine, GraphBuilder, Input, ModelDefinition, Node, Result, Value,
     graph::{InputOptions, NodeOptions},
     persistence::{
         ExternalArtifact, InputRecordState, MigrationRegistry, ScenarioArtifact, read_json,
@@ -105,15 +105,52 @@ fn configured_manifest_matches_reviewed_fixture() -> Result<()> {
     Ok(())
 }
 
-struct MemberAccounts<const VERSION: u32> {
-    left: Input<i64>,
-    right: Input<i64>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "i64", into = "i64")]
+struct Balance<const SCALE: i64>(i64);
+
+impl<const SCALE: i64> Value for Balance<SCALE> {}
+
+impl<const SCALE: i64> TryFrom<i64> for Balance<SCALE> {
+    type Error = &'static str;
+
+    fn try_from(value: i64) -> std::result::Result<Self, Self::Error> {
+        (value >= 0)
+            .then_some(Self(value))
+            .ok_or("balance cannot be negative")
+    }
 }
 
-impl<const VERSION: u32> ModelDefinition for MemberAccounts<VERSION> {
+impl<const SCALE: i64> From<Balance<SCALE>> for i64 {
+    fn from(balance: Balance<SCALE>) -> Self {
+        balance.0
+    }
+}
+
+impl Balance<1> {
+    fn to_cents(self) -> Result<Balance<100>> {
+        let amount = self.0.checked_mul(100).ok_or_else(|| {
+            graphwright::Error::State("balance exceeds the cent representation".into())
+        })?;
+        Balance::try_from(amount).map_err(|error| graphwright::Error::State(error.into()))
+    }
+}
+
+struct MemberAccounts<const VERSION: u32, const SCALE: i64> {
+    left: Input<Balance<SCALE>>,
+    right: Input<Balance<SCALE>>,
+}
+
+impl<const VERSION: u32, const SCALE: i64> ModelDefinition for MemberAccounts<VERSION, SCALE> {
     type Config = ();
 
     fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
+        let schema = if SCALE == 1 {
+            "balance-in-dollars@1"
+        } else {
+            "balance-in-cents@1"
+        };
+        builder.register::<Balance<SCALE>>(schema)?;
         let root = builder.root("members", "Members", "member-accounts")?;
         let group = builder.collection(&root, "accounts", "accounts")?;
         let declare = |builder: &mut GraphBuilder, id, amount| {
@@ -123,11 +160,8 @@ impl<const VERSION: u32> ModelDefinition for MemberAccounts<VERSION> {
                 &account,
                 "amount",
                 "amount",
-                Some(amount),
-                InputOptions {
-                    unit: Some(if VERSION == 1 { "Dollar" } else { "Cent" }),
-                    ..InputOptions::default()
-                },
+                Some(Balance::<SCALE>::try_from(amount).expect("valid default balance")),
+                InputOptions::default(),
             )
         };
         Ok(Self {
@@ -137,16 +171,21 @@ impl<const VERSION: u32> ModelDefinition for MemberAccounts<VERSION> {
     }
 }
 
+type DollarAccounts = MemberAccounts<1, 1>;
+type CentAccounts = MemberAccounts<2, 100>;
+
 #[test]
 fn module_migrations_run_per_instance_and_preserve_lineage() -> Result<()> {
     let engine = Engine::new();
-    let original = engine.create::<MemberAccounts<1>>(())?;
-    let updated = engine.edit(&original, |tx| tx.set(tx.model().left, 22))?;
+    let original = engine.create::<DollarAccounts>(())?;
+    let updated = engine.edit(&original, |tx| {
+        tx.set(tx.model().left, Balance::try_from(22).unwrap())
+    })?;
     let saved = engine.save(&updated)?;
-    assert!(engine.restore::<MemberAccounts<2>>(&saved).is_err());
+    assert!(engine.restore::<CentAccounts>(&saved).is_err());
     assert!(
         engine
-            .upgrade::<MemberAccounts<2>>(&saved, &MigrationRegistry::default())
+            .upgrade::<CentAccounts>(&saved, &MigrationRegistry::default())
             .is_err()
     );
     let mut registry = MigrationRegistry::default();
@@ -165,27 +204,65 @@ fn module_migrations_run_per_instance_and_preserve_lineage() -> Result<()> {
             .input(&id)?
             .cloned()
             .ok_or_else(|| graphwright::Error::State("missing saved amount".into()))?;
-        record.unit = Some("Cent".into());
-        if let InputRecordState::Present(value) = &record.state {
-            let cents = value
-                .as_i64()
-                .and_then(|dollars| dollars.checked_mul(100))
-                .ok_or_else(|| graphwright::Error::State("invalid dollar balance".into()))?;
-            record.state = InputRecordState::Present(serde_json::json!(cents));
+        assert_eq!(record.schema, "balance-in-dollars@1");
+        if let InputRecordState::Present(value) = record.state {
+            let dollars: Balance<1> = serde_json::from_value(value)?;
+            record.state = InputRecordState::Present(serde_json::to_value(dollars.to_cents()?)?);
         }
+        record.schema = "balance-in-cents@1".into();
         local.replace(record)
     })?;
-    let upgraded = engine.upgrade::<MemberAccounts<2>>(&saved, &registry)?;
+    let upgraded = engine.upgrade::<CentAccounts>(&saved, &registry)?;
     assert_eq!(upgraded.report.module_steps.len(), 2);
     assert_eq!(
         upgraded.scenario.module_migrations,
         upgraded.report.module_steps
     );
-    let candidate = engine.restore::<MemberAccounts<2>>(&upgraded.scenario)?;
+    let candidate = engine.restore::<CentAccounts>(&upgraded.scenario)?;
     assert_eq!(candidate.lineage(), updated.lineage());
-    assert_eq!(candidate.get(candidate.model().left)?, &2200);
-    assert_eq!(candidate.get(candidate.model().right)?, &900);
-    assert_eq!(updated.get(updated.model().left)?, &22);
+    assert_eq!(
+        candidate.get(candidate.model().left)?,
+        &Balance::<100>::try_from(2200).unwrap()
+    );
+    assert_eq!(
+        candidate.get(candidate.model().right)?,
+        &Balance::<100>::try_from(900).unwrap()
+    );
+    assert_eq!(
+        updated.get(updated.model().left)?,
+        &Balance::<1>::try_from(22).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn restore_checks_declared_schema_and_delegates_value_invariants_to_the_codec() -> Result<()> {
+    let engine = Engine::new();
+    let original = engine.create::<DollarAccounts>(())?;
+    let saved = engine.save(&original)?;
+    assert!(matches!(
+        Balance::<1>::try_from(-1),
+        Err("balance cannot be negative")
+    ));
+
+    // The Rust and schema contracts differ even though both types encode as integers
+    // and both models have the same model and module schema versions.
+    assert!(matches!(
+        engine.restore::<MemberAccounts<1, 100>>(&saved),
+        Err(graphwright::Error::State(message)) if message.contains("incompatible saved input schema")
+    ));
+
+    let mut invalid = saved.clone();
+    invalid.inputs[0].state = InputRecordState::Present(serde_json::json!(-1));
+    assert!(matches!(
+        engine.restore::<DollarAccounts>(&invalid),
+        Err(graphwright::Error::Serialization(error)) if error.to_string().contains("balance cannot be negative")
+    ));
+    assert_eq!(engine.save(&original)?.inputs, saved.inputs);
+
+    let mut legacy = serde_json::to_value(&saved)?;
+    legacy["inputs"][0]["unit"] = serde_json::json!("Dollars");
+    assert!(serde_json::from_value::<ScenarioArtifact>(legacy).is_err());
     Ok(())
 }
 
@@ -229,7 +306,7 @@ fn strict_restore_preserves_committed_records_and_rejects_tampering() -> Result<
     missing.inputs.pop();
     assert!(engine.restore::<Account>(&missing).is_err());
     let mut incompatible = artifact.clone();
-    incompatible.inputs[0].schema = "another-unit@1".into();
+    incompatible.inputs[0].schema = "other-balance@1".into();
     assert!(engine.restore::<Account>(&incompatible).is_err());
     let mut malformed = artifact.clone();
     malformed.configuration = serde_json::json!({"unexpected": "structure"});
@@ -264,7 +341,6 @@ fn explicit_historical_upgrade_reports_changes_and_keeps_the_original() -> Resul
             draft.add(graphwright::persistence::InputRecord {
                 id: unused.clone(),
                 schema: "i64@1".into(),
-                unit: None,
                 state: InputRecordState::Missing,
             })
         }
@@ -322,5 +398,75 @@ fn atomic_save_preserves_the_existing_file_if_serialization_fails() -> Result<()
     assert!(write_json_atomic(&Unserializable, &file).is_err());
     assert_eq!(read_json::<i64>(std::fs::File::open(file)?)?, 17);
     assert_eq!(std::fs::read_dir(&temp.0)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn encoding_limits_do_not_prevent_typed_execution_or_cache_reuse() -> Result<()> {
+    #[derive(Debug, PartialEq, Eq)]
+    struct RuntimeValue(u32);
+    impl Value for RuntimeValue {}
+
+    struct RuntimeModel {
+        input: Input<RuntimeValue>,
+        output: Node<RuntimeValue>,
+    }
+
+    impl ModelDefinition for RuntimeModel {
+        type Config = ();
+
+        fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
+            builder.register_codec::<RuntimeValue>(
+                "runtime-value@1",
+                |_| {
+                    Err(graphwright::Error::Query(
+                        "value has no portable payload".into(),
+                    ))
+                },
+                |_| {
+                    Err(graphwright::Error::Query(
+                        "no portable payload can be decoded".into(),
+                    ))
+                },
+            )?;
+            let root = builder.root("runtime", "Runtime", "runtime-model")?;
+            let input = builder.input(
+                &root,
+                "input",
+                "input",
+                Some(RuntimeValue(5)),
+                InputOptions::default(),
+            )?;
+            let output = builder.compute(
+                &root,
+                "output",
+                NodeOptions::new("next-value@1"),
+                (input,),
+                |value: &RuntimeValue| RuntimeValue(value.0 + 1),
+            )?;
+            Ok(Self { input, output })
+        }
+    }
+
+    let engine = Engine::new();
+    let scenario = engine.create::<RuntimeModel>(())?;
+    let model = scenario.model();
+    assert_eq!(scenario.get(model.input)?, &RuntimeValue(5));
+    let execution = engine.evaluate(&scenario, model.output)?;
+    assert_eq!(execution.get(model.output)?, &RuntimeValue(6));
+    let record = execution.record(model.output)?;
+    assert_eq!(
+        record.encoding_error.as_deref(),
+        Some("value has no portable payload")
+    );
+    assert!(record.value.is_none());
+    assert_eq!(
+        engine
+            .evaluate(&scenario, model.output)?
+            .record(model.output)?
+            .outcome,
+        graphwright::engine::Outcome::Reused
+    );
+    assert!(engine.save(&scenario).is_err());
     Ok(())
 }

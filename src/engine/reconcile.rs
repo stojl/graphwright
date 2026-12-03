@@ -1,7 +1,4 @@
-use super::{
-    Change, Commit, InputChange, InputState, input_changes,
-    scenario::{InputValue, checked_value},
-};
+use super::{Change, Commit, InputChange, InputState, input_changes, scenario::InputValue};
 use crate::identity::occurrence;
 use crate::{Graph, Input, ModuleId, NodeId, Result, Value, state};
 use serde::{Deserialize, Serialize};
@@ -131,12 +128,10 @@ impl<'a> Migration<'a> {
 
     pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
         let id = self.candidate.node_id(input)?.clone();
-        let value = Arc::new(value);
         let value = InputValue {
-            value,
+            value: Arc::new(value),
             revision: occurrence(),
         };
-        checked_value(self.candidate, &id, &value.value)?;
         self.values.insert(id, Some(value));
         Ok(())
     }
@@ -167,10 +162,7 @@ impl<'a> Migration<'a> {
         }
         let old = &self.previous_graph.description().nodes[from];
         let new = &self.candidate.description().nodes[to];
-        if old.schema != new.schema
-            || old.input.as_ref().and_then(|input| input.unit.as_ref())
-                != new.input.as_ref().and_then(|input| input.unit.as_ref())
-        {
+        if old.schema != new.schema {
             return Err(state(format!(
                 "incompatible input schemas for {}",
                 new.path
@@ -182,9 +174,6 @@ impl<'a> Migration<'a> {
             return Err(state("input move must map one source to one destination"));
         }
         let value = self.previous.values().get(from).cloned();
-        if let Some(value) = &value {
-            checked_value(self.candidate, to, &value.value)?;
-        }
         self.values.insert(to.clone(), value);
         self.remapped_inputs.insert(from.clone(), to.clone());
         Ok(())
@@ -325,11 +314,6 @@ pub(super) fn prepare(
             let compatible = prior.is_some_and(|prior| {
                 prior.input.is_some()
                     && prior.schema == descriptor.schema
-                    && prior.input.as_ref().and_then(|input| input.unit.as_ref())
-                        == descriptor
-                            .input
-                            .as_ref()
-                            .and_then(|input| input.unit.as_ref())
                     && previous.compiled(id).type_id == next.compiled(id).type_id
                     && same_module_schema(old, new, &descriptor.module)
             });
@@ -408,8 +392,6 @@ pub(super) fn prepare(
             || before_node.type_id != after_node.type_id
             || before.constant != after.constant
             || before.input.is_some() != after.input.is_some()
-            || before.input.as_ref().and_then(|input| input.unit.as_ref())
-                != after.input.as_ref().and_then(|input| input.unit.as_ref())
             || !same_module_schema(old, new, &after.module)
         {
             schema_changed.insert(id.clone());

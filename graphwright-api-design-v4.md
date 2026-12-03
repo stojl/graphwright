@@ -179,7 +179,7 @@ let candidate = engine.edit(&baseline, |tx| {
 
 let before = engine.run_all(&baseline)?;
 let after = engine.run_all(&candidate)?;
-let differences = before.compare(&after, &ComparePolicy::default())?;
+let differences = before.compare(&after)?;
 ```
 
 `create` compiles and initializes a scenario; missing required inputs are represented explicitly. `edit` changes only inputs, retaining the graph and interface. `evaluate` requests one target and its needed ancestors. `run_all` requests every canonical node, including private nodes. Node-level failures are returned as execution outcomes rather than discarding successful independent results; an outer `Err` is for invalid requests or runtime/infrastructure failures.
@@ -1048,11 +1048,11 @@ Compare scenario configuration and inputs separately from execution results. Ali
 let inputs = baseline.compare(&candidate)?;
 let before = engine.run_all(&baseline)?;
 let after = engine.run_all(&candidate)?;
-let diff = before.compare(&after, &ComparePolicy::default())?;
+let diff = before.compare(&after)?;
 let first = diff.first_divergences();
 ```
 
-Comparison is type-specific: exact equality for appropriate discrete values; absolute/relative tolerances for floating-point values; key/time alignment and element summaries for arrays, tables and domain types. Domain code supplies comparison policies for its types, including how to interpret amounts or rates. Specify NaN, infinity, signed zero, missing data and tolerance boundary policies where applicable. Unregistered types report not comparable. A tolerance-based equality is a reporting concept, never a cache equivalence test.
+Comparison is type-specific: exact equality for appropriate discrete values; absolute/relative tolerances for floating-point values; key/time alignment and element summaries for arrays, tables and domain types. Domain code supplies comparison policies for its types, including how to interpret amounts or rates. Specify NaN, infinity, signed zero, missing data and tolerance boundary policies where applicable. Register comparison independently of persistence. A codec describes the wire representation and does not imply a comparison rule for the decoded value. Unregistered types report unavailable. The built-in floating-point comparator uses exact numeric equality, treats signed zeros as equal, and groups NaNs for reporting. Domain comparators may choose other rules or tolerances. Comparison results are excluded from cache equivalence.
 
 Classify independently: input change, structural/argument change, implementation/context change, value divergence, diagnostic/outcome change, and unexplained divergence. A changed input is a candidate cause, not proof of attribution. An unexplained divergence is meaningful only if comparable dependencies, operation, context and recorded evidence are sufficiently complete.
 

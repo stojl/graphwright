@@ -73,7 +73,38 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 /// }
 /// ```
 ///
-/// Private computations are part of the inspectable graph but are inaccessible
+/// Distinct domain types remain incompatible even with identical representations.
+///
+/// ```compile_fail
+/// use graphwright::{module, Value};
+/// struct DiscountRate(f64);
+/// struct Probability(f64);
+/// impl Value for DiscountRate {}
+/// impl Value for Probability {}
+/// fn discount(rate: &DiscountRate) -> f64 { 1.0 / (1.0 + rate.0) }
+/// module! {
+///     WrongDomainType() {
+///         input probability: Probability = Probability(0.05);
+///         pub node factor: f64 = discount(probability);
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use graphwright::{module, Engine, Value};
+/// struct DiscountRate(f64);
+/// impl Value for DiscountRate {}
+/// module! {
+///     Rates() {
+///         pub input discount: DiscountRate = DiscountRate(0.05);
+///     }
+/// }
+/// let engine = Engine::new();
+/// let scenario = engine.create::<Rates>(()).unwrap();
+/// engine.edit(&scenario, |tx| tx.set(tx.model().discount, 0.04)).unwrap();
+/// ```
+///
+////// Private computations are part of the inspectable graph but are inaccessible
 /// as typed members from another module.
 ///
 /// ```compile_fail

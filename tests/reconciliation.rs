@@ -285,28 +285,31 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
     Ok(())
 }
 
+fn within_capacity(populations: &[&f64], capacity: &f64) -> std::result::Result<(), &'static str> {
+    (populations.iter().map(|value| **value).sum::<f64>() <= *capacity)
+        .then_some(())
+        .ok_or("total population exceeds capacity")
+}
+
+module! {
+    CheckedAllocation(config specs: Vec<Spec>) {
+        pub module allocation = Allocation(specs);
+        validate capacity = within_capacity(allocation.groups[*].people, allocation.capacity);
+    }
+}
+
 #[test]
 fn invalid_topology_and_input_batches_roll_back() -> Result<()> {
     let engine = LiveHistory::configured(vec![spec("a", 5.0)], |g, config| {
-        let model = Allocation::build(g, Vec::clone(config))?;
-        for (_, group) in model.groups.iter() {
-            g.validate_input(group.people, "population@1", |people: &f64| {
-                if people.is_finite() && *people >= 0.0 {
-                    Ok(())
-                } else {
-                    Err("population must be nonnegative and finite")
-                }
-            })?;
-        }
-        Ok(model)
+        CheckedAllocation::build(g, Vec::clone(config))
     })?;
     let (initial, receiver) = engine.subscribe();
-    let people = initial.model.groups.get("a")?.people;
+    let people = initial.model.allocation.groups.get("a")?.people;
     assert!(
         engine
             .transaction(|tx| {
-                tx.set(people, 50.0)?;
-                tx.set(people, -1.0)
+                tx.set(people, 10.0)?;
+                tx.set(initial.model.allocation.capacity, 9.0)
             })
             .is_err()
     );
@@ -322,7 +325,7 @@ fn invalid_topology_and_input_batches_roll_back() -> Result<()> {
     assert!(
         engine
             .edit(|config| {
-                config.push(spec("bad-default", -1.0));
+                config.push(spec("over-capacity", 16.0));
                 Ok(())
             })
             .is_err()
@@ -423,7 +426,7 @@ struct Kernel {
     edge: bool,
     version: &'static str,
     multiplier: f64,
-    require_whole_amount: bool,
+    require_ordered_bounds: bool,
 }
 
 type KernelModel = (
@@ -435,16 +438,12 @@ type KernelModel = (
 fn kernel(g: &mut GraphBuilder, config: &Kernel) -> Result<KernelModel> {
     let root = g.root("kernel", "kernel", "kernel@1")?;
     let a = g.input(&root, "a", "a", Some(3.0_f64), InputOptions::default())?;
-    if config.require_whole_amount {
-        g.validate_input(a, "whole-amount@1", |amount: &f64| {
-            if amount.fract() == 0.0 {
-                Ok(())
-            } else {
-                Err("amount must be a whole number")
-            }
+    let b = g.input(&root, "b", "b", Some(8.0_f64), InputOptions::default())?;
+    if config.require_ordered_bounds {
+        g.validate_candidate(&root, "ordered-bounds", (a, b), |low: &f64, high: &f64| {
+            (low <= high).then_some(()).ok_or("low exceeds high")
         })?;
     }
-    let b = g.input(&root, "b", "b", Some(8.0_f64), InputOptions::default())?;
     let stable = g.compute(&root, "stable", NodeOptions::new("double@1"), (b,), doubled)?;
     let changed = g.reserve(
         &root,
@@ -468,7 +467,7 @@ fn operation_version_edge_and_configuration_invalidate_the_same_node_id() -> Res
             edge: false,
             version: "multiply@1",
             multiplier: 1.0,
-            require_whole_amount: false,
+            require_ordered_bounds: false,
         },
         kernel,
     )?;
@@ -499,25 +498,25 @@ fn operation_version_edge_and_configuration_invalidate_the_same_node_id() -> Res
     assert!(
         engine
             .edit(|config| {
-                config.require_whole_amount = true;
+                config.require_ordered_bounds = true;
                 Ok(())
             })
             .is_err()
     );
     assert_eq!(*engine.view().scenario.get(previous.model.0)?, 9.5);
     engine.edit_with(
-        EditContext::new("analyst", "round prior input down"),
+        EditContext::new("analyst", "bring the lower bound within limits"),
         |config| {
-            config.require_whole_amount = true;
+            config.require_ordered_bounds = true;
             Ok(())
         },
         |migration| {
             let id = migration.previous_graph().node_id(previous.model.0)?;
-            migration.set(migration.candidate().rebind_input(id)?, 9.0)
+            migration.set(migration.candidate().rebind_input(id)?, 8.0)
         },
     )?;
     let migrated = engine.view();
-    assert_eq!(*migrated.scenario.get(migrated.model.0)?, 9.0);
+    assert_eq!(*migrated.scenario.get(migrated.model.0)?, 8.0);
     Ok(())
 }
 
@@ -560,5 +559,90 @@ fn compatible_scenario_persistence_keeps_missing_inputs_and_checks_schema() -> R
         )
     })?;
     assert!(saved.migrate_saved(&incompatible).is_err());
+    Ok(())
+}
+
+fn bounded_amount(amount: &u32, limit: &u32) -> std::result::Result<(), &'static str> {
+    (amount <= limit)
+        .then_some(())
+        .ok_or("amount exceeds limit")
+}
+
+fn doubled_amount(amount: &u32) -> u32 {
+    amount * 2
+}
+
+module! {
+    Captioned(config text: (String, String)) {
+        #[graph(label = &text.0, description = &text.1)]
+        pub input amount: u32 = 3;
+        input limit: u32 = 8;
+        validate bounds = bounded_amount(amount, limit);
+        pub node total: u32 = doubled_amount(amount);
+    }
+}
+
+#[test]
+fn input_annotations_change_inspection_without_changing_model_contracts() -> Result<()> {
+    let engine = Engine::new();
+    let captions = || ("Original".into(), "Original description".into());
+    let renamed = || ("Revised".into(), "Revised description".into());
+    let original = engine.create::<Captioned>(captions())?;
+    let original = engine.edit(&original, |tx| tx.set(tx.model().amount, 6))?;
+    let before = engine.run_all(&original)?;
+    let candidate = engine.reconfigure(
+        &original,
+        |text| {
+            *text = renamed();
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    let id = original.graph().node_id(original.model().amount)?;
+    assert_eq!(candidate.graph().node_id(candidate.model().amount)?, id);
+    assert_eq!(candidate.graph().revision(), original.graph().revision());
+    assert_eq!(
+        candidate.input_version(candidate.model().amount)?,
+        original.input_version(original.model().amount)?
+    );
+    assert!(!original.compare(&candidate)?.topology_changed);
+    let change = candidate.structure_change().unwrap();
+    assert!(change.metadata_only.contains(id));
+    assert!(change.schema_changed.is_empty());
+    let input = candidate.graph().description().nodes[id]
+        .input
+        .as_ref()
+        .unwrap();
+    assert_eq!(input.label, "Revised");
+    assert_eq!(input.description, "Revised description");
+    assert!(matches!(
+        engine.edit(&candidate, |tx| tx.set(tx.model().amount, 9)),
+        Err(Error::Validation(_))
+    ));
+
+    let after = engine.run_all(&candidate)?;
+    assert_eq!(
+        after.record(candidate.model().total)?.outcome,
+        Outcome::Reused
+    );
+    let difference = &before.compare(&after)?.nodes[id];
+    assert!(difference.metadata_changed);
+    assert_eq!(difference.status, Status::Equal);
+
+    let mut saved = engine.save(&original)?;
+    saved.configuration = serde_json::to_value(renamed())?;
+    let restored = engine.restore::<Captioned>(&saved)?;
+    assert_eq!(restored.get(restored.model().amount)?, &6);
+
+    let live =
+        LiveHistory::configured(captions(), |g, config| Captioned::build(g, config.clone()))?;
+    live.transaction(|tx| tx.set(live.view().model.amount, 6))?;
+    let checkpoint: Checkpoint<(String, String)> =
+        serde_json::from_slice(&serde_json::to_vec(&live.checkpoint())?)?;
+    let reopened = LiveHistory::reopen(checkpoint, |g, _| {
+        Captioned::build(g, ("Revised".into(), "Revised description".into()))
+    })?;
+    let view = reopened.view();
+    assert_eq!(view.scenario.get(view.model.amount)?, &6);
     Ok(())
 }

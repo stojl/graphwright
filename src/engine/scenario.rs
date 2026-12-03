@@ -1,7 +1,7 @@
 use crate::identity::occurrence;
 use crate::{
     Error, Graph, Input, NodeId, Result, Value,
-    graph::{GraphRevision, validate_input},
+    graph::GraphRevision,
     query, state,
     value::{Erased, downcast},
 };
@@ -154,8 +154,7 @@ impl InputState {
     }
 
     pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
-        self.apply(input, Some(Arc::new(value)), occurrence())
-            .map(|_| ())
+        self.apply(input, Some(value), occurrence()).map(|_| ())
     }
 
     pub fn reset<T: Value>(&mut self, input: Input<T>) -> Result<()> {
@@ -194,14 +193,6 @@ impl InputState {
 
     pub(super) fn validate(&mut self, graph: &Graph) -> Result<()> {
         let mut violations = Vec::new();
-        for (id, value) in self.values() {
-            if let Err(error) = checked_value(graph, id, &value.value) {
-                violations.push(ValidationViolation {
-                    path: graph.description().nodes[id].path.clone(),
-                    message: error.to_string(),
-                });
-            }
-        }
         let mut pending = Vec::new();
         for validator in graph.validations() {
             let values: Option<Vec<_>> = validator
@@ -247,16 +238,17 @@ impl InputState {
     pub(super) fn apply<T: Value>(
         &mut self,
         input: Input<T>,
-        value: Option<Erased>,
+        value: Option<T>,
         revision: Uuid,
     ) -> Result<NodeId> {
         let Data::Attached { graph, values } = &mut self.data else {
             return Err(state("restore the scenario before editing it"));
         };
         let id = graph.node_id(input)?.clone();
-        let value = value.or_else(|| graph.compiled(&id).default.clone());
+        let value = value
+            .map(|value| Arc::new(value) as Erased)
+            .or_else(|| graph.compiled(&id).default.clone());
         if let Some(value) = value {
-            checked_value(graph, &id, &value)?;
             Arc::make_mut(values).insert(
                 id.clone(),
                 InputValue {
@@ -414,7 +406,6 @@ fn decode(graph: &Graph, saved: &StoredScenario) -> Result<InputState> {
                 state(format!("missing codec for saved input {}", metadata.path,))
             })?;
             let value = codec.decode(&stored_value.value)?;
-            checked_value(graph, id, &value)?;
             inputs.insert(
                 id.clone(),
                 InputValue {
@@ -425,18 +416,6 @@ fn decode(graph: &Graph, saved: &StoredScenario) -> Result<InputState> {
         }
     }
     Ok(InputState::attached(graph.clone(), inputs, saved.revision))
-}
-
-pub(crate) fn checked_value(graph: &Graph, id: &NodeId, value: &Erased) -> Result<()> {
-    let descriptor = &graph.description().nodes[id];
-    let compiled = graph.compiled(id);
-    if value.as_ref().type_id() != compiled.type_id {
-        return Err(state(format!(
-            "incompatible value type for {}",
-            descriptor.path
-        )));
-    }
-    validate_input(&descriptor.path, compiled.validator.as_deref(), value)
 }
 
 impl Serialize for InputState {

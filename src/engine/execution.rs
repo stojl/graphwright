@@ -10,7 +10,7 @@ use crate::{
         OperationSignature,
     },
     query,
-    value::{Erased, Policy, downcast},
+    value::{Codec, Compare, Erased, Registry, ValueComparison, downcast},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -134,6 +134,8 @@ pub struct NodeRecord {
     pub encoding_error: Option<String>,
 }
 
+pub(crate) const SNAPSHOT_FORMAT: u32 = 2;
+
 /// A serializable record of a run, including skipped and private nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -164,7 +166,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn check_format(&self) -> Result<()> {
-        if self.format_version > 1 {
+        if self.format_version > SNAPSHOT_FORMAT {
             return Err(query(format!(
                 "unsupported execution evidence format {}",
                 self.format_version
@@ -210,12 +212,14 @@ impl Snapshot {
             .count()
     }
 
+    /// Compare saved results using built-in value comparators. Use
+    /// [Self::compare_using] for application-registered comparators.
     pub fn compare(&self, candidate: &Self) -> Result<Report> {
-        self.compare_with(candidate, None, Alignment::Lineage, None)
+        self.compare_with(candidate, None, Alignment::Lineage)
     }
 
     pub fn compare_module(&self, candidate: &Self, module: &ModuleId) -> Result<Report> {
-        self.compare_with(candidate, Some(module), Alignment::Lineage, None)
+        self.compare_with(candidate, Some(module), Alignment::Lineage)
     }
 
     pub fn compare_with(
@@ -223,9 +227,14 @@ impl Snapshot {
         candidate: &Self,
         module: Option<&ModuleId>,
         alignment: Alignment,
-        policy: Option<Policy>,
     ) -> Result<Report> {
-        audit::compare(self, candidate, module, alignment, policy, |_, _, _| None)
+        audit::compare(self, candidate, module, alignment, |id| {
+            let comparison = candidate.graph.nodes[id]
+                .schema
+                .as_deref()
+                .and_then(Registry::builtin_comparison);
+            self.compare_encoded(candidate, id, comparison)
+        })
     }
 
     /// Compare saved results using codecs and comparators from a compatible graph.
@@ -235,27 +244,43 @@ impl Snapshot {
         graph: &Graph,
         module: Option<&ModuleId>,
     ) -> Result<Report> {
-        audit::compare(
-            self,
-            candidate,
-            module,
-            Alignment::Lineage,
-            None,
-            |id, policy, opaque| {
-                if opaque
-                    || graph.description().nodes.get(id)?.schema
-                        != candidate.graph.nodes.get(id)?.schema
-                {
-                    return None;
-                }
-                let codec = graph.compiled(id).codec.as_ref()?;
-                let compare = graph.comparator(graph.compiled(id).type_id)?;
-                let a = self.records.get(id)?.value.as_ref()?;
-                let b = candidate.records.get(id)?.value.as_ref()?;
-                Some((|| compare(&codec.decode(a)?, &codec.decode(b)?, policy))())
-            },
-        )
+        audit::compare(self, candidate, module, Alignment::Lineage, |id| {
+            self.compare_encoded(candidate, id, compatible_comparison(graph, candidate, id))
+        })
     }
+
+    fn compare_encoded(
+        &self,
+        candidate: &Self,
+        id: &NodeId,
+        comparison: Option<(&Codec, &Compare)>,
+    ) -> Result<Option<ValueComparison>> {
+        let Some((codec, compare)) = comparison else {
+            return Ok(None);
+        };
+        let values = self.records[id]
+            .value
+            .as_ref()
+            .zip(candidate.records[id].value.as_ref());
+        values
+            .map(|(a, b)| compare(&codec.decode(a)?, &codec.decode(b)?))
+            .transpose()
+    }
+}
+
+fn compatible_comparison<'a>(
+    graph: &'a Graph,
+    snapshot: &Snapshot,
+    id: &NodeId,
+) -> Option<(&'a Codec, &'a Compare)> {
+    let schema = snapshot.graph.nodes[id].schema.as_ref()?;
+    graph.description().nodes.get(id)?;
+    let node = graph.compiled(id);
+    let codec = node
+        .codec
+        .as_ref()
+        .filter(|codec| &codec.schema == schema)?;
+    Some((codec, graph.comparator(node.type_id)?))
 }
 
 #[derive(Clone)]
@@ -357,11 +382,11 @@ impl Execution {
     }
 
     pub fn compare(&self, candidate: &Self) -> Result<Report> {
-        self.compare_with(candidate, None, Alignment::Lineage, None)
+        self.compare_with(candidate, None, Alignment::Lineage)
     }
 
     pub fn compare_module(&self, candidate: &Self, module: &ModuleId) -> Result<Report> {
-        self.compare_with(candidate, Some(module), Alignment::Lineage, None)
+        self.compare_with(candidate, Some(module), Alignment::Lineage)
     }
 
     pub fn compare_with(
@@ -369,27 +394,26 @@ impl Execution {
         candidate: &Self,
         module: Option<&ModuleId>,
         alignment: Alignment,
-        policy: Option<Policy>,
     ) -> Result<Report> {
         audit::compare(
             &self.snapshot,
             &candidate.snapshot,
             module,
             alignment,
-            policy,
-            |id, policy, opaque| {
-                let (a, b) = (self.values.get(id)?, candidate.values.get(id)?);
+            |id| {
                 let before_type = self.graph.compiled(id).type_id;
                 let after_type = candidate.graph.compiled(id).type_id;
                 if before_type == after_type
                     && let Some(compare) = candidate.graph.comparator(after_type)
+                    && let Some((a, b)) = self.values.get(id).zip(candidate.values.get(id))
                 {
-                    return Some(compare(a, b, policy));
+                    return compare(a, b).map(Some);
                 }
-                if opaque {
-                    return Arc::ptr_eq(a, b).then_some(Ok(crate::value::ValueComparison::Equal));
-                }
-                None
+                self.snapshot.compare_encoded(
+                    &candidate.snapshot,
+                    id,
+                    compatible_comparison(&candidate.graph, &candidate.snapshot, id),
+                )
             },
         )
     }
@@ -451,7 +475,7 @@ impl Prepared {
         let instant = Instant::now();
         let mut run = Run {
             snapshot: Snapshot {
-                format_version: 1,
+                format_version: SNAPSHOT_FORMAT,
                 id: occurrence(),
                 graph: self.graph.description_arc(),
                 graph_revision_id: self.graph.revision_id(),

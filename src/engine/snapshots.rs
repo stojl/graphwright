@@ -197,8 +197,6 @@ impl<M: ModelDefinition> Scenario<M> {
             let difference = match (old, new) {
                 (Some(old), Some(new))
                     if old.schema != new.schema
-                        || old.input.as_ref().and_then(|input| input.unit.as_ref())
-                            != new.input.as_ref().and_then(|input| input.unit.as_ref())
                         || self.graph.compiled(id).type_id
                             != candidate.graph.compiled(id).type_id =>
                 {

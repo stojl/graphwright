@@ -16,11 +16,10 @@ const FORMAT: u32 = 1;
 
 /// One committed input and its registered semantic schema.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputRecord {
     pub id: NodeId,
     pub schema: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
     pub state: InputRecordState,
 }
 
@@ -244,7 +243,6 @@ impl Engine {
                     Ok(InputRecord {
                         id: id.clone(),
                         schema: codec.schema.clone(),
-                        unit: node.input.as_ref().and_then(|input| input.unit.clone()),
                         state,
                     })
                 })
@@ -396,7 +394,6 @@ impl Engine {
                 InputRecord {
                     id: id.clone(),
                     schema: codec.schema.clone(),
-                    unit: node.input.as_ref().and_then(|input| input.unit.clone()),
                     state: InputRecordState::Present(codec.encode(value)?),
                 },
             );
@@ -478,12 +475,6 @@ fn restore_inputs(graph: &Graph, artifact: &ScenarioArtifact) -> Result<InputSta
         let record = records
             .remove(id)
             .ok_or_else(|| state(format!("missing saved record for {}", node.path)))?;
-        if record.unit != node.input.as_ref().and_then(|input| input.unit.clone()) {
-            return Err(state(format!(
-                "incompatible saved input unit for {}",
-                node.path
-            )));
-        }
         let codec = graph
             .compiled(id)
             .codec

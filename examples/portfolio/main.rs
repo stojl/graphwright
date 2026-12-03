@@ -1,26 +1,30 @@
 mod model;
 
-use graphwright::{Engine, Result, Targets};
-use model::{Basis, GroupSpec, Portfolio, groups};
+use graphwright::{Engine, Targets};
+use model::{AnnualPayment, Basis, GroupSpec, Portfolio, ProjectionYears, Rate, groups};
 
-fn main() -> Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Engine::new();
     let initial = engine.create::<Portfolio>(groups(2, 3))?;
     let liability = initial.model().liability;
     let baseline = engine.evaluate(&initial, liability)?;
 
+    let rate_shock = Rate::from_fraction(0.015)?;
     let stress = engine.edit(&initial, |tx| {
         let basis = tx.model().market.basis;
         let shock = tx.model().market.shock;
         tx.set(basis, Basis::Stress)?;
-        tx.set(shock, 0.015)
+        tx.set(shock, rate_shock)
     })?;
     let stress_result = engine.evaluate(&stress, liability)?;
     let stress_diff = baseline.compare(&stress_result)?;
     assert!(stress_result.get(liability)? > baseline.get(liability)?);
     let sensitivity = engine.sweep(
         &initial,
-        vec![("low discount", 0.04), ("high discount", 0.06)],
+        vec![
+            ("low discount", Rate::from_fraction(0.04)?),
+            ("high discount", Rate::from_fraction(0.06)?),
+        ],
         2.try_into().unwrap(),
         |tx, rate| tx.set(tx.model().market.discount, rate),
         |model| Targets::new().with(model.liability),
@@ -30,6 +34,7 @@ fn main() -> Result<()> {
         println!("{} {:.2}", case.key, result.execution.get(liability)?);
     }
 
+    let payment = AnnualPayment::from_usd(120_000.0)?;
     let active = engine.edit(&initial, |tx| {
         let group = tx
             .model()
@@ -37,16 +42,17 @@ fn main() -> Result<()> {
             .get("company_0")?
             .groups
             .get("group_0")?;
-        tx.set(group.payment, 120_000.0)
+        tx.set(group.payment, payment)
     })?;
+    let new_group = GroupSpec {
+        id: "new_beneficiaries".into(),
+        annual_payment: AnnualPayment::from_usd(55_000.0)?,
+        years: ProjectionYears::try_from(25)?,
+    };
     let expanded = engine.reconfigure(
         &active,
         |config| {
-            config[0].groups.push(GroupSpec {
-                id: "new_beneficiaries".into(),
-                annual_payment: 55_000.0,
-                years: 25,
-            });
+            config[0].groups.push(new_group);
             Ok(())
         },
         |_| Ok(()),
@@ -57,13 +63,21 @@ fn main() -> Result<()> {
         .get("company_0")?
         .groups
         .get("group_0")?;
-    assert_eq!(expanded.get(active_group.payment)?, &120_000.0);
+    assert_eq!(expanded.get(active_group.payment)?, &payment);
     let expanded_total = expanded.model().liability;
     let expanded_result = engine.evaluate(&expanded, expanded_total)?;
     let clean = Engine::new().evaluate(&expanded, expanded_total)?;
     assert_eq!(
         expanded_result.get(expanded_total)?,
         clean.get(expanded_total)?
+    );
+
+    let saved = engine.save(&expanded)?;
+    let restored = engine.restore::<Portfolio>(&saved)?;
+    let restored_result = engine.evaluate(&restored, restored.model().liability)?;
+    assert_eq!(
+        expanded_result.get(expanded_total)?,
+        restored_result.get(restored.model().liability)?
     );
 
     println!("Base liability {:.2}", baseline.get(liability)?);

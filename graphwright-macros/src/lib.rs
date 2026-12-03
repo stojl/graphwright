@@ -229,17 +229,6 @@ impl Parse for Item {
             .call(Attribute::parse_outer)?
             .into_iter()
             .map(|attribute| {
-                if attribute.path().is_ident("range") {
-                    let value: Expr = attribute.parse_args()?;
-                    return Ok(vec![(format_ident!("range"), value)]);
-                }
-                if attribute.path().is_ident("unit") {
-                    let unit: Expr = attribute.parse_args()?;
-                    return Ok(vec![(
-                        format_ident!("unit"),
-                        syn::parse_quote!(stringify!(#unit)),
-                    )]);
-                }
                 if !attribute.path().is_ident("graph") {
                     return Err(Error::new_spanned(attribute, "unknown model attribute"));
                 }
@@ -749,16 +738,6 @@ impl Generator {
                 self.phases.declare.push(quote! {
                     let #slot = #builder.input::<#ty>(&#scope, #key, #name, #default, #options)?;
                 });
-                if let Some((_, range)) = item.options.iter().find(|(option, _)| option == "range")
-                {
-                    let bounds = self.phases.slot();
-                    self.phases.declare.push(quote! {
-                        let #bounds = #range;
-                        #builder.validate_input(#slot, stringify!(#range), move |value: &#ty| {
-                            #bounds.contains(value).then_some(()).ok_or("value is outside its declared range")
-                        })?;
-                    });
-                }
                 Ok(quote!(#gw::Input<#ty>))
             }
             Kind::Constant { ty, value } => {
@@ -994,16 +973,8 @@ fn options(
 ) -> Result<Tokens> {
     let public = !matches!(item.visibility, Visibility::Inherited);
     let name = readable(&item.name);
-    let mut node = BTreeMap::from([
-        ("implementation", implementation),
-        ("policy", quote!(#gw::value::Policy::EXACT)),
-        ("output", output),
-    ]);
-    let mut fields = BTreeMap::from([
-        ("label", quote!(#name)),
-        ("description", quote!("")),
-        ("unit", quote!(None)),
-    ]);
+    let mut node = BTreeMap::from([("implementation", implementation), ("output", output)]);
+    let mut fields = BTreeMap::from([("label", quote!(#name)), ("description", quote!(""))]);
     let mut seen = BTreeSet::new();
     for (field, expr) in &item.options {
         let ident = field.to_string();
@@ -1011,8 +982,6 @@ fn options(
             return Err(Error::new(field.span(), "duplicate graph option"));
         }
         match ident.as_str() {
-            "range" if input => {}
-            "unit" if input => *fields.get_mut("unit").unwrap() = quote!(Some(#expr)),
             "output" if input => {
                 return Err(Error::new(field.span(), "inputs cannot be marked outputs"));
             }
@@ -1023,13 +992,12 @@ fn options(
             _ => return Err(Error::new(field.span(), "unknown graph option")),
         }
     }
-    let [implementation, policy, output] =
-        ["implementation", "policy", "output"].map(|key| &node[key]);
-    let node = quote!(#gw::graph::NodeOptions { implementation: #implementation, policy: #policy, public: #public, output: #output });
+    let [implementation, output] = ["implementation", "output"].map(|key| &node[key]);
+    let node = quote!(#gw::graph::NodeOptions { implementation: #implementation, public: #public, output: #output });
     if input {
-        let [label, description, unit] = ["label", "description", "unit"].map(|key| &fields[key]);
+        let [label, description] = ["label", "description"].map(|key| &fields[key]);
         Ok(
-            quote!(#gw::graph::InputOptions { node: #node, label: #label, description: #description, unit: #unit }),
+            quote!(#gw::graph::InputOptions { node: #node, label: #label, description: #description }),
         )
     } else {
         Ok(node)
