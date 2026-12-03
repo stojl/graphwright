@@ -1,11 +1,11 @@
 use super::{
-    Engine, Execution, ExecutionSettings, InputState, Migration, RunRequest, Snapshot,
-    StructureChange, execution::Prepared, reconcile, scenario::InputEdit,
+    Engine, Execution, ExecutionSettings, Migration, ParamState, RunRequest, Snapshot,
+    StructureChange, execution::Prepared, reconcile, scenario::ParamEdit,
 };
 use crate::identity::occurrence;
 
 use crate::{
-    Error, Graph, GraphBuilder, Input, NodeId, Result, Value,
+    Error, Graph, GraphBuilder, NodeId, Param, Result, Value,
     graph::GraphRevision,
     persistence::{CHECKPOINT_FORMAT, Checkpoint, Revision},
 };
@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 type Compiler<C, M> = dyn Fn(&mut GraphBuilder, &C) -> Result<M> + Send + Sync;
 
-/// Attribute an input or structural transaction to a caller and command.
+/// Attribute an param or structural transaction to a caller and command.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditContext {
     pub actor: String,
@@ -39,7 +39,7 @@ impl EditContext {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputChange {
+pub struct ParamChange {
     pub id: NodeId,
     pub previous: Option<Uuid>,
     pub current: Option<Uuid>,
@@ -47,7 +47,7 @@ pub struct InputChange {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
-    Inputs(Vec<InputChange>),
+    Params(Vec<ParamChange>),
     Structure(Box<StructureChange>),
 }
 
@@ -81,13 +81,13 @@ pub struct Event {
     pub kind: EventKind,
 }
 
-/// An atomically observed model, its typed interface, and input state.
+/// An atomically observed model, its typed interface, and param state.
 pub struct View<C, M> {
     pub configuration: Arc<C>,
     pub model: Arc<M>,
     pub graph: Graph,
     pub structure: Uuid,
-    pub scenario: InputState,
+    pub scenario: ParamState,
     pub latest: Option<Arc<Snapshot>>,
     pub execution: Option<Arc<Execution>>,
 }
@@ -162,11 +162,11 @@ impl LiveHistory {
     }
 
     pub fn new_with_retention(graph: Graph, retention: LiveRetention) -> Result<Self> {
-        let scenario = InputState::with_defaults(&graph)?;
+        let scenario = ParamState::with_defaults(&graph)?;
         Ok(Self::from_parts(graph, (), (), scenario, None, retention))
     }
 
-    pub fn with_scenario(graph: Graph, scenario: InputState) -> Result<Self> {
+    pub fn with_scenario(graph: Graph, scenario: ParamState) -> Result<Self> {
         let scenario = scenario.restore(&graph)?;
         Ok(Self::from_parts(
             graph,
@@ -210,7 +210,7 @@ impl<C, M> LiveHistory<C, M> {
         retention: LiveRetention,
     ) -> Result<Self> {
         let (graph, model) = Graph::build(|builder| compile(builder, &config))?;
-        let scenario = InputState::with_defaults(&graph)?;
+        let scenario = ParamState::with_defaults(&graph)?;
         Ok(Self::from_parts(
             graph,
             config,
@@ -225,7 +225,7 @@ impl<C, M> LiveHistory<C, M> {
         graph: Graph,
         config: C,
         model: M,
-        scenario: InputState,
+        scenario: ParamState,
         compiler: Option<Arc<Compiler<C, M>>>,
         retention: LiveRetention,
     ) -> Self {
@@ -297,7 +297,7 @@ impl<C, M> LiveHistory<C, M> {
     }
 
     /// Capture the current state and history together. Serialization requires
-    /// registered codecs for all stored input types and a serializable configuration.
+    /// registered codecs for all stored param types and a serializable configuration.
     pub fn checkpoint(&self) -> Checkpoint<C> {
         let live = self.lock();
         Checkpoint {
@@ -387,7 +387,7 @@ impl<C, M> LiveHistory<C, M> {
     }
 
     pub fn transaction(&self, edit: impl FnOnce(&mut LiveTransaction) -> Result<()>) -> Result<()> {
-        self.transaction_as(EditContext::new("", "edit inputs"), edit)
+        self.transaction_as(EditContext::new("", "edit params"), edit)
     }
 
     pub fn transaction_as(
@@ -399,16 +399,21 @@ impl<C, M> LiveHistory<C, M> {
         let mut tx = LiveTransaction {
             scenario: initial.scenario.clone(),
             changed: BTreeSet::new(),
+            invalidated: BTreeSet::new(),
         };
         tx.scenario.set_revision(occurrence());
         edit(&mut tx)?;
-        if tx.changed.is_empty() {
+        if tx.changed.is_empty() && tx.invalidated.is_empty() {
             return Ok(());
         }
         tx.scenario.validate(&initial.graph)?;
 
-        let changes = input_changes(&initial.scenario, &tx.scenario, tx.changed.iter());
-        let invalidated = Arc::new(initial.graph.affected(tx.changed));
+        let changes = param_changes(&initial.scenario, &tx.scenario, tx.changed.iter());
+        let invalidated = Arc::new(
+            initial
+                .graph
+                .affected(tx.changed.into_iter().chain(tx.invalidated)),
+        );
         let commit = Arc::new(Commit {
             id: occurrence(),
             at: SystemTime::now(),
@@ -419,15 +424,15 @@ impl<C, M> LiveHistory<C, M> {
             structure: initial.structure,
             previous_scenario: initial.scenario.revision(),
             scenario: tx.scenario.revision(),
-            change: Change::Inputs(changes),
+            change: Change::Params(changes),
             invalidated,
         });
-        self.publish_inputs(&initial, tx.scenario, commit)?;
+        self.publish_params(&initial, tx.scenario, commit)?;
         Ok(())
     }
 
-    /// Atomically replace current input values with a saved scenario for this graph.
-    pub fn restore(&self, scenario: InputState, context: EditContext) -> Result<Arc<Commit>> {
+    /// Atomically replace current param values with a saved scenario for this graph.
+    pub fn restore(&self, scenario: ParamState, context: EditContext) -> Result<Arc<Commit>> {
         let initial = self.view();
         let mut scenario = scenario.restore(&initial.graph)?;
         scenario.set_lineage(initial.scenario.lineage());
@@ -440,7 +445,7 @@ impl<C, M> LiveHistory<C, M> {
             .chain(scenario.values().keys())
             .cloned()
             .collect();
-        let changes = input_changes(&initial.scenario, &scenario, touched.iter());
+        let changes = param_changes(&initial.scenario, &scenario, touched.iter());
         let invalidated = Arc::new(initial.graph.affected(touched));
         let commit = Arc::new(Commit {
             id: occurrence(),
@@ -452,17 +457,17 @@ impl<C, M> LiveHistory<C, M> {
             structure: initial.structure,
             previous_scenario: initial.scenario.revision(),
             scenario: scenario.revision(),
-            change: Change::Inputs(changes),
+            change: Change::Params(changes),
             invalidated,
         });
-        self.publish_inputs(&initial, scenario, commit.clone())?;
+        self.publish_params(&initial, scenario, commit.clone())?;
         Ok(commit)
     }
 
-    fn publish_inputs(
+    fn publish_params(
         &self,
         initial: &View<C, M>,
-        scenario: InputState,
+        scenario: ParamState,
         commit: Arc<Commit>,
     ) -> Result<()> {
         let mut live = self.lock();
@@ -476,7 +481,7 @@ impl<C, M> LiveHistory<C, M> {
         Ok(())
     }
 
-    /// Open an immutable execution against the current graph and input state.
+    /// Open an immutable execution against the current graph and param state.
     /// Once opened, the run can be executed later or on a separate thread.
     pub fn begin_run(
         &self,
@@ -588,8 +593,8 @@ impl<C: Clone, M> LiveHistory<C, M> {
         self.edit_with(EditContext::new("", "edit structure"), edit, |_| Ok(()))
     }
 
-    /// Supply explicit migrations, for example to convert an input's schema or
-    /// initialize a new required input in the same transaction.
+    /// Supply explicit migrations, for example to convert an param's schema or
+    /// initialize a new required param in the same transaction.
     pub fn edit_with(
         &self,
         context: EditContext,
@@ -608,38 +613,53 @@ impl<C: Clone, M> LiveHistory<C, M> {
     }
 }
 
-/// A staged input-value edit.
+/// A staged param-value edit.
 pub struct LiveTransaction {
-    scenario: InputState,
+    scenario: ParamState,
     changed: BTreeSet<NodeId>,
+    invalidated: BTreeSet<NodeId>,
 }
 
 impl LiveTransaction {
-    pub fn get<T: Value>(&self, input: Input<T>) -> Result<&T> {
-        self.scenario.get(input)
+    pub fn get<T: Value>(&self, param: Param<T>) -> Result<&T> {
+        self.scenario.get(param)
     }
 
-    pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
+    pub fn set<T: Value>(&mut self, param: Param<T>, value: T) -> Result<()> {
         let id = self
             .scenario
-            .stage(input, InputEdit::Set(value), self.scenario.revision())?;
+            .stage(param, ParamEdit::Set(value), self.scenario.revision())?;
         self.changed.insert(id);
         Ok(())
     }
 
-    pub fn reset<T: Value>(&mut self, input: Input<T>) -> Result<()> {
+    pub fn reset<T: Value>(&mut self, param: Param<T>) -> Result<()> {
         let id = self
             .scenario
-            .stage(input, InputEdit::Reset, self.scenario.revision())?;
+            .stage(param, ParamEdit::Reset, self.scenario.revision())?;
         self.changed.insert(id);
         Ok(())
     }
 
-    pub fn clear<T: Value>(&mut self, input: Input<T>) -> Result<()> {
+    pub fn clear<T: Value>(&mut self, param: Param<T>) -> Result<()> {
         let id = self
             .scenario
-            .stage(input, InputEdit::Clear, self.scenario.revision())?;
+            .stage(param, ParamEdit::Clear, self.scenario.revision())?;
         self.changed.insert(id);
+        Ok(())
+    }
+
+    /// Request a fresh result for this computed node when it is next demanded.
+    pub fn invalidate<T: Value>(&mut self, node: impl Into<crate::Node<T>>) -> Result<()> {
+        let id = self.scenario.graph()?.node_id(node)?.clone();
+        self.invalidate_id(&id)
+    }
+
+    pub fn invalidate_id(&mut self, id: &NodeId) -> Result<()> {
+        if !self.invalidated.contains(id) {
+            self.scenario.invalidate(id)?;
+            self.invalidated.insert(id.clone());
+        }
         Ok(())
     }
 }
@@ -749,12 +769,12 @@ fn check_view<C, M>(actual: &View<C, M>, expected: &View<C, M>) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::engine) fn input_changes<'a>(
-    previous: &InputState,
-    current: &InputState,
+pub(in crate::engine) fn param_changes<'a>(
+    previous: &ParamState,
+    current: &ParamState,
     ids: impl Iterator<Item = &'a NodeId>,
-) -> Vec<InputChange> {
-    ids.map(|id| InputChange {
+) -> Vec<ParamChange> {
+    ids.map(|id| ParamChange {
         id: id.clone(),
         previous: previous.values().get(id).map(|value| value.revision),
         current: current.values().get(id).map(|value| value.revision),

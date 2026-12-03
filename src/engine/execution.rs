@@ -1,6 +1,6 @@
 use super::{
-    ExecutionId, ExternalArtifact, IdentityMigration, InputState, ModelLineageId, ModuleUpgrade,
-    ScenarioId, SourceKind, SourceOrigin, scenario::InputValue,
+    ExecutionId, IdentityMigration, InvalidationGeneration, ModelLineageId, ModuleUpgrade,
+    ParamState, ScenarioId, SourceKind, SourceOrigin, scenario::ParamValue,
 };
 use crate::identity::occurrence;
 use crate::{
@@ -44,9 +44,11 @@ pub struct ExecutionSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
-    Input,
+    #[serde(alias = "Input")]
+    Param,
     Constant,
-    MissingInput,
+    #[serde(alias = "MissingInput")]
+    MissingParam,
     Evaluated,
     Reused,
     Failed,
@@ -68,7 +70,7 @@ pub enum Retention {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultState {
     NotRequested,
-    MissingInput,
+    MissingParam,
     Ready,
     Failed,
     Blocked,
@@ -106,6 +108,9 @@ pub struct Provenance {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeRecord {
     pub outcome: Outcome,
+    /// Cache generation selected by this execution for a demanded operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidation_generation: Option<InvalidationGeneration>,
     pub provenance: Option<Provenance>,
     pub duration: Duration,
     pub error: Option<String>,
@@ -136,10 +141,12 @@ pub struct NodeRecord {
         with = "crate::persistence::optional_json"
     )]
     pub value: Option<Json>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_fingerprint: Option<String>,
     pub encoding_error: Option<String>,
 }
 
-pub(crate) const SNAPSHOT_FORMAT: u32 = 2;
+pub(crate) const SNAPSHOT_FORMAT: u32 = 3;
 
 /// A serializable record of a run, including skipped and private nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -165,8 +172,6 @@ pub struct Snapshot {
     pub requested: Vec<NodeId>,
     #[serde(default)]
     pub pending_validations: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub input_sources: BTreeMap<NodeId, ExternalArtifact>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unavailable_producers: BTreeSet<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -214,7 +219,7 @@ impl Snapshot {
     }
 
     /// One actual dependency path from the blocked node to each original
-    /// failure or missing input, including both endpoints.
+    /// failure or missing param, including both endpoints.
     pub fn blocked_paths(&self, id: &NodeId) -> Result<BTreeMap<NodeId, Vec<NodeId>>> {
         let record = self
             .records
@@ -260,11 +265,58 @@ impl Snapshot {
         snapshot
     }
 
+    /// Read the verified inline payload of a recorded value under its schema.
+    /// The caller can decode it using its historical domain codec.
+    pub fn archived_value(&self, id: &NodeId, schema: &str) -> Result<Option<&Json>> {
+        self.check_format()?;
+        let node = self
+            .graph
+            .nodes
+            .get(id)
+            .ok_or_else(|| query(format!("unknown node {id}")))?;
+        if node.schema.as_deref() != Some(schema) {
+            return Err(query(format!("archive schema mismatch for {}", node.path)));
+        }
+        self.verified_value(id)
+    }
+
+    fn verified_value(&self, id: &NodeId) -> Result<Option<&Json>> {
+        let record = self
+            .records
+            .get(id)
+            .ok_or_else(|| query(format!("missing archive record for {id}")))?;
+        let Some((value, fingerprint)) =
+            record.value.as_ref().zip(record.value_fingerprint.as_ref())
+        else {
+            return Ok(None);
+        };
+        let origin = record
+            .provenance
+            .as_ref()
+            .filter(|_| {
+                matches!(
+                    record.outcome,
+                    Outcome::Param | Outcome::Constant | Outcome::Evaluated | Outcome::Reused
+                )
+            })
+            .ok_or_else(|| query(format!("invalid archived value provenance for {id}")))?;
+        let schema = self.graph.nodes[id]
+            .schema
+            .as_deref()
+            .ok_or_else(|| query(format!("missing archive schema for {id}")))?;
+        if value_fingerprint(self.id, id, origin, schema, value)? != *fingerprint {
+            return Err(query(format!(
+                "archived value fingerprint mismatch for {id}"
+            )));
+        }
+        Ok(Some(value))
+    }
+
     pub fn has_failures(&self) -> bool {
         self.records.values().any(|record| {
             matches!(
                 record.outcome,
-                Outcome::Failed | Outcome::Blocked | Outcome::MissingInput
+                Outcome::Failed | Outcome::Blocked | Outcome::MissingParam
             )
         })
     }
@@ -333,14 +385,29 @@ impl Snapshot {
         let Some((codec, compare)) = comparison else {
             return Ok(None);
         };
-        let values = self.records[id]
-            .value
-            .as_ref()
-            .zip(candidate.records[id].value.as_ref());
+        let values = self.verified_value(id)?.zip(candidate.verified_value(id)?);
         values
             .map(|(a, b)| compare(&codec.decode(a)?, &codec.decode(b)?))
             .transpose()
     }
+}
+
+fn value_fingerprint(
+    execution: Uuid,
+    id: &NodeId,
+    origin: &Provenance,
+    schema: &str,
+    value: &Json,
+) -> Result<String> {
+    let bytes = serde_json::to_vec(&(
+        execution,
+        id,
+        origin.execution,
+        origin.value_revision,
+        schema,
+        value,
+    ))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 fn compatible_comparison<'a>(
@@ -371,6 +438,8 @@ pub(super) struct CacheKey {
     operation: Arc<OperationSignature>,
     dependencies: Vec<DependencyRevision>,
     context: Arc<str>,
+    resource_context: Option<Uuid>,
+    generation: InvalidationGeneration,
     selected_branch: Option<usize>,
 }
 
@@ -414,7 +483,7 @@ impl Execution {
     fn result_state(&self, id: &NodeId) -> ResultState {
         match self.snapshot.records[id].outcome {
             Outcome::Skipped => ResultState::NotRequested,
-            Outcome::MissingInput => ResultState::MissingInput,
+            Outcome::MissingParam => ResultState::MissingParam,
             Outcome::Failed => ResultState::Failed,
             Outcome::Blocked => ResultState::Blocked,
             _ if self.values.contains_key(id) => ResultState::Ready,
@@ -496,13 +565,12 @@ impl Execution {
 
 pub(crate) struct Prepared {
     graph: Graph,
-    scenario: InputState,
+    scenario: ParamState,
     targets: Vec<NodeId>,
     settings: ExecutionSettings,
     context: Arc<str>,
     pub(super) structure: Option<Uuid>,
     pub(super) retention: Retention,
-    pub(super) external_artifacts: Arc<BTreeMap<NodeId, ExternalArtifact>>,
     pub(super) migrations: Arc<[(u32, u32)]>,
     pub(super) module_migrations: Arc<[ModuleUpgrade]>,
     pub(super) identity_migrations: Arc<[IdentityMigration]>,
@@ -512,7 +580,7 @@ pub(crate) struct Prepared {
 impl Prepared {
     pub fn new(
         graph: Graph,
-        scenario: InputState,
+        scenario: ParamState,
         request: RunRequest,
         settings: ExecutionSettings,
         cache: Option<Arc<Cache>>,
@@ -542,7 +610,6 @@ impl Prepared {
             context,
             structure: None,
             retention: Retention::All,
-            external_artifacts: Arc::default(),
             migrations: Arc::default(),
             module_migrations: Arc::default(),
             identity_migrations: Arc::default(),
@@ -568,7 +635,6 @@ impl Prepared {
                 settings: self.settings,
                 requested: self.targets.clone(),
                 pending_validations: Vec::new(),
-                input_sources: BTreeMap::new(),
                 unavailable_producers: BTreeSet::new(),
                 migrations: self.migrations.to_vec(),
                 module_migrations: self.module_migrations.to_vec(),
@@ -602,12 +668,6 @@ impl Prepared {
                 .map(|rule| rule.path.clone())
                 .collect();
         }
-        run.snapshot.input_sources = self
-            .external_artifacts
-            .iter()
-            .filter(|(id, _)| run.snapshot.records.contains_key(*id))
-            .map(|(id, source)| (id.clone(), source.clone()))
-            .collect();
         match self.retention {
             Retention::Targets => {
                 let targets: BTreeSet<_> = self.targets.iter().collect();
@@ -623,8 +683,20 @@ impl Prepared {
                     .records
                     .get_mut(id)
                     .expect("retained value has record");
-                match codec.encode(value) {
-                    Ok(value) => record.value = Some(value),
+                let encoded = codec.encode(value).and_then(|value| {
+                    let origin = record
+                        .provenance
+                        .as_ref()
+                        .expect("retained value has provenance");
+                    let fingerprint =
+                        value_fingerprint(run.snapshot.id, id, origin, &codec.schema, &value)?;
+                    Ok((value, fingerprint))
+                });
+                match encoded {
+                    Ok((value, fingerprint)) => {
+                        record.value = Some(value);
+                        record.value_fingerprint = Some(fingerprint);
+                    }
                     Err(error) => record.encoding_error = Some(error.to_string()),
                 }
             }
@@ -665,7 +737,7 @@ impl Run {
         &mut self,
         target: &NodeId,
         graph: &Graph,
-        scenario: &InputState,
+        scenario: &ParamState,
         cache: Option<&Cache>,
     ) {
         let mut stack = vec![Work::Demand(target)];
@@ -676,8 +748,8 @@ impl Run {
                         continue;
                     }
                     let compiled = graph.compiled(id);
-                    let record = if let Some(input) = scenario.values().get(id) {
-                        self.input(id, input)
+                    let record = if let Some(param) = scenario.values().get(id) {
+                        self.param(id, param)
                     } else if let Some((value, version)) = &compiled.constant {
                         self.values.insert(id.clone(), value.clone());
                         NodeRecord {
@@ -704,7 +776,7 @@ impl Run {
                         }
                         continue;
                     } else {
-                        record(Outcome::MissingInput)
+                        record(Outcome::MissingParam)
                     };
                     (id, record)
                 }
@@ -745,9 +817,22 @@ impl Run {
                     } else {
                         nodes
                     };
-                    (id, self.compute(id, dependencies, branch, graph, cache))
+                    (
+                        id,
+                        self.compute(
+                            id,
+                            dependencies,
+                            branch,
+                            graph,
+                            cache,
+                            scenario.generation(id),
+                        ),
+                    )
                 }
             };
+            if graph.compiled(id).operation.is_some() {
+                record.invalidation_generation = Some(scenario.generation(id));
+            }
             if record.provenance.is_none() {
                 record.observations = record
                     .actual_dependencies
@@ -792,12 +877,12 @@ impl Run {
         }
     }
 
-    fn input(&mut self, id: &NodeId, input: &InputValue) -> NodeRecord {
-        self.values.insert(id.clone(), input.value.clone());
+    fn param(&mut self, id: &NodeId, param: &ParamValue) -> NodeRecord {
+        self.values.insert(id.clone(), param.value.clone());
         NodeRecord {
-            provenance: Some(self.provenance(input.revision, Vec::new())),
-            source_history: input.history.clone(),
-            ..record(Outcome::Input)
+            provenance: Some(self.provenance(param.revision, Vec::new())),
+            source_history: param.history.clone(),
+            ..record(Outcome::Param)
         }
     }
 
@@ -806,7 +891,7 @@ impl Run {
         for dependency in dependencies {
             let record = &self.snapshot.records[dependency];
             match record.outcome {
-                Outcome::Failed | Outcome::MissingInput => {
+                Outcome::Failed | Outcome::MissingParam => {
                     blocked_by.insert(dependency.clone());
                 }
                 Outcome::Blocked => blocked_by.extend(record.blocked_by.iter().cloned()),
@@ -827,6 +912,7 @@ impl Run {
         selected_branch: Option<usize>,
         graph: &Graph,
         cache: Option<&Cache>,
+        generation: InvalidationGeneration,
     ) -> NodeRecord {
         if let Some(mut blocked) = self.blocked(dependencies) {
             blocked.selected_branch = selected_branch;
@@ -855,6 +941,8 @@ impl Run {
                 .clone(),
             dependencies: dependencies_at,
             context: self.context.clone(),
+            resource_context: graph.description().resource_context,
+            generation,
             selected_branch,
         };
         if let Some(cached) = cache.and_then(|cache| cache.get(&key)) {
@@ -934,6 +1022,7 @@ impl Run {
 fn record(outcome: Outcome) -> NodeRecord {
     NodeRecord {
         outcome,
+        invalidation_generation: None,
         provenance: None,
         duration: Duration::ZERO,
         error: None,
@@ -947,6 +1036,7 @@ fn record(outcome: Outcome) -> NodeRecord {
         selected_branch: None,
         diagnostics: Vec::new(),
         value: None,
+        value_fingerprint: None,
         encoding_error: None,
     }
 }

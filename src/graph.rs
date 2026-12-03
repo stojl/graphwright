@@ -100,25 +100,25 @@ impl<T: Value> Node<T> {
 }
 
 /// A typed handle that can be used to set writable scenario state.
-pub struct Input<T>(Node<T>);
-impl<T> Copy for Input<T> {}
-impl<T> Clone for Input<T> {
+pub struct Param<T>(Node<T>);
+impl<T> Copy for Param<T> {}
+impl<T> Clone for Param<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T> fmt::Debug for Input<T> {
+impl<T> fmt::Debug for Param<T> {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt.debug_tuple("Input").field(&self.0).finish()
+        fmt.debug_tuple("Param").field(&self.0).finish()
     }
 }
-impl<T> Input<T> {
+impl<T> Param<T> {
     pub fn node(self) -> Node<T> {
         self.0
     }
 }
-impl<T> From<Input<T>> for Node<T> {
-    fn from(value: Input<T>) -> Self {
+impl<T> From<Param<T>> for Node<T> {
+    fn from(value: Param<T>) -> Self {
         value.node()
     }
 }
@@ -156,7 +156,7 @@ pub trait ModuleDefinition: Sized {
         scope: Module,
         config: Self::Construction,
     ) -> Result<Self>;
-    fn bind(builder: &mut GraphBuilder, interface: &Self, inputs: Self::Bindings) -> Result<()>;
+    fn bind(builder: &mut GraphBuilder, interface: &Self, params: Self::Bindings) -> Result<()>;
 }
 
 /// A collection member's stable key and readable name.
@@ -272,15 +272,15 @@ impl<'a> NodeOptions<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct InputOptions<'a> {
+pub struct ParamOptions<'a> {
     pub node: NodeOptions<'a>,
     pub label: &'a str,
     pub description: &'a str,
 }
-impl Default for InputOptions<'_> {
+impl Default for ParamOptions<'_> {
     fn default() -> Self {
         Self {
-            node: NodeOptions::new("input@1"),
+            node: NodeOptions::new("param@1"),
             label: "",
             description: "",
         }
@@ -288,7 +288,7 @@ impl Default for InputOptions<'_> {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct InputDescription {
+pub struct ParamDescription {
     pub label: String,
     pub description: String,
     pub has_default: bool,
@@ -345,7 +345,8 @@ pub struct NodeDescription {
     pub local_binding: bool,
     pub public: bool,
     pub output: bool,
-    pub input: Option<InputDescription>,
+    #[serde(alias = "input")]
+    pub param: Option<ParamDescription>,
     #[serde(default)]
     pub constant: bool,
     #[serde(
@@ -373,7 +374,8 @@ pub struct NodeDescription {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Entry {
     Module(ModuleId),
-    Input(NodeId),
+    #[serde(alias = "Input")]
+    Param(NodeId),
     Constant(NodeId),
     Computation(NodeId),
     Alias(PortId),
@@ -434,6 +436,9 @@ pub struct Description {
     /// Application-provided identity covering the relevant transitive build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_identity: Option<String>,
+    /// Opaque identity of the application resource bindings used to compile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_context: Option<uuid::Uuid>,
     pub root: ModuleId,
     pub modules: BTreeMap<ModuleId, ModuleDescription>,
     pub nodes: BTreeMap<NodeId, NodeDescription>,
@@ -492,7 +497,7 @@ impl Description {
         if old.module != new.module
             || old.schema != new.schema
             || (old.schema.is_none() && old.rust_type != new.rust_type)
-            || old.input.is_some() != new.input.is_some()
+            || old.param.is_some() != new.param.is_some()
             || old.constant != new.constant
         {
             return false;
@@ -546,15 +551,17 @@ impl Description {
         let annotations: Vec<_> = self
             .nodes
             .values_mut()
-            .filter_map(|node| node.input.as_mut())
-            .map(|input| {
+            .filter_map(|node| node.param.as_mut())
+            .map(|param| {
                 (
-                    std::mem::take(&mut input.label),
-                    std::mem::take(&mut input.description),
+                    std::mem::take(&mut param.label),
+                    std::mem::take(&mut param.description),
                 )
             })
             .collect();
+        let context = self.resource_context.take();
         let encoded = serde_json::to_vec(self);
+        self.resource_context = context;
         self.revision.0 = revision;
         for (module, (label, description)) in self.modules.values_mut().zip(module_annotations) {
             module.label = label;
@@ -564,14 +571,14 @@ impl Description {
             node.label = label;
             node.description = description;
         }
-        for (input, (label, description)) in self
+        for (param, (label, description)) in self
             .nodes
             .values_mut()
-            .filter_map(|node| node.input.as_mut())
+            .filter_map(|node| node.param.as_mut())
             .zip(annotations)
         {
-            input.label = label;
-            input.description = description;
+            param.label = label;
+            param.description = description;
         }
         Ok(GraphRevision(blake3::hash(&encoded?).to_hex().to_string()))
     }
@@ -785,7 +792,14 @@ struct Compiled {
 
 impl Graph {
     pub fn build<M>(define: impl FnOnce(&mut GraphBuilder) -> Result<M>) -> Result<(Self, M)> {
-        let mut builder = GraphBuilder::new();
+        Self::build_with_context(crate::ExecutionContext::new(), define)
+    }
+
+    pub fn build_with_context<M>(
+        context: crate::ExecutionContext,
+        define: impl FnOnce(&mut GraphBuilder) -> Result<M>,
+    ) -> Result<(Self, M)> {
+        let mut builder = GraphBuilder::with_context(context);
         let interface = define(&mut builder)?;
         Ok((builder.compile()?, interface))
     }
@@ -793,7 +807,7 @@ impl Graph {
     pub fn description(&self) -> &Description {
         &self.0.description
     }
-    /// Fingerprint of the recorded model structure, excluding input labels and descriptions.
+    /// Fingerprint of the recorded model structure, excluding param labels and descriptions.
     pub fn revision(&self) -> &GraphRevision {
         &self.description().revision
     }
@@ -876,14 +890,14 @@ impl Graph {
         }))
     }
 
-    pub fn rebind_input<T: Value>(&self, id: &NodeId) -> Result<Input<T>> {
+    pub fn rebind_param<T: Value>(&self, id: &NodeId) -> Result<Param<T>> {
         let node = self.rebind(id)?;
-        if self.description().nodes[id].input.is_none() {
+        if self.description().nodes[id].param.is_none() {
             return Err(crate::Error::ReadOnlyHandle {
                 path: self.description().nodes[id].path.clone(),
             });
         }
-        Ok(Input(node))
+        Ok(Param(node))
     }
 
     /// Rebind using a previous graph's handle and declared schemas. At a
@@ -899,8 +913,8 @@ impl Graph {
         Ok(refreshed)
     }
 
-    pub fn refresh_input<T: Value>(&self, previous: &Graph, input: Input<T>) -> Result<Input<T>> {
-        Ok(Input(self.refresh(previous, input)?))
+    pub fn refresh_param<T: Value>(&self, previous: &Graph, param: Param<T>) -> Result<Param<T>> {
+        Ok(Param(self.refresh(previous, param)?))
     }
 
     pub(crate) fn compatible_node(&self, previous: &Graph, id: &NodeId) -> bool {

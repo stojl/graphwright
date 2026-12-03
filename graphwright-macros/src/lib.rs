@@ -12,10 +12,9 @@ use syn::{
 
 mod keyword {
     syn::custom_keyword!(config);
-    syn::custom_keyword!(input);
+    syn::custom_keyword!(param);
     syn::custom_keyword!(node);
     syn::custom_keyword!(module);
-    syn::custom_keyword!(constant);
     syn::custom_keyword!(alias);
     syn::custom_keyword!(validate);
 }
@@ -76,7 +75,7 @@ struct Item {
 }
 
 enum Kind {
-    Input {
+    Param {
         ty: Type,
         default: Option<Expr>,
     },
@@ -289,19 +288,19 @@ impl Parse for Item {
             });
         }
         let fallible = input.parse::<Option<Token![try]>>()?.is_some();
-        let kind_input = !fallible && input.parse::<Option<keyword::input>>()?.is_some();
+        let kind_param = !fallible && input.parse::<Option<keyword::param>>()?.is_some();
         let constant =
-            !fallible && !kind_input && input.parse::<Option<keyword::constant>>()?.is_some();
+            !fallible && !kind_param && input.parse::<Option<Token![const]>>()?.is_some();
         let alias = !fallible
-            && !kind_input
+            && !kind_param
             && !constant
             && input.parse::<Option<keyword::alias>>()?.is_some();
         let validate = !fallible
-            && !kind_input
+            && !kind_param
             && !constant
             && !alias
             && input.parse::<Option<keyword::validate>>()?.is_some();
-        if !(kind_input || constant || alias || validate) {
+        if !(kind_param || constant || alias || validate) {
             input.parse::<keyword::node>()?;
         }
         let name: Ident = input.parse()?;
@@ -314,13 +313,13 @@ impl Parse for Item {
                 .map_err(|_| Error::new(name.span(), "an explicit value type is required"))?;
             Some(input.parse()?)
         };
-        let kind = if kind_input {
+        let kind = if kind_param {
             let default = if input.parse::<Option<Token![=]>>()?.is_some() {
                 Some(input.parse()?)
             } else {
                 None
             };
-            Kind::Input {
+            Kind::Param {
                 ty: ty.unwrap(),
                 default,
             }
@@ -687,7 +686,7 @@ impl Generator {
                     exposed: !matches!(item.visibility, Visibility::Inherited),
                     value: matches!(
                         item.kind,
-                        Kind::Input { .. }
+                        Kind::Param { .. }
                             | Kind::Node { .. }
                             | Kind::Conditional { .. }
                             | Kind::Constant { .. }
@@ -744,17 +743,17 @@ impl Generator {
         let member_name = &names[&name.value()];
         let slot = &member_name.slot;
         match &item.kind {
-            Kind::Input { ty, default } => {
+            Kind::Param { ty, default } => {
                 let default = default.as_ref().map_or_else(
                     || quote!(::core::option::Option::None),
                     |expr| quote!(::core::option::Option::Some(#expr)),
                 );
-                let options = options(item, &gw, quote!("input@1"), quote!(false), true)?;
+                let options = options(item, &gw, quote!("param@1"), quote!(false), true)?;
                 self.phases.declare.push(quote! {
-                    let #slot = #builder.input::<#ty>(&#scope, #key, #name, #default, #options)?;
+                    let #slot = #builder.param::<#ty>(&#scope, #key, #name, #default, #options)?;
                     #builder.__source_location(#slot, #source)?;
                 });
-                Ok(quote!(#gw::Input<#ty>))
+                Ok(quote!(#gw::Param<#ty>))
             }
             Kind::Constant { ty, value } => {
                 let options = options(item, &gw, quote!("constant@1"), quote!(false), false)?;
@@ -988,7 +987,7 @@ fn check_no_options(item: &Item) -> Result<()> {
     if let Some((name, _)) = item.options.first() {
         return Err(Error::new(
             name.span(),
-            "graph options apply to inputs, canonical nodes and modules",
+            "graph options apply to parameters, canonical nodes and modules",
         ));
     }
     Ok(())
@@ -1023,7 +1022,7 @@ fn options(
     gw: &Tokens,
     implementation: Tokens,
     output: Tokens,
-    input: bool,
+    param: bool,
 ) -> Result<Tokens> {
     let public = !matches!(item.visibility, Visibility::Inherited);
     let name = readable(&item.name);
@@ -1036,8 +1035,11 @@ fn options(
             return Err(Error::new(field.span(), "duplicate graph option"));
         }
         match ident.as_str() {
-            "output" if input => {
-                return Err(Error::new(field.span(), "inputs cannot be marked outputs"));
+            "output" if param => {
+                return Err(Error::new(
+                    field.span(),
+                    "parameters cannot be marked outputs",
+                ));
             }
             key if node.contains_key(key) => *node.get_mut(key).unwrap() = quote!(#expr),
             key if fields.contains_key(key) => *fields.get_mut(key).unwrap() = quote!(#expr),
@@ -1046,10 +1048,10 @@ fn options(
     }
     let [implementation, output] = ["implementation", "output"].map(|key| &node[key]);
     let node = quote!(#gw::graph::NodeOptions { implementation: #implementation, public: #public, output: #output });
-    if input {
+    if param {
         let [label, description] = ["label", "description"].map(|key| &fields[key]);
         Ok(
-            quote!(#gw::graph::InputOptions { node: #node, label: #label, description: #description }),
+            quote!(#gw::graph::ParamOptions { node: #node, label: #label, description: #description }),
         )
     } else {
         Ok(node)

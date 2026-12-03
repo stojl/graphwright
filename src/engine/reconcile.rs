@@ -1,9 +1,9 @@
 use super::{
-    Change, Commit, InputChange, InputState, input_changes,
-    scenario::{InputValue, SourceKind},
+    Change, Commit, ParamChange, ParamState, param_changes,
+    scenario::{ParamValue, SourceKind},
 };
 use crate::identity::occurrence;
-use crate::{Graph, Input, ModuleId, NodeId, Result, Value, graph::same_bindings, state};
+use crate::{Graph, ModuleId, NodeId, Param, Result, Value, graph::same_bindings, state};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,9 +50,9 @@ impl<T: Ord + Clone> IdChanges<T> {
 pub struct StructureChange {
     pub nodes: IdChanges<NodeId>,
     pub modules: IdChanges<ModuleId>,
-    pub inputs: Vec<InputChange>,
-    pub remapped_inputs: BTreeMap<NodeId, NodeId>,
-    pub dropped_inputs: BTreeSet<NodeId>,
+    pub params: Vec<ParamChange>,
+    pub remapped_params: BTreeMap<NodeId, NodeId>,
+    pub dropped_params: BTreeSet<NodeId>,
     pub restored_nodes: BTreeSet<NodeId>,
     pub restored_modules: BTreeSet<ModuleId>,
     #[serde(default)]
@@ -67,6 +67,8 @@ pub struct StructureChange {
     pub collection_membership_changed: BTreeSet<ModuleId>,
     #[serde(default)]
     pub refreshed_constants: BTreeSet<NodeId>,
+    #[serde(default)]
+    pub resource_context_changed: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -76,6 +78,17 @@ pub(crate) struct Retired {
 }
 
 impl Retired {
+    pub(super) fn check_inventory<'a>(
+        &self,
+        mut nodes: impl Iterator<Item = &'a NodeId>,
+        mut modules: impl Iterator<Item = &'a ModuleId>,
+    ) -> Result<()> {
+        if nodes.any(|id| self.nodes.contains(id)) || modules.any(|id| self.modules.contains(id)) {
+            return Err(state("saved retired identities overlap active topology"));
+        }
+        Ok(())
+    }
+
     pub(super) fn restore_active(
         &mut self,
         graph: &Graph,
@@ -126,12 +139,7 @@ impl Retired {
 
     pub(super) fn validate(&self, graph: &Graph) -> Result<()> {
         let desc = graph.description();
-        if self.nodes.iter().any(|id| desc.nodes.contains_key(id))
-            || self.modules.iter().any(|id| desc.modules.contains_key(id))
-        {
-            return Err(state("saved retired identities overlap active topology"));
-        }
-        Ok(())
+        self.check_inventory(desc.nodes.keys(), desc.modules.keys())
     }
 
     pub(super) fn from_history(commits: &[Arc<Commit>]) -> Self {
@@ -157,18 +165,18 @@ impl Retired {
 /// Explicit decisions applied during a structural edit, before publication.
 pub struct Migration<'a> {
     previous_graph: &'a Graph,
-    previous: &'a InputState,
+    previous: &'a ParamState,
     candidate: &'a Graph,
     revision: uuid::Uuid,
-    values: BTreeMap<NodeId, Option<InputValue>>,
-    remapped_inputs: BTreeMap<NodeId, NodeId>,
-    dropped_inputs: BTreeSet<NodeId>,
+    values: BTreeMap<NodeId, Option<ParamValue>>,
+    remapped_params: BTreeMap<NodeId, NodeId>,
+    dropped_params: BTreeSet<NodeId>,
     restore_nodes: BTreeSet<NodeId>,
     restore_modules: BTreeSet<ModuleId>,
 }
 
 impl<'a> Migration<'a> {
-    pub fn previous(&self) -> &InputState {
+    pub fn previous(&self) -> &ParamState {
         self.previous
     }
     pub fn previous_graph(&self) -> &Graph {
@@ -178,15 +186,15 @@ impl<'a> Migration<'a> {
         self.candidate
     }
 
-    pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
-        let id = self.candidate.node_id(input)?.clone();
+    pub fn set<T: Value>(&mut self, param: Param<T>, value: T) -> Result<()> {
+        let id = self.candidate.node_id(param)?.clone();
         let history = self
             .previous
             .values()
             .get(&id)
             .into_iter()
-            .flat_map(|input| input.history.iter().cloned());
-        let value = InputValue::new(
+            .flat_map(|param| param.history.iter().cloned());
+        let value = ParamValue::new(
             Arc::new(value),
             &id,
             self.revision,
@@ -197,66 +205,66 @@ impl<'a> Migration<'a> {
         Ok(())
     }
 
-    pub fn reset<T: Value>(&mut self, input: Input<T>) -> Result<()> {
-        let id = self.candidate.node_id(input)?.clone();
-        let value = InputState::default_value(self.candidate, &id)?;
-        let value = InputValue::new(value, &id, self.revision, SourceKind::Reset, []);
+    pub fn reset<T: Value>(&mut self, param: Param<T>) -> Result<()> {
+        let id = self.candidate.node_id(param)?.clone();
+        let value = ParamState::default_value(self.candidate, &id)?;
+        let value = ParamValue::new(value, &id, self.revision, SourceKind::Reset, []);
         self.values.insert(id, Some(value));
         Ok(())
     }
 
-    pub fn clear<T: Value>(&mut self, input: Input<T>) -> Result<()> {
-        let id = self.candidate.node_id(input)?.clone();
+    pub fn clear<T: Value>(&mut self, param: Param<T>) -> Result<()> {
+        let id = self.candidate.node_id(param)?.clone();
         self.values.insert(id, None);
         Ok(())
     }
 
-    /// Transfer an input from an old identity to a new one, preserving its value revision.
-    pub fn move_input<T: Value>(&mut self, previous: Input<T>, next: Input<T>) -> Result<()> {
+    /// Transfer an param from an old identity to a new one, preserving its value revision.
+    pub fn move_param<T: Value>(&mut self, previous: Param<T>, next: Param<T>) -> Result<()> {
         let from = self.previous_graph.node_id(previous)?;
         let to = self.candidate.node_id(next)?;
         if self.candidate.description().nodes.contains_key(from) {
             return Err(state(
-                "input move requires the source identity to be removed",
+                "param move requires the source identity to be removed",
             ));
         }
         let old = &self.previous_graph.description().nodes[from];
         let new = &self.candidate.description().nodes[to];
         if old.schema != new.schema {
             return Err(state(format!(
-                "incompatible input schemas for {}",
+                "incompatible param schemas for {}",
                 new.path
             )));
         }
-        if self.remapped_inputs.contains_key(from)
-            || self.remapped_inputs.values().any(|target| target == to)
+        if self.remapped_params.contains_key(from)
+            || self.remapped_params.values().any(|target| target == to)
         {
-            return Err(state("input move must map one source to one destination"));
+            return Err(state("param move must map one source to one destination"));
         }
         let value = self.previous.values().get(from).cloned().map(|mut value| {
             value.transfer(to, self.revision);
             value
         });
         self.values.insert(to.clone(), value);
-        self.remapped_inputs.insert(from.clone(), to.clone());
+        self.remapped_params.insert(from.clone(), to.clone());
         Ok(())
     }
 
-    /// Explicitly discard input state when that identity becomes a computation.
-    pub fn drop_input<T: Value>(&mut self, input: Input<T>) -> Result<()> {
-        let id = self.previous_graph.node_id(input)?;
+    /// Explicitly discard param state when that identity becomes a computation.
+    pub fn drop_param<T: Value>(&mut self, param: Param<T>) -> Result<()> {
+        let id = self.previous_graph.node_id(param)?;
         if !self
             .candidate
             .description()
             .nodes
             .get(id)
-            .is_some_and(|node| node.input.is_none())
+            .is_some_and(|node| node.param.is_none())
         {
             return Err(state(
-                "dropping a retained input requires a computation at its identity",
+                "dropping a retained param requires a computation at its identity",
             ));
         }
-        self.dropped_inputs.insert(id.clone());
+        self.dropped_params.insert(id.clone());
         Ok(())
     }
 
@@ -272,7 +280,7 @@ impl<'a> Migration<'a> {
     }
 
     /// Permit deliberate restoration of retired identities in this candidate subtree.
-    /// Use explicit input migrations to restore historical values.
+    /// Use explicit param migrations to restore historical values.
     pub fn restore_module(&mut self, id: &ModuleId) -> Result<()> {
         let modules = &self.candidate.description().modules;
         if !modules.contains_key(id) {
@@ -286,7 +294,7 @@ impl<'a> Migration<'a> {
             for entry in modules[module].entries.values() {
                 match entry {
                     crate::graph::Entry::Module(id) => stack.push(id),
-                    crate::graph::Entry::Input(id)
+                    crate::graph::Entry::Param(id)
                     | crate::graph::Entry::Constant(id)
                     | crate::graph::Entry::Computation(id) => {
                         self.restore_nodes.insert(id.clone());
@@ -300,7 +308,7 @@ impl<'a> Migration<'a> {
 }
 
 pub(super) struct Plan {
-    pub scenario: InputState,
+    pub scenario: ParamState,
     pub invalidated: BTreeSet<NodeId>,
     pub change: StructureChange,
     pub retired: Retired,
@@ -308,14 +316,15 @@ pub(super) struct Plan {
 
 pub(super) fn prepare(
     previous: &Graph,
-    scenario: &InputState,
+    scenario: &ParamState,
     next: &Graph,
     mut retired: Retired,
     migrate: impl FnOnce(&mut Migration<'_>) -> Result<()>,
-    initialize: impl FnOnce(&mut InputState) -> Result<()>,
+    initialize: impl FnOnce(&mut ParamState) -> Result<()>,
 ) -> Result<Plan> {
     let old = previous.description();
     let new = next.description();
+    let resource_context_changed = old.resource_context != new.resource_context;
     let mut nodes = IdChanges::between(&old.nodes, &new.nodes);
     let modules = IdChanges::between(&old.modules, &new.modules);
     if let Some(id) = modules.retained.iter().find(|id| {
@@ -325,7 +334,7 @@ pub(super) fn prepare(
             || previous.members.is_some() != candidate.members.is_some()
     }) {
         return Err(state(format!(
-            "module {} changes definition at a retained identity; use a new key and migrate its inputs",
+            "module {} changes definition at a retained identity; use a new key and migrate its params",
             new.modules[id].path
         )));
     }
@@ -337,8 +346,8 @@ pub(super) fn prepare(
         candidate: next,
         revision,
         values: BTreeMap::new(),
-        remapped_inputs: BTreeMap::new(),
-        dropped_inputs: BTreeSet::new(),
+        remapped_params: BTreeMap::new(),
+        dropped_params: BTreeSet::new(),
         restore_nodes: BTreeSet::new(),
         restore_modules: BTreeSet::new(),
     };
@@ -375,7 +384,7 @@ pub(super) fn prepare(
     let mut unresolved = BTreeSet::new();
     for (id, descriptor) in &new.nodes {
         let prior = old.nodes.get(id);
-        if descriptor.input.is_some() {
+        if descriptor.param.is_some() {
             let value = if let Some(value) = migration.values.remove(id) {
                 dirty.insert(id.clone());
                 value
@@ -387,20 +396,20 @@ pub(super) fn prepare(
                 None
             } else {
                 next.compiled(id).default.as_ref().map(|value| {
-                    InputValue::new(value.clone(), id, revision, SourceKind::Default, [])
+                    ParamValue::new(value.clone(), id, revision, SourceKind::Default, [])
                 })
             };
             if let Some(value) = value {
                 values.insert(id.clone(), value);
             }
         } else if let Some(prior) = prior {
-            if prior.input.is_some() && !migration.dropped_inputs.contains(id) {
+            if prior.param.is_some() && !migration.dropped_params.contains(id) {
                 return Err(state(format!(
-                    "input {} becomes a computation and requires an explicit migration",
+                    "param {} becomes a computation and requires an explicit migration",
                     prior.path
                 )));
             }
-            if prior.input.is_none() && prior.constant != descriptor.constant {
+            if prior.param.is_none() && prior.constant != descriptor.constant {
                 return Err(state(format!(
                     "{} changes source kind at a retained identity; use a new key",
                     descriptor.path
@@ -414,14 +423,15 @@ pub(super) fn prepare(
     }
 
     let mut next_scenario =
-        InputState::attached(next.clone(), values, revision, scenario.lineage());
+        ParamState::attached(next.clone(), values, revision, scenario.lineage());
+    next_scenario.inherit_generations(scenario, previous, next, &restored_nodes);
     initialize(&mut next_scenario)?;
     if let Some(id) = unresolved
         .iter()
         .find(|id| !next_scenario.values().contains_key(*id))
     {
         return Err(state(format!(
-            "incompatible input {} requires explicit migration or replacement",
+            "incompatible param {} requires explicit migration or replacement",
             new.nodes[id].path
         )));
     }
@@ -432,7 +442,7 @@ pub(super) fn prepare(
     }
     next_scenario.validate(next)?;
     let values = next_scenario.values();
-    let inputs: BTreeSet<_> = values
+    let params: BTreeSet<_> = values
         .keys()
         .chain(scenario.values().keys())
         .filter(|id| {
@@ -442,7 +452,7 @@ pub(super) fn prepare(
         .cloned()
         .collect();
     dirty.extend(
-        inputs
+        params
             .iter()
             .filter(|id| new.nodes.contains_key(*id))
             .cloned(),
@@ -482,14 +492,15 @@ pub(super) fn prepare(
             let old = &old.nodes[*id];
             let new = &new.nodes[*id];
             let same_default = old
-                .input
+                .param
                 .as_ref()
-                .zip(new.input.as_ref())
+                .zip(new.param.as_ref())
                 .is_none_or(|(a, b)| a.has_default == b.has_default && a.default == b.default);
             !rewired.contains(*id)
                 && !schema_changed.contains(*id)
                 && !implementation_changed.contains(*id)
                 && !refreshed_constants.contains(*id)
+                && !(resource_context_changed && new.callable.is_some())
                 && same_default
                 && old.source_encoding_error == new.source_encoding_error
         })
@@ -504,9 +515,9 @@ pub(super) fn prepare(
     let change = StructureChange {
         nodes,
         modules,
-        inputs: input_changes(scenario, &next_scenario, inputs.iter()),
-        remapped_inputs: migration.remapped_inputs,
-        dropped_inputs: migration.dropped_inputs,
+        params: param_changes(scenario, &next_scenario, params.iter()),
+        remapped_params: migration.remapped_params,
+        dropped_params: migration.dropped_params,
         restored_nodes,
         restored_modules,
         rewired,
@@ -515,6 +526,7 @@ pub(super) fn prepare(
         metadata_only,
         collection_membership_changed,
         refreshed_constants,
+        resource_context_changed,
     };
     let invalidated = next.affected(dirty);
     Ok(Plan {
@@ -529,9 +541,10 @@ fn same_computation(previous: &Graph, candidate: &Graph, id: &NodeId) -> bool {
     let (a, b) = (previous.description(), candidate.description());
     let (old, new) = (&a.nodes[id], &b.nodes[id]);
     let (old_node, new_node) = (previous.compiled(id), candidate.compiled(id));
-    old.input.is_none()
+    old.param.is_none()
         && !old.constant
         && !new.constant
+        && a.resource_context == b.resource_context
         && old_node.signature == new_node.signature
         && old.incoming == new.incoming
         && same_bindings(a, b, &old.incoming)

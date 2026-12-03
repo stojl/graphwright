@@ -9,12 +9,13 @@ pub mod persistence;
 pub mod value;
 
 pub use engine::{
-    Engine, Execution, ExecutionId, InputState, LiveHistory, ModelDefinition, ModelLineageId,
-    Scenario, ScenarioId, Session, Targets, Transaction, ValueVersionId,
+    Engine, Execution, ExecutionContext, ExecutionId, InvalidationGeneration, LiveHistory,
+    ModelDefinition, ModelLineageId, ParamState, Scenario, ScenarioId, Session, Targets,
+    Transaction, ValueVersionId,
 };
 pub use graph::{
-    Computed, Diagnostic, Graph, GraphBuilder, GraphRevisionId, Input, ModuleCollection,
-    ModuleDefinition, ModuleId, Node, NodeId,
+    Computed, Diagnostic, Graph, GraphBuilder, GraphRevisionId, ModuleCollection, ModuleDefinition,
+    ModuleId, Node, NodeId, Param,
 };
 pub use value::Value;
 
@@ -30,12 +31,12 @@ pub enum Error {
     Validation(Vec<engine::ValidationViolation>),
     #[error("no default for {path}")]
     MissingDefault { path: String },
-    #[error("incomplete scenario (missing inputs: {missing:?}, pending rules: {pending:?})")]
+    #[error("incomplete scenario (missing params: {missing:?}, pending rules: {pending:?})")]
     Incomplete {
         missing: Vec<NodeId>,
         pending: Vec<String>,
     },
-    #[error("unresolved migration inputs: {slots:?}")]
+    #[error("unresolved migration params: {slots:?}")]
     MigrationUnresolved { slots: Vec<NodeId> },
     #[error("handle belongs to another graph")]
     ForeignHandle {
@@ -44,10 +45,12 @@ pub enum Error {
     },
     #[error("incompatible handle schema for {path}")]
     IncompatibleHandle { path: String },
-    #[error("{path} is not an input")]
+    #[error("{path} is not an param")]
     ReadOnlyHandle { path: String },
-    #[error("missing required input {path}")]
-    MissingInput { path: String },
+    #[error("{path} is not a computed node")]
+    NotComputed { path: String },
+    #[error("missing required param {path}")]
+    MissingParam { path: String },
     #[error("{0}")]
     Query(String),
     #[error("{path} has no retained result ({state:?})")]
@@ -87,7 +90,7 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 /// fn text(value: &String) -> usize { value.len() }
 /// module! {
 ///     WrongType() {
-///         input value: u32 = 1;
+///         param value: u32 = 1;
 ///         pub node length: usize = text(value);
 ///     }
 /// }
@@ -104,7 +107,7 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 /// fn discount(rate: &DiscountRate) -> f64 { 1.0 / (1.0 + rate.0) }
 /// module! {
 ///     WrongDomainType() {
-///         input probability: Probability = Probability(0.05);
+///         param probability: Probability = Probability(0.05);
 ///         pub node factor: f64 = discount(probability);
 ///     }
 /// }
@@ -116,7 +119,7 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 /// impl Value for DiscountRate {}
 /// module! {
 ///     Rates() {
-///         pub input discount: DiscountRate = DiscountRate(0.05);
+///         pub param discount: DiscountRate = DiscountRate(0.05);
 ///     }
 /// }
 /// let engine = Engine::new();
@@ -132,7 +135,7 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 /// fn identity(value: &u32) -> u32 { *value }
 /// module! {
 ///     Child() {
-///         input base: u32 = 4;
+///         param base: u32 = 4;
 ///         node private: u32 = identity(base);
 ///     }
 /// }
@@ -151,24 +154,24 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 /// use std::sync::atomic::AtomicU32;
 /// module! {
 ///     InvalidValue() {
-///         pub input counter: AtomicU32 = AtomicU32::new(0);
+///         pub param counter: AtomicU32 = AtomicU32::new(0);
 ///     }
 /// }
 /// let _ = Engine::new().create::<InvalidValue>(());
 /// ```
 ///
-/// An alias to an input only exposes a read handle.
+/// An alias to an param only exposes a read handle.
 ///
 /// ```compile_fail
 /// use graphwright::{module, Engine};
 /// module! {
-///     AliasedInput() {
-///         input source: u32 = 1;
+///     AliasedParam() {
+///         param source: u32 = 1;
 ///         pub alias value: u32 = source;
 ///     }
 /// }
 /// let engine = Engine::new();
-/// let initial = engine.create::<AliasedInput>(()).unwrap();
+/// let initial = engine.create::<AliasedParam>(()).unwrap();
 /// engine.edit(&initial, |tx| tx.set(tx.model().value, 3)).unwrap();
 /// ```
 pub use graphwright_macros::module;

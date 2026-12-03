@@ -1,6 +1,6 @@
 use super::{Computed, Operation, OperationFailure, Slot};
 use crate::{
-    Input, Node, Result, Value, query,
+    Node, Param, Result, Value, query,
     value::{Erased, downcast},
 };
 use std::{any::type_name, fmt, sync::Arc};
@@ -71,7 +71,7 @@ impl<T: Value> Dependency for Node<T> {
     }
 }
 
-impl<T: Value> Dependency for Input<T> {
+impl<T: Value> Dependency for Param<T> {
     type Stored<'a> = &'a T;
     type Borrowed<'a> = &'a T;
     fn slots(&self) -> Slots {
@@ -215,7 +215,7 @@ mod sealed {
     pub trait Dependency {}
     pub trait Arguments {}
     impl<T> Dependency for super::Node<T> {}
-    impl<T> Dependency for super::Input<T> {}
+    impl<T> Dependency for super::Param<T> {}
     impl<T> Dependency for super::Projection<T> {}
     impl<T> Dependency for super::KeyedProjection<T> {}
 }

@@ -8,7 +8,7 @@ pub struct SweepEvaluation<M: ModelDefinition> {
     pub execution: Execution,
 }
 
-/// One case in input order. Edit or request failures are local to the case.
+/// One case in param order. Edit or request failures are local to the case.
 pub struct SweepCase<K, M: ModelDefinition> {
     pub key: K,
     pub evaluation: Result<SweepEvaluation<M>>,

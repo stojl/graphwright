@@ -1,9 +1,9 @@
 use graphwright::{
-    Engine, Error, Graph, GraphBuilder, Input, LiveHistory, ModelDefinition, Node, Result, Targets,
+    Engine, Error, Graph, GraphBuilder, LiveHistory, ModelDefinition, Node, Param, Result, Targets,
     Value,
     audit::{Alignment, Status},
     engine::{ExecutionSettings, LiveRetention, Outcome, RestorePolicy, RunRequest, SourceKind},
-    graph::{BuildCompatibility, BuildLimits, InputOptions, NodeOptions, ValidationKind},
+    graph::{BuildCompatibility, BuildLimits, NodeOptions, ParamOptions, ValidationKind},
     module,
 };
 use std::collections::BTreeSet;
@@ -20,10 +20,10 @@ fn positive(value: &i64) -> bool {
 
 module! {
     ReadinessModel() {
-        pub input selected: bool = true;
-        pub input basis: i64 = 1;
-        pub input active: i64 = 11;
-        pub input inactive: i64;
+        pub param selected: bool = true;
+        pub param basis: i64 = 1;
+        pub param active: i64 = 11;
+        pub param inactive: i64;
         pub node calculated: bool = positive(basis);
         pub node direct: i64 = match selected { true => active, false => inactive };
         pub node indirect: i64 = match calculated { true => active, false => inactive };
@@ -62,7 +62,7 @@ fn readiness_distinguishes_selected_and_potential_missing_sources() -> Result<()
 fn nested_configuration_round_trips_or_rejects_lossy_encodings() -> Result<()> {
     module! {
         Nested(config values: Vec<Option<f64>>) {
-            pub constant count: usize = values.into_iter().flatten().count();
+            pub const count: usize = values.into_iter().flatten().count();
         }
     }
     let engine = Engine::new();
@@ -91,8 +91,8 @@ fn nested_configuration_round_trips_or_rejects_lossy_encodings() -> Result<()> {
 }
 
 struct Rules {
-    low: Input<i64>,
-    upper: Input<i64>,
+    low: Param<i64>,
+    upper: Param<i64>,
 }
 
 impl ModelDefinition for Rules {
@@ -100,8 +100,8 @@ impl ModelDefinition for Rules {
 
     fn build(builder: &mut GraphBuilder, changed: bool) -> Result<Self> {
         let root = builder.root("rules", "Rules", "rules")?;
-        let low = builder.input(&root, "low", "low", Some(0), InputOptions::default())?;
-        let upper = builder.input::<i64>(&root, "upper", "upper", None, InputOptions::default())?;
+        let low = builder.param(&root, "low", "low", Some(0), ParamOptions::default())?;
+        let upper = builder.param::<i64>(&root, "upper", "upper", None, ParamOptions::default())?;
         let version = if changed { "bounds@2" } else { "bounds@1" };
         builder.validate_candidate_versioned(
             &root,
@@ -227,19 +227,19 @@ fn bounded_live_eviction_releases_large_values_outside_the_live_lock() -> Result
     let callback: Arc<Mutex<Option<Callback>>> = Arc::default();
     let (graph, (source, output)) = Graph::build(|builder| {
         let root = builder.root("churn", "Churn", "churn")?;
-        let input = builder.input(&root, "input", "input", Some(1_u8), InputOptions::default())?;
+        let param = builder.param(&root, "param", "param", Some(1_u8), ParamOptions::default())?;
         let callback = callback.clone();
         let output = builder.compute(
             &root,
             "output",
             NodeOptions::new("bytes@1"),
-            (input,),
+            (param,),
             move |value: &u8| Reentrant {
                 callback: callback.lock().unwrap().as_ref().unwrap().clone(),
                 bytes: vec![*value; 2 * 1024 * 1024].into(),
             },
         )?;
-        Ok((input, output))
+        Ok((param, output))
     })?;
     let live = Arc::new(LiveHistory::new_with_retention(
         graph,
@@ -329,12 +329,12 @@ impl ModelDefinition for Rewire {
 
     fn build(builder: &mut GraphBuilder, reversed: bool) -> Result<Self> {
         let root = builder.root("rewire", "Rewire", "rewire")?;
-        let source = builder.input(
+        let source = builder.param(
             &root,
             "source",
             "source",
             Some(2_i64),
-            InputOptions::default(),
+            ParamOptions::default(),
         )?;
         let left = builder.reserve(&root, "left", "left", NodeOptions::new("left@1"))?;
         let right = builder.reserve(&root, "right", "right", NodeOptions::new("right@1"))?;
@@ -461,8 +461,8 @@ fn failed_error_and_source_codecs_remain_explicit_evidence() -> Result<()> {
 fn source_origins_and_external_producer_placeholders_survive_serialization() -> Result<()> {
     module! {
         Chain() {
-            pub input source: i64 = 1;
-            pub input unused: i64 = 0;
+            pub param source: i64 = 1;
+            pub param unused: i64 = 0;
             node intermediate: i64 = identity(source);
             pub node output: i64 = identity(intermediate);
         }
@@ -496,9 +496,13 @@ fn source_origins_and_external_producer_placeholders_survive_serialization() -> 
     let restored = engine.restore::<Chain>(&engine.save(&after)?)?;
     let restored_run = engine.run_all(&restored)?;
     let history = &restored_run.record(restored.model().source)?.source_history;
-    assert_eq!(history[0].scenario, Some(first.snapshot().scenario));
-    assert_eq!(history[1].kind, SourceKind::Restore);
-    assert_ne!(history[0].value_revision, history[1].value_revision);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].scenario, Some(restored_run.snapshot().scenario));
+    assert_eq!(history[0].kind, SourceKind::Restore);
+    assert_ne!(
+        history[0].value_revision,
+        evidence.records[source].source_history[0].value_revision
+    );
     Ok(())
 }
 
@@ -512,8 +516,8 @@ fn macro_hygiene_and_limits_leave_actionable_paths() -> Result<()> {
     struct Ok;
     module! {
         Hygienic() {
-            pub input __gw_id: i64 = 7;
-            pub input __gw_incoming: i64;
+            pub param __gw_id: i64 = 7;
+            pub param __gw_incoming: i64;
             pub node result: i64 = identity(__gw_id);
         }
     }
@@ -599,12 +603,12 @@ impl ModelDefinition for Parameterized {
     fn build(builder: &mut GraphBuilder, (factor, alternate, build): Self::Config) -> Result<Self> {
         builder.build_identity(format!("build-{build}"))?;
         let root = builder.root("parameterized", "Parameterized", "parameterized")?;
-        let source = builder.input(
+        let source = builder.param(
             &root,
             "source",
             "source",
             Some(7_i64),
-            InputOptions::default(),
+            ParamOptions::default(),
         )?;
         let output = builder.reserve(&root, "output", "output", NodeOptions::new("combine@1"))?;
         let operation: fn(i64, i64) -> i64 = if alternate {
@@ -656,7 +660,7 @@ fn declared_bindings_selectively_reuse_and_invalidate_cache() -> Result<()> {
 fn computed_and_module_annotations_are_visible_without_invalidating_results() -> Result<()> {
     module! {
         Annotated(config caption: String) {
-            input source: i64 = 3;
+            param source: i64 = 3;
             #[graph(label = &caption, description = "Module for reporting")]
             pub module reports {
                 #[graph(label = &caption, description = "Canonical result")]

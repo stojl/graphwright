@@ -1,13 +1,16 @@
-use super::{Engine, ModelDefinition, ModelLineageId, Retired, Scenario, ScenarioId};
+use super::{Engine, ModelDefinition, ModelLineageId, Retired, Scenario};
 use crate::engine::reconcile::IdChanges;
 use crate::identity::occurrence;
 use crate::{
-    Graph, InputState, ModuleId, NodeId, Result,
-    engine::{SourceKind, SourceOrigin, scenario::InputValue},
+    Graph, ModuleId, NodeId, ParamState, Result,
+    engine::{SourceKind, scenario::ParamValue},
     graph::{BuildCompatibility, Description},
     state,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use serde_json::Value as Json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,75 +18,23 @@ use std::{
     sync::Arc,
 };
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+const MANIFEST_FORMAT: u32 = 2;
 
-/// One committed input and its registered semantic schema.
+/// One committed param and its registered semantic schema.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InputRecord {
+pub struct ParamRecord {
     pub id: NodeId,
     pub schema: String,
-    pub state: InputRecordState,
+    pub state: ParamRecordState,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "value", rename_all = "snake_case")]
-pub enum InputRecordState {
+pub enum ParamRecordState {
     Missing,
     Present(Json),
-}
-
-/// Identity and provenance of externally acquired immutable bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExternalArtifact {
-    pub source: String,
-    pub format: String,
-    pub schema: String,
-    pub blake3: String,
-}
-
-impl ExternalArtifact {
-    pub fn from_bytes(
-        source: impl Into<String>,
-        format: impl Into<String>,
-        schema: impl Into<String>,
-        bytes: &[u8],
-    ) -> Self {
-        Self {
-            source: source.into(),
-            format: format.into(),
-            schema: schema.into(),
-            blake3: blake3::hash(bytes).to_hex().to_string(),
-        }
-    }
-
-    /// Validate content supplied by an application or artifact store.
-    pub fn verify(&self, mut contents: impl Read) -> Result<()> {
-        self.check_identity()?;
-        let mut hasher = blake3::Hasher::new();
-        std::io::copy(&mut contents, &mut hasher)?;
-        let expected = blake3::Hash::from_hex(&self.blake3).expect("fingerprint validated");
-        if hasher.finalize() != expected {
-            return Err(state(format!(
-                "external artifact fingerprint mismatch for {}",
-                self.source
-            )));
-        }
-        Ok(())
-    }
-
-    pub(super) fn check_identity(&self) -> Result<()> {
-        if self.source.is_empty()
-            || self.format.is_empty()
-            || self.schema.is_empty()
-            || blake3::Hash::from_hex(&self.blake3).is_err()
-        {
-            return Err(state(
-                "external artifact needs a source, format, schema and valid BLAKE3 fingerprint",
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Versioned authoritative state. Computed values and runtime handles belong
@@ -96,21 +47,14 @@ pub struct ScenarioArtifact {
     pub model_schema_version: u32,
     pub configuration_schema: String,
     pub lineage: ModelLineageId,
-    pub saved_scenario: ScenarioId,
     pub implementation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_identity: Option<String>,
     pub configuration: Json,
     pub modules: Vec<ModuleRecord>,
-    pub inputs: Vec<InputRecord>,
-    /// Canonical inventory and dependencies at save time. Historical
-    /// artifacts without this inventory still track input and module IDs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topology: Option<Description>,
-    #[serde(default)]
-    pub external_artifacts: BTreeMap<NodeId, ExternalArtifact>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub source_history: BTreeMap<NodeId, Vec<SourceOrigin>>,
+    pub params: Vec<ParamRecord>,
+    /// Identities and schemas of canonical constants and computed nodes.
+    pub entries: Vec<EntryRecord>,
     #[serde(default)]
     retired: Retired,
     #[serde(default)]
@@ -127,6 +71,97 @@ pub struct ModuleRecord {
     pub definition: String,
     pub schema_version: u32,
     pub members: Option<Vec<ModuleId>>,
+}
+
+// Format 1 included an optional graph description and acquisition metadata.
+// Import extracts state and canonical identities for the migration registry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyModel {
+    format_version: u32,
+    model_definition: String,
+    model_schema_version: u32,
+    configuration_schema: String,
+    lineage: ModelLineageId,
+    implementation: String,
+    build_identity: Option<String>,
+    configuration: Json,
+    modules: Vec<ModuleRecord>,
+    inputs: Vec<ParamRecord>,
+    topology: Option<LegacyTopology>,
+    #[serde(default)]
+    retired: Retired,
+    #[serde(default)]
+    migrations: Vec<(u32, u32)>,
+    #[serde(default)]
+    module_migrations: Vec<ModuleUpgrade>,
+    #[serde(default)]
+    identity_migrations: Vec<IdentityMigration>,
+    #[serde(default, rename = "saved_scenario")]
+    _saved_scenario: Option<IgnoredAny>,
+    #[serde(default, rename = "external_artifacts")]
+    _external_artifacts: Option<IgnoredAny>,
+    #[serde(default, rename = "source_history")]
+    _source_history: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct LegacyTopology {
+    nodes: BTreeMap<NodeId, LegacyEntry>,
+}
+
+#[derive(Deserialize)]
+struct LegacyEntry {
+    input: Option<IgnoredAny>,
+    #[serde(default)]
+    constant: bool,
+    schema: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryRecord {
+    pub id: NodeId,
+    pub kind: EntryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    Constant,
+    Computed,
+}
+
+impl EntryKind {
+    fn of(constant: bool) -> Self {
+        if constant {
+            Self::Constant
+        } else {
+            Self::Computed
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum EntryIdentity {
+    Param(String),
+    Other(EntryKind, Option<String>),
+}
+
+fn entry_records(graph: &Graph) -> Vec<EntryRecord> {
+    graph
+        .description()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.param.is_none())
+        .map(|(id, node)| EntryRecord {
+            id: id.clone(),
+            kind: EntryKind::of(node.constant),
+            schema: node.schema.clone(),
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,53 +202,123 @@ pub struct ModelManifest {
     pub topology: Description,
 }
 
+impl ModelManifest {
+    /// Compare operation and dependency information recorded in review manifests.
+    pub fn compare_topology(&self, candidate: &Self) -> Result<UpgradeTopology> {
+        if self.model_definition != candidate.model_definition {
+            return Err(state(
+                "manifest comparison requires the same model definition",
+            ));
+        }
+        let build = BuildCompatibility::compare(
+            &self.topology.build,
+            self.topology.build_identity.as_deref(),
+            &candidate.topology.build,
+            candidate.topology.build_identity.as_deref(),
+        );
+        Ok(UpgradeTopology::between(
+            &self.topology,
+            &candidate.topology,
+            build,
+        ))
+    }
+}
+
 impl<M: ModelDefinition> Scenario<M> {
     pub fn manifest(&self) -> ModelManifest {
+        let mut topology = self.graph().description().clone();
+        topology.resource_context = None;
         ModelManifest {
-            format_version: FORMAT,
+            format_version: MANIFEST_FORMAT,
             model_definition: definition(self.graph()).into(),
             model_schema_version: M::SCHEMA_VERSION,
             configuration_schema: M::CONFIG_SCHEMA.into(),
-            topology: self.graph().description().clone(),
+            topology,
         }
     }
 }
 
 impl ScenarioArtifact {
-    fn check_inventory(&self) -> Result<()> {
-        let Some(topology) = &self.topology else {
-            return Ok(());
-        };
-        let modules = self.module_index()?;
-        let inputs = self.input_index()?;
-        if topology.modules.len() != modules.len()
-            || topology.modules.iter().any(|(id, module)| {
-                !modules.get(id).is_some_and(|saved| {
-                    saved.definition == module.definition
-                        && saved.schema_version == module.schema_version
-                        && saved.members == module.members
-                })
+    /// Import the retired model-save format for restoration or an explicit
+    /// schema upgrade. The import extracts parameters and persistent IDs.
+    pub fn import_v1(reader: impl Read) -> Result<Self> {
+        let legacy: LegacyModel = crate::persistence::read_json(reader)?;
+        if legacy.format_version != 1 {
+            return Err(state("expected a format 1 model save"));
+        }
+        let entries = legacy
+            .topology
+            .into_iter()
+            .flat_map(|topology| topology.nodes)
+            .filter(|(_, entry)| entry.input.is_none())
+            .map(|(id, entry)| EntryRecord {
+                id,
+                kind: EntryKind::of(entry.constant),
+                schema: entry.schema,
             })
-            || !topology
-                .nodes
-                .iter()
-                .filter(|(_, node)| node.input.is_some())
-                .map(|(id, node)| (id, node.schema.as_deref()))
-                .eq(inputs
-                    .iter()
-                    .map(|(id, record)| (id, Some(record.schema.as_str()))))
-            || topology
-                .modules
-                .get(&topology.root)
-                .map(|root| root.definition.as_str())
-                != Some(&self.model_definition)
-            || topology.build != self.implementation
-            || topology.build_identity != self.build_identity
-            || topology.clone().fingerprint()? != topology.revision
-        {
-            return Err(state(
-                "saved topology inventory disagrees with scenario records",
-            ));
+            .collect();
+        let imported = Self {
+            format_version: FORMAT,
+            model_definition: legacy.model_definition,
+            model_schema_version: legacy.model_schema_version,
+            configuration_schema: legacy.configuration_schema,
+            lineage: legacy.lineage,
+            implementation: legacy.implementation,
+            build_identity: legacy.build_identity,
+            configuration: legacy.configuration,
+            modules: legacy.modules,
+            params: legacy.inputs,
+            entries,
+            retired: legacy.retired,
+            migrations: legacy.migrations,
+            module_migrations: legacy.module_migrations,
+            identity_migrations: legacy.identity_migrations,
+        };
+        imported.check_header()?;
+        imported.entry_index()?;
+        imported.module_index()?;
+        Ok(imported)
+    }
+
+    fn entry_index(&self) -> Result<BTreeMap<NodeId, EntryIdentity>> {
+        let mut entries = BTreeMap::new();
+        for param in &self.params {
+            if entries
+                .insert(param.id.clone(), EntryIdentity::Param(param.schema.clone()))
+                .is_some()
+            {
+                return Err(state(format!("duplicate saved param {}", param.id)));
+            }
+        }
+        for entry in &self.entries {
+            if entries
+                .insert(
+                    entry.id.clone(),
+                    EntryIdentity::Other(entry.kind, entry.schema.clone()),
+                )
+                .is_some()
+            {
+                return Err(state(format!(
+                    "duplicate saved entry in identity inventory: {}",
+                    entry.id
+                )));
+            }
+        }
+        self.retired
+            .check_inventory(entries.keys(), self.modules.iter().map(|module| &module.id))?;
+        Ok(entries)
+    }
+
+    fn check_entry_kinds(&self, graph: &Graph) -> Result<()> {
+        for entry in &self.entries {
+            if let Some(node) = graph.description().nodes.get(&entry.id)
+                && (node.param.is_some() || entry.kind != EntryKind::of(node.constant))
+            {
+                return Err(state(format!(
+                    "{} changes kind at a saved identity; use a new key",
+                    node.path
+                )));
+            }
         }
         Ok(())
     }
@@ -222,25 +327,13 @@ impl ScenarioArtifact {
         let mut retired = self.retired.clone();
         retired.record_removals(
             graph,
-            self.inputs.iter().map(|record| record.id.clone()).chain(
-                self.topology
-                    .iter()
-                    .flat_map(|topology| topology.nodes.keys().cloned()),
-            ),
+            self.params
+                .iter()
+                .map(|record| record.id.clone())
+                .chain(self.entries.iter().map(|entry| entry.id.clone())),
             self.modules.iter().map(|record| record.id.clone()),
         );
         retired
-    }
-
-    fn history_for(&self, id: &NodeId) -> Vec<SourceOrigin> {
-        self.source_history.get(id).cloned().unwrap_or_else(|| {
-            vec![SourceOrigin {
-                node: id.clone(),
-                scenario: Some(self.saved_scenario.0),
-                value_revision: None,
-                kind: SourceKind::Historical,
-            }]
-        })
     }
 
     fn check_header(&self) -> Result<()> {
@@ -263,35 +356,14 @@ impl ScenarioArtifact {
         Ok(())
     }
 
-    fn input_index(&self) -> Result<BTreeMap<NodeId, InputRecord>> {
-        let mut inputs = BTreeMap::new();
-        for record in &self.inputs {
-            if inputs.insert(record.id.clone(), record.clone()).is_some() {
-                return Err(state(format!("duplicate saved input {}", record.id)));
+    fn param_index(&self) -> Result<BTreeMap<NodeId, ParamRecord>> {
+        let mut params = BTreeMap::new();
+        for record in &self.params {
+            if params.insert(record.id.clone(), record.clone()).is_some() {
+                return Err(state(format!("duplicate saved param {}", record.id)));
             }
         }
-        for (id, artifact) in &self.external_artifacts {
-            artifact.check_identity()?;
-            if !inputs
-                .get(id)
-                .is_some_and(|input| matches!(input.state, InputRecordState::Present(_)))
-            {
-                return Err(state(format!(
-                    "external artifact references an absent committed input {id}"
-                )));
-            }
-        }
-        for id in self.source_history.keys() {
-            if !inputs
-                .get(id)
-                .is_some_and(|input| matches!(input.state, InputRecordState::Present(_)))
-            {
-                return Err(state(format!(
-                    "source history references an absent committed input {id}"
-                )));
-            }
-        }
-        Ok(inputs)
+        Ok(params)
     }
 
     fn module_index(&self) -> Result<BTreeMap<&ModuleId, &ModuleRecord>> {
@@ -328,26 +400,25 @@ impl Engine {
             model_schema_version: M::SCHEMA_VERSION,
             configuration_schema: M::CONFIG_SCHEMA.into(),
             lineage: scenario.lineage(),
-            saved_scenario: scenario.id(),
             implementation: graph.description().build.clone(),
             build_identity: graph.description().build_identity.clone(),
             configuration: M::encode_configuration(scenario.config())?,
             modules: module_records(graph),
-            topology: Some(graph.description().clone()),
-            inputs: graph
+            entries: entry_records(graph),
+            params: graph
                 .description()
                 .nodes
                 .iter()
-                .filter(|(_, node)| node.input.is_some())
+                .filter(|(_, node)| node.param.is_some())
                 .map(|(id, node)| {
                     let codec = graph.compiled(id).codec.as_ref().ok_or_else(|| {
                         state(format!("no registered schema and codec for {}", node.path))
                     })?;
-                    let state = match scenario.inputs.values().get(id) {
-                        Some(input) => InputRecordState::Present(codec.encode(&input.value)?),
-                        None => InputRecordState::Missing,
+                    let state = match scenario.params.values().get(id) {
+                        Some(param) => ParamRecordState::Present(codec.encode(&param.value)?),
+                        None => ParamRecordState::Missing,
                     };
-                    Ok(InputRecord {
+                    Ok(ParamRecord {
                         id: id.clone(),
                         schema: codec.schema.clone(),
                         state,
@@ -355,19 +426,12 @@ impl Engine {
                 })
                 .collect::<Result<_>>()?,
             retired: (*scenario.retired).clone(),
-            external_artifacts: (*scenario.external_artifacts).clone(),
-            source_history: scenario
-                .inputs
-                .values()
-                .iter()
-                .map(|(id, input)| (id.clone(), input.history.to_vec()))
-                .collect(),
             migrations: scenario.migrations.to_vec(),
             module_migrations: scenario.module_migrations.to_vec(),
             identity_migrations: scenario.identity_migrations.to_vec(),
         };
         artifact.check_header()?;
-        artifact.check_inventory()?;
+        artifact.entry_index()?;
         Ok(artifact)
     }
 
@@ -390,39 +454,10 @@ impl Engine {
     where
         M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
     {
-        self.restore_verified_with_policy(artifact, policy, |reference| {
-            Err(state(format!(
-                "external artifact {} requires verification during restore",
-                reference.source
-            )))
-        })
-    }
-
-    /// Restore a scenario after the application verifies referenced artifacts.
-    /// A verifier can read from a local store and call `ExternalArtifact::verify`.
-    pub fn restore_verified<M: ModelDefinition>(
-        &self,
-        artifact: &ScenarioArtifact,
-        verify: impl FnMut(&ExternalArtifact) -> Result<()>,
-    ) -> Result<Scenario<M>>
-    where
-        M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
-    {
-        self.restore_verified_with_policy(artifact, RestorePolicy::Strict, verify)
-    }
-
-    pub fn restore_verified_with_policy<M: ModelDefinition>(
-        &self,
-        artifact: &ScenarioArtifact,
-        policy: RestorePolicy,
-        mut verify: impl FnMut(&ExternalArtifact) -> Result<()>,
-    ) -> Result<Scenario<M>>
-    where
-        M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
-    {
         artifact.check_header()?;
-        artifact.check_inventory()?;
-        let (graph, model, config) = compile_artifact::<M>(artifact)?;
+        artifact.entry_index()?;
+        let (graph, model, config) = self.compile_artifact::<M>(artifact)?;
+        artifact.check_entry_kinds(&graph)?;
         artifact.retired.validate(&graph)?;
         let current = graph.description();
         let implementation = BuildCompatibility::compare(
@@ -438,22 +473,18 @@ impl Engine {
                 "historical implementation identity is {implementation:?}"
             )));
         }
-        let inputs = restore_inputs(&graph, artifact)?;
-        for reference in artifact.external_artifacts.values() {
-            verify(reference)?;
-        }
+        let params = restore_params(&graph, artifact)?;
         let retired = artifact.retired_after(&graph);
         Ok(Scenario {
             graph,
             model: Arc::new(model),
             config: Arc::new(config),
-            inputs,
+            params,
             retired: Arc::new(retired),
             structure_change: None,
             migrations: Arc::from(artifact.migrations.clone()),
             module_migrations: Arc::from(artifact.module_migrations.clone()),
             identity_migrations: Arc::from(artifact.identity_migrations.clone()),
-            external_artifacts: Arc::new(artifact.external_artifacts.clone()),
             restored_implementation: Some(implementation),
         })
     }
@@ -481,8 +512,8 @@ impl Engine {
         M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
     {
         saved.check_header()?;
-        saved.check_inventory()?;
-        let original = saved.input_index()?;
+        let saved_entries = saved.entry_index()?;
+        let original = saved.param_index()?;
         let path = registry.path(
             &saved.model_definition,
             saved.model_schema_version,
@@ -490,7 +521,7 @@ impl Engine {
         )?;
         let mut draft = MigrationDraft {
             configuration: saved.configuration.clone(),
-            inputs: original.clone(),
+            params: original.clone(),
             defaults: BTreeSet::new(),
             mappings: BTreeMap::new(),
             origins: original
@@ -500,7 +531,6 @@ impl Engine {
             module_mappings: BTreeMap::new(),
             restore_nodes: BTreeSet::new(),
             restore_modules: BTreeSet::new(),
-            external_artifacts: saved.external_artifacts.clone(),
         };
         for step in &path {
             (registry.steps[&saved.model_definition][step])(&mut draft)?;
@@ -512,7 +542,7 @@ impl Engine {
         }
         scenario.configuration = draft.configuration.clone();
         scenario.migrations.extend(path.iter().copied());
-        let (graph, _, _) = compile_artifact::<M>(&scenario)?;
+        let (graph, _, _) = self.compile_artifact::<M>(&scenario)?;
         let saved_modules = saved.module_index()?;
         scenario.modules = module_records(&graph);
         let mut local_steps = Vec::new();
@@ -546,18 +576,6 @@ impl Engine {
                 });
             }
         }
-        if !path.is_empty()
-            || !local_steps.is_empty()
-            || saved.modules != scenario.modules
-            || saved
-                .topology
-                .as_ref()
-                .is_some_and(|topology| topology != graph.description())
-            || draft.inputs != original
-            || !draft.defaults.is_empty()
-        {
-            scenario.saved_scenario = ScenarioId(occurrence());
-        }
         scenario
             .module_migrations
             .extend(local_steps.iter().cloned());
@@ -566,8 +584,8 @@ impl Engine {
                 .description()
                 .nodes
                 .get(id)
-                .filter(|node| node.input.is_some())
-                .ok_or_else(|| state(format!("migration default references unknown input {id}")))?;
+                .filter(|node| node.param.is_some())
+                .ok_or_else(|| state(format!("migration default references unknown param {id}")))?;
             let compiled = graph.compiled(id);
             let value = compiled
                 .default
@@ -577,12 +595,12 @@ impl Engine {
                 .codec
                 .as_ref()
                 .ok_or_else(|| state(format!("no codec for {}", node.path)))?;
-            draft.inputs.insert(
+            draft.params.insert(
                 id.clone(),
-                InputRecord {
+                ParamRecord {
                     id: id.clone(),
                     schema: codec.schema.clone(),
-                    state: InputRecordState::Present(codec.encode(value)?),
+                    state: ParamRecordState::Present(codec.encode(value)?),
                 },
             );
         }
@@ -596,15 +614,12 @@ impl Engine {
             ));
         }
         let approved_compatible =
-            registry.apply_approvals(&saved.model_definition, &graph, &mut draft.inputs);
-        if !approved_compatible.is_empty() && scenario.saved_scenario == saved.saved_scenario {
-            scenario.saved_scenario = ScenarioId(occurrence());
-        }
+            registry.apply_approvals(&saved.model_definition, &graph, &mut draft.params);
         let missing_records: Vec<_> = graph
             .description()
             .nodes
             .iter()
-            .filter(|(id, node)| node.input.is_some() && !draft.inputs.contains_key(*id))
+            .filter(|(id, node)| node.param.is_some() && !draft.params.contains_key(*id))
             .map(|(id, _)| id.clone())
             .collect();
         if !missing_records.is_empty() {
@@ -613,9 +628,9 @@ impl Engine {
             });
         }
         let unresolved: BTreeSet<_> = draft
-            .inputs
+            .params
             .iter()
-            .filter(|(_, record)| matches!(record.state, InputRecordState::Missing))
+            .filter(|(_, record)| matches!(record.state, ParamRecordState::Missing))
             .map(|(id, _)| id.clone())
             .collect();
         if policy == UpgradePolicy::RequireComplete && !unresolved.is_empty() {
@@ -636,7 +651,7 @@ impl Engine {
             .mappings
             .keys()
             .filter_map(|source| {
-                let destinations = identities.inputs.get(source)?;
+                let destinations = identities.params.get(source)?;
                 (destinations.len() == 1)
                     .then(|| (source.clone(), destinations.first().unwrap().clone()))
             })
@@ -646,51 +661,14 @@ impl Engine {
         }
         scenario.implementation = graph.description().build.clone();
         scenario.build_identity = graph.description().build_identity.clone();
-        scenario.inputs = draft.inputs.values().cloned().collect();
-        scenario.source_history = draft
-            .inputs
-            .iter()
-            .filter_map(|(id, record)| {
-                if !matches!(record.state, InputRecordState::Present(_)) {
-                    return None;
-                }
-                let mut history: Vec<_> = draft
-                    .origins
-                    .get(id)
-                    .into_iter()
-                    .flatten()
-                    .filter(|source| {
-                        original.get(*source).is_some_and(|input| {
-                            matches!(input.state, InputRecordState::Present(_))
-                        })
-                    })
-                    .flat_map(|source| saved.history_for(source))
-                    .collect();
-                if original.get(id) != Some(record)
-                    || draft.origins.get(id).is_some_and(|ids| !ids.contains(id))
-                {
-                    history.push(SourceOrigin {
-                        node: id.clone(),
-                        scenario: Some(scenario.saved_scenario.0),
-                        value_revision: None,
-                        kind: if draft.defaults.contains(id) {
-                            SourceKind::Default
-                        } else {
-                            SourceKind::Migration
-                        },
-                    });
-                }
-                Some((id.clone(), history))
-            })
-            .collect();
+        scenario.params = draft.params.values().cloned().collect();
         scenario.retired = saved.retired_after(&graph);
         scenario
             .retired
             .restore_active(&graph, &draft.restore_nodes, &draft.restore_modules)?;
-        scenario.topology = Some(graph.description().clone());
-        scenario.external_artifacts = draft.external_artifacts;
-        scenario.check_inventory()?;
-        restore_inputs(&graph, &scenario)?;
+        scenario.entries = entry_records(&graph);
+        let entries = IdChanges::between(&saved_entries, &scenario.entry_index()?);
+        restore_params(&graph, &scenario)?;
         let implementation = BuildCompatibility::compare(
             &saved.implementation,
             saved.build_identity.as_deref(),
@@ -702,11 +680,11 @@ impl Engine {
             module_steps: local_steps,
             retained: original
                 .iter()
-                .filter(|(id, record)| draft.inputs.get(*id) == Some(*record))
+                .filter(|(id, record)| draft.params.get(*id) == Some(*record))
                 .map(|(id, _)| id.clone())
                 .collect(),
             transformed: draft
-                .inputs
+                .params
                 .iter()
                 .filter(|(id, new)| {
                     original.get(*id) != Some(*new)
@@ -718,7 +696,7 @@ impl Engine {
             defaulted: draft.defaults,
             obsolete: original
                 .keys()
-                .filter(|id| !draft.inputs.contains_key(*id))
+                .filter(|id| !draft.params.contains_key(*id))
                 .cloned()
                 .collect(),
             mappings,
@@ -727,39 +705,37 @@ impl Engine {
             approved_compatible,
             unresolved,
             modules,
-            topology: saved
-                .topology
-                .as_ref()
-                .map(|old| UpgradeTopology::between(old, graph.description(), implementation)),
+            entries,
             identities,
         };
         Ok(Upgrade { scenario, report })
     }
-}
 
-fn compile_artifact<M: ModelDefinition>(
-    artifact: &ScenarioArtifact,
-) -> Result<(Graph, M, M::Config)>
-where
-    M::Config: DeserializeOwned + Clone,
-{
-    artifact.check_header()?;
-    if artifact.model_schema_version != M::SCHEMA_VERSION
-        || artifact.configuration_schema != M::CONFIG_SCHEMA
+    fn compile_artifact<M: ModelDefinition>(
+        &self,
+        artifact: &ScenarioArtifact,
+    ) -> Result<(Graph, M, M::Config)>
+    where
+        M::Config: DeserializeOwned + Clone,
     {
-        return Err(state("saved scenario needs an explicit schema upgrade"));
+        artifact.check_header()?;
+        if artifact.model_schema_version != M::SCHEMA_VERSION
+            || artifact.configuration_schema != M::CONFIG_SCHEMA
+        {
+            return Err(state("saved scenario needs an explicit schema upgrade"));
+        }
+        let config = M::decode_configuration(&artifact.configuration)?;
+        let (graph, model) = self.compile::<M>(config.clone())?;
+        if definition(&graph) != artifact.model_definition {
+            return Err(state(
+                "saved scenario belongs to a different model definition",
+            ));
+        }
+        Ok((graph, model, config))
     }
-    let config = M::decode_configuration(&artifact.configuration)?;
-    let (graph, model) = Graph::build(|builder| M::build(builder, config.clone()))?;
-    if definition(&graph) != artifact.model_definition {
-        return Err(state(
-            "saved scenario belongs to a different model definition",
-        ));
-    }
-    Ok((graph, model, config))
 }
 
-fn restore_inputs(graph: &Graph, artifact: &ScenarioArtifact) -> Result<InputState> {
+fn restore_params(graph: &Graph, artifact: &ScenarioArtifact) -> Result<ParamState> {
     let saved_modules = artifact.module_index()?;
     let current_modules = module_records(graph);
     if saved_modules.len() != current_modules.len()
@@ -771,11 +747,11 @@ fn restore_inputs(graph: &Graph, artifact: &ScenarioArtifact) -> Result<InputSta
             "saved module membership or schema differs; an explicit upgrade is required",
         ));
     }
-    let mut records = artifact.input_index()?;
+    let mut records = artifact.param_index()?;
     let mut values = BTreeMap::new();
     let revision = occurrence();
     for (id, node) in &graph.description().nodes {
-        if node.input.is_none() {
+        if node.param.is_none() {
             continue;
         }
         let record = records
@@ -786,26 +762,26 @@ fn restore_inputs(graph: &Graph, artifact: &ScenarioArtifact) -> Result<InputSta
             .codec
             .as_ref()
             .filter(|codec| codec.schema == record.schema)
-            .ok_or_else(|| state(format!("incompatible saved input schema for {}", node.path)))?;
-        if let InputRecordState::Present(encoded) = record.state {
+            .ok_or_else(|| state(format!("incompatible saved param schema for {}", node.path)))?;
+        if let ParamRecordState::Present(encoded) = record.state {
             values.insert(
                 id.clone(),
-                InputValue::new(
+                ParamValue::new(
                     codec.decode(&encoded)?,
                     id,
                     revision,
                     SourceKind::Restore,
-                    artifact.history_for(id),
+                    [],
                 ),
             );
         }
     }
     if let Some(id) = records.keys().next() {
-        return Err(state(format!("unknown saved input {id}")));
+        return Err(state(format!("unknown saved param {id}")));
     }
-    let mut inputs = InputState::attached(graph.clone(), values, revision, artifact.lineage);
-    inputs.validate(graph)?;
-    Ok(inputs)
+    let mut params = ParamState::attached(graph.clone(), values, revision, artifact.lineage);
+    params.validate(graph)?;
+    Ok(params)
 }
 
 type VersionStep = (u32, u32);
@@ -836,7 +812,7 @@ impl MigrationRegistry {
     }
 
     /// Approve decoding the existing wire representation using the new
-    /// schema at this logical input. Upgrade still runs the target codec and
+    /// schema at this logical param. Upgrade still runs the target codec and
     /// all candidate validations.
     pub fn approve_value_schema(
         &mut self,
@@ -863,7 +839,7 @@ impl MigrationRegistry {
         &self,
         model: &str,
         graph: &Graph,
-        inputs: &mut BTreeMap<NodeId, InputRecord>,
+        params: &mut BTreeMap<NodeId, ParamRecord>,
     ) -> BTreeSet<NodeId> {
         let mut approved = BTreeSet::new();
         for (model_key, id, from, to) in &self.compatible_values {
@@ -872,11 +848,11 @@ impl MigrationRegistry {
                     .description()
                     .nodes
                     .get(id)
-                    .is_some_and(|node| node.input.is_some() && node.schema.as_ref() == Some(to))
-                && let Some(input) = inputs.get_mut(id)
-                && input.schema == *from
+                    .is_some_and(|node| node.param.is_some() && node.schema.as_ref() == Some(to))
+                && let Some(param) = params.get_mut(id)
+                && param.schema == *from
             {
-                input.schema = to.clone();
+                param.schema = to.clone();
                 approved.insert(id.clone());
             }
         }
@@ -957,7 +933,7 @@ fn migration_path<F: ?Sized>(
     }
 }
 
-/// Access to the directly owned input records of one module instance.
+/// Access to the directly owned param records of one module instance.
 pub struct ModuleMigration<'a> {
     id: &'a ModuleId,
     graph: &'a Graph,
@@ -973,30 +949,30 @@ impl ModuleMigration<'_> {
         self.graph
     }
 
-    pub fn input(&self, id: &NodeId) -> Result<Option<&InputRecord>> {
+    pub fn param(&self, id: &NodeId) -> Result<Option<&ParamRecord>> {
         self.check_id(id)?;
-        Ok(self.draft.input(id))
+        Ok(self.draft.param(id))
     }
 
-    pub fn add(&mut self, input: InputRecord) -> Result<()> {
-        self.check_id(&input.id)?;
-        self.draft.add(input)
+    pub fn add(&mut self, param: ParamRecord) -> Result<()> {
+        self.check_id(&param.id)?;
+        self.draft.add(param)
     }
 
-    pub fn replace(&mut self, input: InputRecord) -> Result<()> {
-        self.check_id(&input.id)?;
-        self.draft.replace(input)
+    pub fn replace(&mut self, param: ParamRecord) -> Result<()> {
+        self.check_id(&param.id)?;
+        self.draft.replace(param)
     }
 
-    pub fn remove(&mut self, id: &NodeId) -> Result<InputRecord> {
+    pub fn remove(&mut self, id: &NodeId) -> Result<ParamRecord> {
         self.check_id(id)?;
         self.draft.remove(id)
     }
 
-    pub fn move_input(&mut self, from: &NodeId, to: NodeId) -> Result<()> {
+    pub fn move_param(&mut self, from: &NodeId, to: NodeId) -> Result<()> {
         self.check_id(from)?;
         self.check_id(&to)?;
-        self.draft.move_input(from, to)
+        self.draft.move_param(from, to)
     }
 
     pub fn initialize_default(&mut self, id: NodeId) -> Result<()> {
@@ -1012,7 +988,7 @@ impl ModuleMigration<'_> {
         {
             Ok(())
         } else {
-            Err(state(format!("input {id} is outside module {}", self.id)))
+            Err(state(format!("param {id} is outside module {}", self.id)))
         }
     }
 }
@@ -1029,14 +1005,13 @@ pub struct ModuleUpgrade {
 /// reject an existing destination. Replace an existing record explicitly.
 pub struct MigrationDraft {
     pub configuration: Json,
-    inputs: BTreeMap<NodeId, InputRecord>,
+    params: BTreeMap<NodeId, ParamRecord>,
     defaults: BTreeSet<NodeId>,
     mappings: BTreeMap<NodeId, NodeId>,
     origins: BTreeMap<NodeId, BTreeSet<NodeId>>,
     module_mappings: BTreeMap<ModuleId, BTreeSet<ModuleId>>,
     restore_nodes: BTreeSet<NodeId>,
     restore_modules: BTreeSet<ModuleId>,
-    external_artifacts: BTreeMap<NodeId, ExternalArtifact>,
 }
 
 impl MigrationDraft {
@@ -1046,72 +1021,66 @@ impl MigrationDraft {
     }
 
     /// Permit deliberate restoration of a retired module and its subtree.
-    /// Committed input values still require explicit records.
+    /// Committed param values still require explicit records.
     pub fn restore_module(&mut self, id: ModuleId) {
         self.restore_modules.insert(id);
     }
 
     fn identity_changes(&self) -> IdentityMigration {
-        let mut inputs: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        let mut params: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         for (destination, sources) in &self.origins {
             for source in sources.iter().filter(|source| *source != destination) {
-                inputs
+                params
                     .entry(source.clone())
                     .or_default()
                     .insert(destination.clone());
             }
         }
         IdentityMigration {
-            inputs,
+            params,
             modules: self.module_mappings.clone(),
             restored_nodes: self.restore_nodes.clone(),
             restored_modules: self.restore_modules.clone(),
         }
     }
 
-    pub fn input(&self, id: &NodeId) -> Option<&InputRecord> {
-        self.inputs.get(id)
+    pub fn param(&self, id: &NodeId) -> Option<&ParamRecord> {
+        self.params.get(id)
     }
 
-    pub fn add(&mut self, input: InputRecord) -> Result<()> {
-        self.require_vacant(&input.id)?;
-        self.inputs.insert(input.id.clone(), input);
+    pub fn add(&mut self, param: ParamRecord) -> Result<()> {
+        self.require_vacant(&param.id)?;
+        self.params.insert(param.id.clone(), param);
         Ok(())
     }
 
-    pub fn replace(&mut self, input: InputRecord) -> Result<()> {
+    pub fn replace(&mut self, param: ParamRecord) -> Result<()> {
         let current = self
-            .inputs
-            .get_mut(&input.id)
-            .ok_or_else(|| state(format!("unknown migration input {}", input.id)))?;
-        self.external_artifacts.remove(&input.id);
-        *current = input;
+            .params
+            .get_mut(&param.id)
+            .ok_or_else(|| state(format!("unknown migration param {}", param.id)))?;
+        *current = param;
         Ok(())
     }
 
-    pub fn remove(&mut self, id: &NodeId) -> Result<InputRecord> {
+    pub fn remove(&mut self, id: &NodeId) -> Result<ParamRecord> {
         let removed = self
-            .inputs
+            .params
             .remove(id)
-            .ok_or_else(|| state(format!("unknown migration input {id}")))?;
-        self.external_artifacts.remove(id);
+            .ok_or_else(|| state(format!("unknown migration param {id}")))?;
         self.origins.remove(id);
         Ok(removed)
     }
 
-    pub fn move_input(&mut self, from: &NodeId, to: NodeId) -> Result<()> {
+    pub fn move_param(&mut self, from: &NodeId, to: NodeId) -> Result<()> {
         self.require_vacant(&to)?;
         if self.mappings.contains_key(from) || self.mappings.values().any(|id| id == &to) {
             return Err(state("conflicting migration identity mapping"));
         }
-        let artifact = self.external_artifacts.get(from).cloned();
         let origins = self.origins.get(from).cloned();
-        let mut input = self.remove(from)?;
-        input.id = to.clone();
-        self.inputs.insert(to.clone(), input);
-        if let Some(artifact) = artifact {
-            self.external_artifacts.insert(to.clone(), artifact);
-        }
+        let mut param = self.remove(from)?;
+        param.id = to.clone();
+        self.params.insert(to.clone(), param);
         if let Some(origins) = origins {
             self.origins.insert(to.clone(), origins);
         }
@@ -1121,7 +1090,7 @@ impl MigrationDraft {
 
     /// Replace old records with explicit transformed records. Every source
     /// identity is linked to every output, including for splits and merges.
-    pub fn transform_inputs(&mut self, from: &[NodeId], to: Vec<InputRecord>) -> Result<()> {
+    pub fn transform_params(&mut self, from: &[NodeId], to: Vec<ParamRecord>) -> Result<()> {
         let sources: BTreeSet<_> = from.iter().collect();
         let destinations: BTreeSet<_> = to.iter().map(|record| &record.id).collect();
         if sources.is_empty()
@@ -1130,12 +1099,12 @@ impl MigrationDraft {
             || destinations.len() != to.len()
         {
             return Err(state(
-                "input transform requires distinct sources and destinations",
+                "param transform requires distinct sources and destinations",
             ));
         }
         for id in from {
-            if !self.inputs.contains_key(id) {
-                return Err(state(format!("unknown migration input {id}")));
+            if !self.params.contains_key(id) {
+                return Err(state(format!("unknown migration param {id}")));
             }
         }
         for id in destinations {
@@ -1152,13 +1121,13 @@ impl MigrationDraft {
         }
         for record in to {
             self.origins.insert(record.id.clone(), origins.clone());
-            self.inputs.insert(record.id.clone(), record);
+            self.params.insert(record.id.clone(), record);
         }
         Ok(())
     }
 
-    /// Record a deliberate module move, split or merge. Input values are
-    /// migrated separately using explicit input records.
+    /// Record a deliberate module move, split or merge. Param values are
+    /// migrated separately using explicit param records.
     pub fn map_modules(&mut self, from: &[ModuleId], to: &[ModuleId]) -> Result<()> {
         let sources: BTreeSet<_> = from.iter().cloned().collect();
         let destinations: BTreeSet<_> = to.iter().cloned().collect();
@@ -1198,7 +1167,7 @@ impl MigrationDraft {
     }
 
     fn require_vacant(&self, id: &NodeId) -> Result<()> {
-        if self.inputs.contains_key(id) || self.defaults.contains(id) {
+        if self.params.contains_key(id) || self.defaults.contains(id) {
             return Err(state(format!("duplicate migration destination {id}")));
         }
         Ok(())
@@ -1212,7 +1181,8 @@ pub struct Upgrade {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityMigration {
-    pub inputs: BTreeMap<NodeId, BTreeSet<NodeId>>,
+    #[serde(alias = "inputs")]
+    pub params: BTreeMap<NodeId, BTreeSet<NodeId>>,
     pub modules: BTreeMap<ModuleId, BTreeSet<ModuleId>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub restored_nodes: BTreeSet<NodeId>,
@@ -1284,7 +1254,6 @@ pub struct UpgradeReport {
     pub approved_compatible: BTreeSet<NodeId>,
     pub unresolved: BTreeSet<NodeId>,
     pub modules: IdChanges<ModuleId>,
-    /// Canonical topology evidence is available on newly saved artifacts.
-    pub topology: Option<UpgradeTopology>,
+    pub entries: IdChanges<NodeId>,
     pub identities: IdentityMigration,
 }

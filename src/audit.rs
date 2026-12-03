@@ -40,12 +40,14 @@ pub struct NodeDifference {
     pub baseline_outcome: Option<Outcome>,
     pub candidate_outcome: Option<Outcome>,
     pub metadata_changed: bool,
-    pub input_changed: bool,
+    pub param_changed: bool,
     /// Committed occurrence change when both sides observed the slot within
     /// one lineage, independently of any retained content comparison.
     #[serde(default)]
-    pub input_occurrence_changed: Option<bool>,
+    pub param_occurrence_changed: Option<bool>,
     pub structure_changed: bool,
+    #[serde(default)]
+    pub invalidation_changed: bool,
     #[serde(default)]
     pub schema_changed: bool,
     pub implementation_changed: bool,
@@ -62,6 +64,8 @@ pub struct Report {
     pub baseline_graph: GraphRevision,
     pub candidate_graph: GraphRevision,
     pub settings_changed: bool,
+    #[serde(default)]
+    pub resource_context_changed: bool,
     #[serde(default)]
     pub implementation: BuildCompatibility,
     pub alignment: Alignment,
@@ -163,7 +167,7 @@ pub(crate) fn compare(
             (_, None) => (Status::Removed, None),
             _ if schema_changed => (Status::Incompatible, None),
             (_, Some(_)) => {
-                use Outcome::{Blocked, Failed, MissingInput, Skipped};
+                use Outcome::{Blocked, Failed, MissingParam, Skipped};
                 match (old_record, new_record) {
                     (Some(a), Some(b)) if [a.outcome, b.outcome].contains(&Failed) => (
                         Status::Failed,
@@ -172,7 +176,7 @@ pub(crate) fn compare(
                     (Some(a), Some(b))
                         if ![a.outcome, b.outcome]
                             .iter()
-                            .any(|s| matches!(s, Blocked | MissingInput | Skipped)) =>
+                            .any(|s| matches!(s, Blocked | MissingParam | Skipped)) =>
                     {
                         match compare_values(id)? {
                             Some(ValueComparison::Equal) => (Status::Equal, None),
@@ -194,7 +198,7 @@ pub(crate) fn compare(
         }) || old.zip(new).is_some_and(|(node, _)| {
             !crate::graph::same_bindings(&a.graph, &b.graph, &node.incoming)
         });
-        let computation = |node: &NodeDescription| node.input.is_none() && !node.constant;
+        let computation = |node: &NodeDescription| node.param.is_none() && !node.constant;
         let operations = old
             .filter(|node| computation(node))
             .zip(new.filter(|node| computation(node)));
@@ -214,24 +218,32 @@ pub(crate) fn compare(
                     || old.local_binding
                     || new.local_binding
             });
-        let input_occurrence_changed = if a.lineage.is_some()
+        let param_occurrence_changed = if a.lineage.is_some()
             && a.lineage == b.lineage
             && old
                 .zip(new)
-                .is_some_and(|(old, new)| old.input.is_some() && new.input.is_some())
+                .is_some_and(|(old, new)| old.param.is_some() && new.param.is_some())
         {
-            observed_input(old_record)
-                .zip(observed_input(new_record))
+            observed_param(old_record)
+                .zip(observed_param(new_record))
                 .map(|(old, new)| old != new)
         } else {
             None
         };
+        let invalidation_changed = a.lineage.is_some()
+            && a.lineage == b.lineage
+            && old_record
+                .and_then(|record| record.invalidation_generation)
+                .zip(new_record.and_then(|record| record.invalidation_generation))
+                .is_some_and(|(before, after)| before != after);
         let unexplained_divergence = status == Status::Changed
             && !structure_changed
             && !implementation_changed
             && !implementation_unverified
+            && !invalidation_changed
+            && a.graph.resource_context == b.graph.resource_context
             && a.settings == b.settings
-            && old.is_some_and(|node| node.input.is_none() && !node.constant)
+            && old.is_some_and(|node| node.param.is_none() && !node.constant)
             && old_record.zip(new_record).is_some_and(|(before, after)| {
                 before.selected_branch == after.selected_branch
                     && before
@@ -251,9 +263,9 @@ pub(crate) fn compare(
                 metadata_changed: old
                     .zip(new)
                     .is_some_and(|(old, new)| metadata_changed(old, new)),
-                input_changed: (old.is_some_and(|node| node.input.is_some())
-                    || new.is_some_and(|node| node.input.is_some()))
-                    && (input_occurrence_changed == Some(true)
+                param_changed: (old.is_some_and(|node| node.param.is_some())
+                    || new.is_some_and(|node| node.param.is_some()))
+                    && (param_occurrence_changed == Some(true)
                         || matches!(
                             status,
                             Status::Changed
@@ -265,12 +277,13 @@ pub(crate) fn compare(
                         || old_record.zip(new_record).is_some_and(|(a, b)| {
                             matches!(
                                 (a.outcome, b.outcome),
-                                (Outcome::Input, Outcome::MissingInput)
-                                    | (Outcome::MissingInput, Outcome::Input)
+                                (Outcome::Param, Outcome::MissingParam)
+                                    | (Outcome::MissingParam, Outcome::Param)
                             )
                         })),
-                input_occurrence_changed,
+                param_occurrence_changed,
                 structure_changed,
+                invalidation_changed,
                 schema_changed,
                 implementation_changed,
                 implementation_unverified,
@@ -301,13 +314,13 @@ pub(crate) fn compare(
             .get(id)
             .into_iter()
             .chain(b.graph.nodes.get(id))
-            .any(|node| node.input.is_some() || node.constant)
+            .any(|node| node.param.is_some() || node.constant)
     };
     let source_changes = nodes
         .iter()
         .filter(|(id, row)| {
             source(id)
-                && (row.input_changed
+                && (row.param_changed
                     || row.outcome_changed
                     || row.schema_changed
                     || matches!(
@@ -344,6 +357,7 @@ pub(crate) fn compare(
         baseline_graph: a.graph.revision.clone(),
         candidate_graph: b.graph.revision.clone(),
         settings_changed: a.settings != b.settings,
+        resource_context_changed: a.graph.resource_context != b.graph.resource_context,
         implementation,
         alignment,
         module: scope.cloned(),
@@ -362,11 +376,11 @@ pub(crate) fn compare(
     })
 }
 
-fn observed_input(record: Option<&NodeRecord>) -> Option<Option<uuid::Uuid>> {
+fn observed_param(record: Option<&NodeRecord>) -> Option<Option<uuid::Uuid>> {
     let record = record?;
     match record.outcome {
-        Outcome::Input => Some(Some(record.provenance.as_ref()?.value_revision)),
-        Outcome::MissingInput => Some(None),
+        Outcome::Param => Some(Some(record.provenance.as_ref()?.value_revision)),
+        Outcome::MissingParam => Some(None),
         _ => None,
     }
 }
@@ -379,9 +393,9 @@ fn metadata_changed(old: &NodeDescription, new: &NodeDescription) -> bool {
         || old.public != new.public
         || old.output != new.output
         || old
-            .input
+            .param
             .as_ref()
-            .zip(new.input.as_ref())
+            .zip(new.param.as_ref())
             .is_some_and(|(old, new)| old.label != new.label || old.description != new.description)
 }
 

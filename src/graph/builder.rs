@@ -42,7 +42,7 @@ struct PendingNode {
 
 enum Source {
     Computed,
-    Input(InputDescription, Option<Erased>),
+    Param(ParamDescription, Option<Erased>),
     Constant(Erased),
 }
 
@@ -121,6 +121,7 @@ impl Default for BuildLimits {
 
 pub struct GraphBuilder {
     owner: GraphRevisionId,
+    context: crate::ExecutionContext,
     root: Option<ModuleId>,
     modules: BTreeMap<ModuleId, ModuleDescription>,
     module_keys: BTreeMap<ModuleId, BTreeSet<String>>,
@@ -141,8 +142,13 @@ impl Default for GraphBuilder {
 
 impl GraphBuilder {
     pub fn new() -> Self {
+        Self::with_context(crate::ExecutionContext::new())
+    }
+
+    pub fn with_context(context: crate::ExecutionContext) -> Self {
         Self {
             owner: GraphRevisionId(occurrence()),
+            context,
             root: None,
             modules: BTreeMap::new(),
             module_keys: BTreeMap::new(),
@@ -154,6 +160,11 @@ impl GraphBuilder {
             validations: BTreeMap::new(),
             limits: BuildLimits::default(),
         }
+    }
+
+    /// Access application bindings while wiring an operation.
+    pub fn context(&self) -> &crate::ExecutionContext {
+        &self.context
     }
 
     pub fn set_limits(&mut self, limits: BuildLimits) -> Result<()> {
@@ -225,12 +236,21 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// Declare a stable value schema without requiring a persistence codec.
+    pub fn register_schema<T: Value>(&mut self, schema: &str) -> Result<()> {
+        self.check_schema::<T>(schema)?;
+        self.registry
+            .schemas
+            .insert(TypeId::of::<T>(), schema.into());
+        Ok(())
+    }
+
     /// Register a schema and Serde codec. Deserialization must enforce the type's invariants.
     pub fn register<T: Value + Serialize + DeserializeOwned>(
         &mut self,
         schema: &str,
     ) -> Result<()> {
-        self.check_schema::<T>(schema)?;
+        self.check_codec::<T>(schema)?;
         self.registry.register::<T>(schema);
         Ok(())
     }
@@ -242,7 +262,7 @@ impl GraphBuilder {
         encode: impl Fn(&T) -> Result<Json> + Send + Sync + 'static,
         decode: impl Fn(&Json) -> Result<T> + Send + Sync + 'static,
     ) -> Result<()> {
-        self.check_schema::<T>(schema)?;
+        self.check_codec::<T>(schema)?;
         self.registry.insert(schema, encode, decode);
         Ok(())
     }
@@ -256,16 +276,35 @@ impl GraphBuilder {
     }
 
     fn check_schema<T: Value>(&self, schema: &str) -> Result<()> {
-        if schema.is_empty() {
+        if schema.trim().is_empty() {
             return Err(build("schema identity must be nonempty"));
         }
         let type_id = TypeId::of::<T>();
-        for (registered, codec) in &self.registry.codecs {
-            if *registered == type_id || codec.schema == schema {
-                return Err(build(format!("duplicate codec registration for {schema}")));
-            }
+        if self
+            .registry
+            .schemas
+            .iter()
+            .any(|(registered, name)| *registered == type_id || name == schema)
+        {
+            return Err(build(format!("duplicate schema registration for {schema}")));
         }
         Ok(())
+    }
+
+    fn check_codec<T: Value>(&self, schema: &str) -> Result<()> {
+        let id = TypeId::of::<T>();
+        if self.registry.codecs.contains_key(&id) {
+            return Err(build(format!("duplicate codec registration for {schema}")));
+        }
+        if self
+            .registry
+            .schemas
+            .get(&id)
+            .is_some_and(|name| name == schema)
+        {
+            return Ok(());
+        }
+        self.check_schema::<T>(schema)
     }
 
     pub fn root(&mut self, key: &str, name: &str, definition: &str) -> Result<Module> {
@@ -442,9 +481,9 @@ impl GraphBuilder {
         description: &str,
     ) -> Result<()> {
         let metadata = &mut self.pending_node(node.into().raw)?.metadata;
-        if let Some(input) = &mut metadata.input {
-            input.label = label.into();
-            input.description = description.into();
+        if let Some(param) = &mut metadata.param {
+            param.label = label.into();
+            param.description = description.into();
         } else {
             metadata.label = label.into();
             metadata.description = description.into();
@@ -478,7 +517,7 @@ impl GraphBuilder {
         self.check_entry_limit(&path)?;
         let existing = match parent.entries.get(name) {
             Some(Entry::Module(_)) => Some("module"),
-            Some(Entry::Input(_)) => Some("input"),
+            Some(Entry::Param(_)) => Some("param"),
             Some(Entry::Constant(_)) => Some("constant"),
             Some(Entry::Computation(_)) => Some("computation"),
             Some(Entry::Alias(_)) => Some("alias"),
@@ -605,15 +644,15 @@ impl GraphBuilder {
         self.add_node(module, key, name, options, Source::Computed)
     }
 
-    pub fn input<T: Value>(
+    pub fn param<T: Value>(
         &mut self,
         module: &Module,
         key: &str,
         name: &str,
         default: Option<T>,
-        options: InputOptions<'_>,
-    ) -> Result<Input<T>> {
-        let metadata = InputDescription {
+        options: ParamOptions<'_>,
+    ) -> Result<Param<T>> {
+        let metadata = ParamDescription {
             label: if options.label.is_empty() {
                 name.into()
             } else {
@@ -623,12 +662,12 @@ impl GraphBuilder {
             has_default: default.is_some(),
             default: None,
         };
-        Ok(Input(self.add_node(
+        Ok(Param(self.add_node(
             module,
             key,
             name,
             options.node,
-            Source::Input(metadata, default.map(|value| Arc::new(value) as Erased)),
+            Source::Param(metadata, default.map(|value| Arc::new(value) as Erased)),
         )?))
     }
 
@@ -661,23 +700,23 @@ impl GraphBuilder {
         if options.implementation.is_empty() {
             return Err(build(format!("empty implementation identity for {name}")));
         }
-        if matches!(source, Source::Input(..)) && options.output {
-            return Err(build(format!("input {name} cannot be marked an output")));
+        if matches!(source, Source::Param(..)) && options.output {
+            return Err(build(format!("param {name} cannot be marked an output")));
         }
         self.check_module(module)?;
         if self.modules[&module.id].members.is_some() {
             return Err(build("collections contain only module instances"));
         }
         let kind = match &source {
-            Source::Input(..) => "input",
+            Source::Param(..) => "param",
             Source::Constant(_) => "constant",
             Source::Computed => "computation",
         };
         let path = self.check_child(module, key, name, kind)?;
         let id = NodeId(child_id(module.id.as_str(), 'n', key));
-        let (entry, input, default, constant) = match source {
+        let (entry, param, default, constant) = match source {
             Source::Computed => (Entry::Computation(id.clone()), None, None, None),
-            Source::Input(input, default) => (Entry::Input(id.clone()), Some(input), default, None),
+            Source::Param(param, default) => (Entry::Param(id.clone()), Some(param), default, None),
             Source::Constant(value) => (Entry::Constant(id.clone()), None, None, Some(value)),
         };
         self.modules
@@ -702,7 +741,7 @@ impl GraphBuilder {
                 local_binding: false,
                 public: options.public,
                 output: options.output,
-                input,
+                param,
                 constant: constant.is_some(),
                 constant_value: None,
                 source_encoding_error: None,
@@ -754,13 +793,13 @@ impl GraphBuilder {
 
     fn operation_node(&mut self, raw: Slot) -> Result<&mut PendingNode> {
         let node = self.pending_node(raw)?;
-        if node.metadata.input.is_some() || node.metadata.constant {
+        if node.metadata.param.is_some() || node.metadata.constant {
             return Err(build("operation metadata requires a computational node"));
         }
         Ok(node)
     }
 
-    /// Check relationships in the whole candidate using borrowed inputs and
+    /// Check relationships in the whole candidate using borrowed params and
     /// constants. Missing dependencies leave the rule pending. Computed
     /// dependencies are rejected at compile time.
     pub fn validate_candidate<F: 'static, E: fmt::Display + 'static>(
@@ -983,7 +1022,7 @@ impl GraphBuilder {
     }
 
     /// Define a conditional with a pure branch mapping that can be inspected
-    /// by readiness checks when the selector is a committed input or constant.
+    /// by readiness checks when the selector is a committed param or constant.
     /// Use a simple match over the selector here. Put domain calculations in
     /// graph nodes, where only evaluation can run them.
     pub fn define_inspectable_conditional<S: Value, T: Value, F, const N: usize>(
@@ -1056,7 +1095,7 @@ impl GraphBuilder {
             }
         }
         let node = self.pending_node(raw)?;
-        if node.metadata.input.is_some() || node.metadata.constant || node.operation.is_some() {
+        if node.metadata.param.is_some() || node.metadata.constant || node.operation.is_some() {
             return Err(build(format!(
                 "multiple definitions for {}",
                 node.metadata.path
@@ -1115,7 +1154,7 @@ impl GraphBuilder {
 
         for (index, typed) in self.entries.iter().enumerate() {
             let codec = self.registry.codecs.get(&typed.type_id).cloned();
-            let schema = codec.as_ref().map(|codec| codec.schema.clone());
+            let schema = self.registry.schemas.get(&typed.type_id).cloned();
             let id = &by_slot[index];
             match &typed.entry {
                 Pending::Port(port) => {
@@ -1144,9 +1183,9 @@ impl GraphBuilder {
                         locations.insert(id.clone(), location);
                     }
                     metadata.schema = schema;
-                    if let Some(input) = &mut metadata.input {
+                    if let Some(param) = &mut metadata.param {
                         if let Some(default) = &node.default {
-                            (input.default, metadata.source_encoding_error) =
+                            (param.default, metadata.source_encoding_error) =
                                 encode_source(default, codec.as_ref());
                         }
                     } else if let Some(value) = &node.constant {
@@ -1167,8 +1206,8 @@ impl GraphBuilder {
                                 metadata.incoming.push(port.id.clone());
                             }
                         }
-                        let (inputs, descriptor) = resolve_argument(argument, &by_slot);
-                        argument_nodes.extend(inputs.iter().cloned());
+                        let (params, descriptor) = resolve_argument(argument, &by_slot);
+                        argument_nodes.extend(params.iter().cloned());
                         metadata.arguments.push(descriptor);
                     }
                     metadata.dependencies = argument_nodes
@@ -1219,16 +1258,16 @@ impl GraphBuilder {
         let mut validation_descriptions = BTreeMap::new();
         let mut validation_rules = BTreeMap::new();
         for (path, pending) in self.validations {
-            let (inputs, descriptors): (Vec<_>, Vec<_>) = pending
+            let (params, descriptors): (Vec<_>, Vec<_>) = pending
                 .arguments
                 .iter()
                 .map(|argument| resolve_argument(argument, &by_slot))
                 .unzip();
-            let dependencies: Vec<_> = inputs.into_iter().flatten().collect();
+            let dependencies: Vec<_> = params.into_iter().flatten().collect();
             if let Some(node) = dependencies
                 .iter()
                 .map(|id| &descriptions[id])
-                .find(|node| node.input.is_none() && !node.constant)
+                .find(|node| node.param.is_none() && !node.constant)
             {
                 return Err(build(format!(
                     "validator {path} cannot use computed node {}",
@@ -1256,6 +1295,7 @@ impl GraphBuilder {
             revision: GraphRevision(String::new()),
             build: build_version,
             build_identity: self.build_identity,
+            resource_context: self.context.identity(),
             root,
             modules: self.modules,
             nodes: descriptions,

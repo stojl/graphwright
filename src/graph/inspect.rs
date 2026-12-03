@@ -152,7 +152,7 @@ impl Description {
                             .rev()
                             .filter_map(|entry| match entry {
                                 Entry::Module(id) => Some(Visit::Module(id)),
-                                Entry::Input(id) | Entry::Constant(id) | Entry::Computation(id) => {
+                                Entry::Param(id) | Entry::Constant(id) | Entry::Computation(id) => {
                                     Some(Visit::Node(id))
                                 }
                                 Entry::Alias(_) => None,
@@ -164,9 +164,9 @@ impl Description {
                 Visit::Node(id) => {
                     if let Some(node) = self.nodes.get(id) {
                         let label = node
-                            .input
+                            .param
                             .as_ref()
-                            .map_or(&node.label, |input| &input.label);
+                            .map_or(&node.label, |param| &param.label);
                         let label = if label.is_empty() { &node.name } else { label };
                         writeln!(dot, "    {} [label={}];", quote(id.as_str()), quote(label))
                             .unwrap();

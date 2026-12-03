@@ -3,9 +3,9 @@
 
 use graphwright::audit::Status;
 use graphwright::engine::{ExecutionSettings, MigrationRegistry, Outcome};
-use graphwright::graph::{InputOptions, Module, NodeOptions};
+use graphwright::graph::{Module, NodeOptions, ParamOptions};
 use graphwright::{
-    Engine, Error, Graph, GraphBuilder, Input, LiveHistory, ModelDefinition, Node, Result, Targets,
+    Engine, Error, Graph, GraphBuilder, LiveHistory, ModelDefinition, Node, Param, Result, Targets,
     module,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,12 +28,12 @@ impl ModelDefinition for Kernel {
     fn build(builder: &mut GraphBuilder, alternate: bool) -> Result<Self> {
         builder.build_version("kernel-build-2026-12-03");
         let root = builder.root("kernel", "Kernel", "kernel")?;
-        let source = builder.input(
+        let source = builder.param(
             &root,
             "source",
             "source",
             Some(7_i64),
-            InputOptions::default(),
+            ParamOptions::default(),
         )?;
         let implementation: fn(&i64) -> i64 = if alternate { triple } else { double };
         let result = builder.compute(
@@ -123,15 +123,15 @@ fn strict_restore_does_not_turn_present_configuration_into_absence() -> Result<(
     Ok(())
 }
 
-fn entry(builder: &mut GraphBuilder, parent: &Module, name: &str) -> Result<Input<i64>> {
-    builder.input(parent, "amount", name, Some(12), InputOptions::default())
+fn entry(builder: &mut GraphBuilder, parent: &Module, name: &str) -> Result<Param<i64>> {
+    builder.param(parent, "amount", name, Some(12), ParamOptions::default())
 }
 
-struct VersionedInput {
-    value: Input<i64>,
+struct VersionedParam {
+    value: Param<i64>,
 }
 
-impl ModelDefinition for VersionedInput {
+impl ModelDefinition for VersionedParam {
     type Config = u32;
 
     fn build(builder: &mut GraphBuilder, version: u32) -> Result<Self> {
@@ -149,7 +149,7 @@ impl ModelDefinition for VersionedInput {
 #[test]
 fn refresh_rejects_an_incompatible_module_contract() -> Result<()> {
     let engine = Engine::new();
-    let old = engine.create::<VersionedInput>(1)?;
+    let old = engine.create::<VersionedParam>(1)?;
     let candidate = engine.reconfigure_with(
         &old,
         |version| {
@@ -158,7 +158,7 @@ fn refresh_rejects_an_incompatible_module_contract() -> Result<()> {
         },
         |migration| {
             let id = old.graph().node_id(old.model().value)?;
-            let target = migration.candidate().rebind_input(id)?;
+            let target = migration.candidate().rebind_param(id)?;
             migration.set(target, 120_i64)
         },
         |_| Ok(()),
@@ -167,12 +167,12 @@ fn refresh_rejects_an_incompatible_module_contract() -> Result<()> {
     assert!(
         candidate
             .graph()
-            .refresh_input(old.graph(), old.model().value)
+            .refresh_param(old.graph(), old.model().value)
             .is_err()
     );
-    let unrelated = engine.create::<VersionedInput>(1)?;
+    let unrelated = engine.create::<VersionedParam>(1)?;
     assert!(matches!(
-        old.refresh_input(&unrelated, unrelated.model().value),
+        old.refresh_param(&unrelated, unrelated.model().value),
         Err(Error::Query(message)) if message.contains("lineage")
     ));
     Ok(())
@@ -181,7 +181,7 @@ fn refresh_rejects_an_incompatible_module_contract() -> Result<()> {
 #[test]
 fn candidate_initializer_can_replace_an_incompatible_slot() -> Result<()> {
     let engine = Engine::new();
-    let old = engine.create::<VersionedInput>(1)?;
+    let old = engine.create::<VersionedParam>(1)?;
     let candidate = engine.reconfigure(
         &old,
         |version| {
@@ -250,7 +250,7 @@ fn upgrading_a_removed_account_retires_its_key() -> Result<()> {
     })?;
     let upgrade = engine.upgrade::<EvolvingAccounts<2>>(&saved, &registry)?;
     assert_eq!(upgrade.report.obsolete.len(), 1);
-    assert_eq!(saved.inputs.len(), 1);
+    assert_eq!(saved.params.len(), 1);
     let upgraded = engine.restore::<EvolvingAccounts<2>>(&upgrade.scenario)?;
     let original_module = original
         .graph()
@@ -295,14 +295,14 @@ fn upgrading_a_removed_account_retires_its_key() -> Result<()> {
             .is_some()
     );
     assert!(restored.graph().description().find("headcount").is_some());
-    let input = saved.inputs[0].clone();
+    let param = saved.params[0].clone();
     let original_module = original_module.clone();
     let original_computation = original_computation.clone();
     registry.register("accounts", 2, 3, move |draft| {
         draft.configuration = true.into();
         draft.restore_node(original_computation.clone());
         draft.restore_module(original_module.clone());
-        draft.add(input.clone())
+        draft.add(param.clone())
     })?;
     let recovered = engine.upgrade::<EvolvingAccounts<3>>(&upgrade.scenario, &registry)?;
     assert_eq!(recovered.report.identities.restored_nodes.len(), 1);
@@ -313,10 +313,10 @@ fn upgrading_a_removed_account_retires_its_key() -> Result<()> {
 
 module! {
     ValidationScope() {
-        input a: i64;
-        input b: i64 = 10;
+        param a: i64;
+        param b: i64 = 10;
         validate bounds = valid_bounds(a, b);
-        input isolated: i64 = 20;
+        param isolated: i64 = 20;
         pub node unrelated: i64 = double(isolated);
     }
 }
@@ -343,8 +343,8 @@ fn unrelated_request_omits_pending_validation() -> Result<()> {
 fn late_incoming_port_cannot_shadow_a_validator_path() {
     let built = Graph::build(|builder| {
         let root = builder.root("root", "Root", "root")?;
-        let low = builder.input(&root, "low", "low", Some(1_i64), InputOptions::default())?;
-        let high = builder.input(&root, "high", "high", Some(2_i64), InputOptions::default())?;
+        let low = builder.param(&root, "low", "low", Some(1_i64), ParamOptions::default())?;
+        let high = builder.param(&root, "high", "high", Some(2_i64), ParamOptions::default())?;
         builder.validate_candidate(&root, "bounds", (low, high), valid_bounds)?;
         let port = builder.incoming::<i64>(&root, "bounds")?;
         builder.bind(port, low)
@@ -353,46 +353,46 @@ fn late_incoming_port_cannot_shadow_a_validator_path() {
 }
 
 #[test]
-fn evidence_only_comparison_identifies_a_changed_input_version() -> Result<()> {
+fn evidence_only_comparison_identifies_a_changed_param_version() -> Result<()> {
     let engine = Engine::new();
-    let old = engine.create::<VersionedInput>(1)?;
+    let old = engine.create::<VersionedParam>(1)?;
     let new = engine.edit(&old, |tx| tx.set(tx.model().value, 23))?;
     let id = old.graph().node_id(old.model().value)?;
     let before = engine.run_all(&old)?.snapshot().evidence_only();
     let after = engine.run_all(&new)?.snapshot().evidence_only();
     let difference = &before.compare(&after)?.nodes[id];
     assert_eq!(difference.status, Status::Unavailable);
-    assert!(difference.input_changed);
-    assert_eq!(difference.input_occurrence_changed, Some(true));
+    assert!(difference.param_changed);
+    assert_eq!(difference.param_occurrence_changed, Some(true));
     let equal = engine.edit(&old, |tx| tx.set(tx.model().value, 12))?;
     let report = engine.run_all(&old)?.compare(&engine.run_all(&equal)?)?;
     assert_eq!(report.nodes[id].status, Status::Equal);
-    assert_eq!(report.nodes[id].input_occurrence_changed, Some(true));
+    assert_eq!(report.nodes[id].param_occurrence_changed, Some(true));
     let missing = engine.edit(&old, |tx| tx.clear(tx.model().value))?;
     let missing = engine.run_all(&missing)?.snapshot().evidence_only();
     assert_eq!(
-        before.compare(&missing)?.nodes[id].input_occurrence_changed,
+        before.compare(&missing)?.nodes[id].param_occurrence_changed,
         Some(true)
     );
-    let unrelated = engine.create::<VersionedInput>(1)?;
+    let unrelated = engine.create::<VersionedParam>(1)?;
     let unrelated = engine.run_all(&unrelated)?.snapshot().evidence_only();
     assert!(before.compare(&unrelated).is_err());
     let aligned =
         before.compare_with(&unrelated, None, graphwright::audit::Alignment::StableKeys)?;
-    assert_eq!(aligned.nodes[id].input_occurrence_changed, None);
+    assert_eq!(aligned.nodes[id].param_occurrence_changed, None);
     Ok(())
 }
 
 #[test]
 fn live_reset_without_default_rejects_the_transaction() -> Result<()> {
-    let (graph, input) = Graph::build(|builder| {
+    let (graph, param) = Graph::build(|builder| {
         let root = builder.root("root", "Root", "root")?;
-        builder.input::<i64>(&root, "source", "source", None, InputOptions::default())
+        builder.param::<i64>(&root, "source", "source", None, ParamOptions::default())
     })?;
     let live = LiveHistory::new(graph)?;
-    live.transaction(|tx| tx.set(input, 42))?;
-    assert!(live.transaction(|tx| tx.reset(input)).is_err());
-    assert_eq!(*live.view().scenario.get(input)?, 42);
+    live.transaction(|tx| tx.set(param, 42))?;
+    assert!(live.transaction(|tx| tx.reset(param)).is_err());
+    assert_eq!(*live.view().scenario.get(param)?, 42);
     Ok(())
 }
 
@@ -405,8 +405,8 @@ fn counted_double(value: &i64) -> i64 {
 
 module! {
     Counted() {
-        pub input source: i64 = 6;
-        pub input unused: i64 = 1;
+        pub param source: i64 = 6;
+        pub param unused: i64 = 1;
         pub node result: i64 = counted_double(source);
     }
 }
@@ -453,7 +453,7 @@ mod portfolio;
 
 #[test]
 fn portfolio_rejects_invalid_discount_in_the_domain_constructor_and_restore_codec() -> Result<()> {
-    use graphwright::persistence::InputRecordState;
+    use graphwright::persistence::ParamRecordState;
     use portfolio::{Portfolio, Rate};
 
     let engine = Engine::new();
@@ -463,11 +463,11 @@ fn portfolio_rejects_invalid_discount_in_the_domain_constructor_and_restore_code
     let id = initial.graph().node_id(discount)?;
     let mut saved = engine.save(&initial)?;
     let record = saved
-        .inputs
+        .params
         .iter_mut()
         .find(|record| &record.id == id)
         .unwrap();
-    record.state = InputRecordState::Present(serde_json::json!(0.26));
+    record.state = ParamRecordState::Present(serde_json::json!(0.26));
     assert!(
         matches!(engine.restore::<Portfolio>(&saved), Err(Error::Serialization(error)) if error.to_string().contains("rate must be between"))
     );
@@ -486,8 +486,8 @@ fn missing_migration_paths_and_duplicate_destinations_leave_state_unpublished() 
     assert!(
         matches!(engine.upgrade::<EvolvingAccounts<3>>(&artifact, &registry), Err(Error::State(message)) if message.contains("no registered migration path"))
     );
-    let input = artifact.inputs[0].clone();
-    registry.register("accounts", 2, 3, move |draft| draft.add(input.clone()))?;
+    let param = artifact.params[0].clone();
+    registry.register("accounts", 2, 3, move |draft| draft.add(param.clone()))?;
     assert!(
         matches!(engine.upgrade::<EvolvingAccounts<3>>(&artifact, &registry), Err(Error::State(message)) if message.contains("duplicate migration destination"))
     );
@@ -520,7 +520,7 @@ fn two_typed_session_writers_cannot_publish_from_the_same_base() -> Result<()> {
     use std::{sync::Barrier, thread};
 
     let engine = Engine::new();
-    let base = engine.create::<VersionedInput>(1)?;
+    let base = engine.create::<VersionedParam>(1)?;
     let source = base.model().value;
     let session = Session::new(base.clone());
     let first = engine.edit(&base, |tx| tx.set(source, 40))?;
@@ -548,7 +548,7 @@ fn two_typed_session_writers_cannot_publish_from_the_same_base() -> Result<()> {
 }
 
 struct AccountView {
-    amount: Input<i64>,
+    amount: Param<i64>,
     published: Node<i64>,
     published_alias: Node<i64>,
 }
@@ -596,8 +596,8 @@ fn a_stable_key_survives_source_rename_and_aliases_remain_canonical() -> Result<
     assert_eq!(base.graph().description().find("amount"), Some(id));
     assert_eq!(changed.graph().description().find("principal"), Some(id));
     assert_eq!(
-        base.input_version(base.model().amount)?,
-        changed.input_version(model.amount)?
+        base.param_version(base.model().amount)?,
+        changed.param_version(model.amount)?
     );
     assert_eq!(
         changed.graph().node_id(model.published)?,

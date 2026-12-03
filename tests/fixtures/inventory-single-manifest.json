@@ -1,10 +1,10 @@
 {
-  "format_version": 1,
+  "format_version": 2,
   "model_definition": "inventory",
   "model_schema_version": 1,
   "configuration_schema": "configuration@1",
   "topology": {
-    "revision": "347e94af3785abaa23b977f190a568b3672410cf1314ed426095c5cab110541c",
+    "revision": "41c47d1a675ed52627a13dd9055a64972a324c8977b6eafd8597e656ef3b7e9b",
     "build": "inventory@1",
     "root": "/m9:inventory",
     "modules": {
@@ -19,7 +19,7 @@
             "Module": "/m9:inventory/m8:original"
           },
           "spare": {
-            "Input": "/m9:inventory/n5:spare"
+            "Param": "/m9:inventory/n5:spare"
           }
         },
         "members": null
@@ -47,7 +47,7 @@
         "parent": "/m9:inventory/m8:original",
         "entries": {
           "quantity": {
-            "Input": "/m9:inventory/m8:original/m5:whole/n8:quantity"
+            "Param": "/m9:inventory/m8:original/m5:whole/n8:quantity"
           },
           "twice": {
             "Computation": "/m9:inventory/m8:original/m5:whole/n5:twice"
@@ -68,7 +68,7 @@
         "callable": "v4_persistence::twice_inventory",
         "public": true,
         "output": false,
-        "input": null,
+        "param": null,
         "constant": false,
         "dependencies": [
           "/m9:inventory/m8:original/m5:whole/n8:quantity"
@@ -89,11 +89,11 @@
         "module": "/m9:inventory/m8:original/m5:whole",
         "schema": "i64@1",
         "rust_type": "i64",
-        "implementation": "input@1",
+        "implementation": "param@1",
         "callable": null,
         "public": true,
         "output": false,
-        "input": {
+        "param": {
           "label": "quantity",
           "description": "",
           "has_default": true,
@@ -113,11 +113,11 @@
         "module": "/m9:inventory",
         "schema": "i64@1",
         "rust_type": "i64",
-        "implementation": "input@1",
+        "implementation": "param@1",
         "callable": null,
         "public": true,
         "output": false,
-        "input": {
+        "param": {
           "label": "spare",
           "description": "",
           "has_default": true,

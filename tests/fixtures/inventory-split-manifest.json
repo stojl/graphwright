@@ -1,10 +1,10 @@
 {
-  "format_version": 1,
+  "format_version": 2,
   "model_definition": "inventory",
   "model_schema_version": 2,
   "configuration_schema": "configuration@1",
   "topology": {
-    "revision": "caed3b6dee2642e923627a84767cf8bb1e6105798eb6182cf05be368c3d796b4",
+    "revision": "f429521be0b81a0a95e430d12ef3a3715cecd2bad24159d16b0d2c4df976da39",
     "build": "inventory@1",
     "root": "/m9:inventory",
     "modules": {
@@ -16,7 +16,7 @@
         "parent": null,
         "entries": {
           "spare": {
-            "Input": "/m9:inventory/n5:spare"
+            "Param": "/m9:inventory/n5:spare"
           },
           "split": {
             "Module": "/m9:inventory/m5:split"
@@ -51,7 +51,7 @@
         "parent": "/m9:inventory/m5:split",
         "entries": {
           "quantity": {
-            "Input": "/m9:inventory/m5:split/m5:first/n8:quantity"
+            "Param": "/m9:inventory/m5:split/m5:first/n8:quantity"
           },
           "twice": {
             "Computation": "/m9:inventory/m5:split/m5:first/n5:twice"
@@ -67,7 +67,7 @@
         "parent": "/m9:inventory/m5:split",
         "entries": {
           "quantity": {
-            "Input": "/m9:inventory/m5:split/m6:second/n8:quantity"
+            "Param": "/m9:inventory/m5:split/m6:second/n8:quantity"
           },
           "twice": {
             "Computation": "/m9:inventory/m5:split/m6:second/n5:twice"
@@ -88,7 +88,7 @@
         "callable": "v4_persistence::twice_inventory",
         "public": true,
         "output": false,
-        "input": null,
+        "param": null,
         "constant": false,
         "dependencies": [
           "/m9:inventory/m5:split/m5:first/n8:quantity"
@@ -109,11 +109,11 @@
         "module": "/m9:inventory/m5:split/m5:first",
         "schema": "i64@1",
         "rust_type": "i64",
-        "implementation": "input@1",
+        "implementation": "param@1",
         "callable": null,
         "public": true,
         "output": false,
-        "input": {
+        "param": {
           "label": "quantity",
           "description": "",
           "has_default": true,
@@ -137,7 +137,7 @@
         "callable": "v4_persistence::twice_inventory",
         "public": true,
         "output": false,
-        "input": null,
+        "param": null,
         "constant": false,
         "dependencies": [
           "/m9:inventory/m5:split/m6:second/n8:quantity"
@@ -158,11 +158,11 @@
         "module": "/m9:inventory/m5:split/m6:second",
         "schema": "i64@1",
         "rust_type": "i64",
-        "implementation": "input@1",
+        "implementation": "param@1",
         "callable": null,
         "public": true,
         "output": false,
-        "input": {
+        "param": {
           "label": "quantity",
           "description": "",
           "has_default": true,
@@ -182,11 +182,11 @@
         "module": "/m9:inventory",
         "schema": "i64@1",
         "rust_type": "i64",
-        "implementation": "input@1",
+        "implementation": "param@1",
         "callable": null,
         "public": true,
         "output": false,
-        "input": {
+        "param": {
           "label": "spare",
           "description": "",
           "has_default": true,

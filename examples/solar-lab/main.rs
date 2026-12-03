@@ -81,7 +81,7 @@ fn route(request: &mut Request, lab: &Lab) -> Reply {
                 Ok(values) => run(lab, Some(values)),
                 Err(_) => problem(
                     400,
-                    "Provide one number for each of the five scenario inputs.",
+                    "Provide one number for each of the five scenario parameters.",
                 ),
             }
         }
@@ -91,8 +91,8 @@ fn route(request: &mut Request, lab: &Lab) -> Reply {
     }
 }
 
-fn run(lab: &Lab, inputs: Option<model::Assumptions>) -> Reply {
-    match lab.run(inputs) {
+fn run(lab: &Lab, params: Option<model::Assumptions>) -> Reply {
+    match lab.run(params) {
         Ok(body) => reply(200, "application/json", body),
         Err(error) => {
             eprintln!("The lab could not run the model: {error}");

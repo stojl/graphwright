@@ -80,13 +80,13 @@ impl graphwright::Value for StreamIdentity {}
 fn stream(seed: &u64, instance: &StreamIdentity) -> Vec<u64> {
     (0_u64..32)
         .map(|draw| {
-            let mut input =
+            let mut param =
                 blake3::Hasher::new_derive_key("graphwright stochastic example/sample@1");
-            input.update(&seed.to_le_bytes());
-            input.update(&(instance.0.len() as u64).to_le_bytes());
-            input.update(instance.0.as_bytes());
-            input.update(&draw.to_le_bytes());
-            let hash = input.finalize();
+            param.update(&seed.to_le_bytes());
+            param.update(&(instance.0.len() as u64).to_le_bytes());
+            param.update(instance.0.as_bytes());
+            param.update(&draw.to_le_bytes());
+            let hash = param.finalize();
             u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
         })
         .collect()
@@ -94,7 +94,7 @@ fn stream(seed: &u64, instance: &StreamIdentity) -> Vec<u64> {
 
 module! {
     Sampler(seed: u64, config id: String) {
-        constant identity: StreamIdentity = StreamIdentity(id);
+        const identity: StreamIdentity = StreamIdentity(id);
         #[graph(implementation = "blake3-le-index@1")]
         pub node draws: Vec<u64> = stream(seed, identity);
     }
@@ -102,7 +102,7 @@ module! {
 
 module! {
     Simulation(config ids: Vec<String>) {
-        pub input seed: u64 = 1729;
+        pub param seed: u64 = 1729;
         pub module streams = for id in ids {
             id.clone() => Sampler(seed, id)
         };

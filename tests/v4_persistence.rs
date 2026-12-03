@@ -1,42 +1,15 @@
 use graphwright::{
-    Engine, GraphBuilder, Input, ModelDefinition, Node, Result, Value,
-    graph::{InputOptions, NodeOptions},
+    Engine, GraphBuilder, ModelDefinition, Node, Param, Result, Value,
+    graph::{NodeOptions, ParamOptions},
     persistence::{
-        ExternalArtifact, InputRecord, InputRecordState, MigrationRegistry, ScenarioArtifact,
-        read_json, write_json, write_json_atomic,
+        MigrationRegistry, ParamRecord, ParamRecordState, ScenarioArtifact, read_json, write_json,
+        write_json_atomic,
     },
 };
 
 struct OldAccount {
-    balance: Input<i64>,
-    note: Input<String>,
-}
-
-#[test]
-fn external_sources_are_checked_on_restore_and_recorded_in_execution() -> Result<()> {
-    let engine = Engine::new();
-    let initial = engine.create::<Account>(())?;
-    let reference = ExternalArtifact::from_bytes("ledger/2026-01", "text", "ledger@1", b"35");
-    let imported = engine.edit(&initial, |tx| {
-        tx.set_from_artifact(tx.model().balance, 35, reference.clone())
-    })?;
-    let id = imported.graph().node_id(imported.model().balance)?.clone();
-    let result = engine.evaluate(&imported, imported.model().net)?;
-    assert_eq!(result.snapshot().input_sources.get(&id), Some(&reference));
-    let stored = engine.save(&imported)?;
-    assert!(engine.restore::<Account>(&stored).is_err());
-    assert!(
-        engine
-            .restore_verified::<Account>(&stored, |source| source.verify(b"36".as_slice()))
-            .is_err()
-    );
-    let restored =
-        engine.restore_verified::<Account>(&stored, |source| source.verify(b"35".as_slice()))?;
-    assert_eq!(restored.get(restored.model().balance)?, &35);
-    let edited = engine.edit(&restored, |tx| tx.set(tx.model().balance, 40))?;
-    assert_eq!(engine.save(&edited)?.external_artifacts.len(), 0);
-    assert_eq!(engine.save(&restored)?.external_artifacts.len(), 1);
-    Ok(())
+    balance: Param<i64>,
+    note: Param<String>,
 }
 
 impl ModelDefinition for OldAccount {
@@ -46,22 +19,22 @@ impl ModelDefinition for OldAccount {
         builder.build_version("accounts@1");
         let account = builder.root("account", "Account", "account")?;
         Ok(Self {
-            balance: builder.input(
+            balance: builder.param(
                 &account,
                 "balance",
                 "balance",
                 Some(5),
-                InputOptions::default(),
+                ParamOptions::default(),
             )?,
-            note: builder.input(&account, "note", "note", None, InputOptions::default())?,
+            note: builder.param(&account, "note", "note", None, ParamOptions::default())?,
         })
     }
 }
 
 struct Account {
-    balance: Input<i64>,
-    tax: Input<i64>,
-    unused: Input<i64>,
+    balance: Param<i64>,
+    tax: Param<i64>,
+    unused: Param<i64>,
     net: Node<i64>,
 }
 
@@ -72,15 +45,15 @@ impl ModelDefinition for Account {
     fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
         builder.build_version("accounts@3");
         let account = builder.root("account", "Account", "account")?;
-        let balance = builder.input(
+        let balance = builder.param(
             &account,
             "balance",
             "principal",
             Some(500),
-            InputOptions::default(),
+            ParamOptions::default(),
         )?;
-        let tax = builder.input(&account, "tax", "tax", Some(2), InputOptions::default())?;
-        let unused = builder.input(&account, "unused", "unused", None, InputOptions::default())?;
+        let tax = builder.param(&account, "tax", "tax", Some(2), ParamOptions::default())?;
+        let unused = builder.param(&account, "unused", "unused", None, ParamOptions::default())?;
         let net = builder.compute(
             &account,
             "net",
@@ -102,6 +75,47 @@ fn configured_manifest_matches_reviewed_fixture() -> Result<()> {
     let scenario = Engine::new().create::<Account>(())?;
     let expected = serde_json::from_str(include_str!("fixtures/account-v3-manifest.json"))?;
     assert_eq!(scenario.manifest(), expected);
+    Ok(())
+}
+
+#[test]
+fn format_one_import_extracts_state_and_identities_from_a_full_inventory() -> Result<()> {
+    let engine = Engine::new();
+    let scenario = engine.create::<Account>(())?;
+    let saved = engine.save(&scenario)?;
+    let mut legacy = serde_json::to_value(&saved)?;
+    let fields = legacy.as_object_mut().unwrap();
+    let params = fields.remove("params").unwrap();
+    fields.remove("entries");
+    fields.insert("inputs".into(), params);
+    fields.insert("format_version".into(), 1.into());
+    fields.insert(
+        "saved_scenario".into(),
+        serde_json::to_value(scenario.id())?,
+    );
+    fields.insert(
+        "external_artifacts".into(),
+        serde_json::json!({"retired_reference": {}}),
+    );
+    fields.insert(
+        "source_history".into(),
+        serde_json::json!({"retired_history": []}),
+    );
+    let mut topology = serde_json::to_value(scenario.graph().description())?;
+    for node in topology["nodes"].as_object_mut().unwrap().values_mut() {
+        let fields = node.as_object_mut().unwrap();
+        let param = fields.remove("param").unwrap();
+        fields.insert("input".into(), param);
+    }
+    fields.insert("topology".into(), topology);
+    let imported = ScenarioArtifact::import_v1(serde_json::to_vec(&legacy)?.as_slice())?;
+    assert_eq!(
+        serde_json::to_value(&imported)?,
+        serde_json::to_value(&saved)?
+    );
+    let restored = engine.restore::<Account>(&imported)?;
+    assert_eq!(restored.get(restored.model().balance)?, &500);
+    assert!(restored.get(restored.model().unused).is_err());
     Ok(())
 }
 
@@ -137,8 +151,8 @@ impl Balance<1> {
 }
 
 struct MemberAccounts<const VERSION: u32, const SCALE: i64> {
-    left: Input<Balance<SCALE>>,
-    right: Input<Balance<SCALE>>,
+    left: Param<Balance<SCALE>>,
+    right: Param<Balance<SCALE>>,
 }
 
 impl<const VERSION: u32, const SCALE: i64> ModelDefinition for MemberAccounts<VERSION, SCALE> {
@@ -156,12 +170,12 @@ impl<const VERSION: u32, const SCALE: i64> ModelDefinition for MemberAccounts<VE
         let declare = |builder: &mut GraphBuilder, id, amount| {
             let account = builder.module(&group, id, id, "account-template")?;
             builder.module_schema_version(&account, VERSION)?;
-            builder.input(
+            builder.param(
                 &account,
                 "amount",
                 "amount",
                 Some(Balance::<SCALE>::try_from(amount).expect("valid default balance")),
-                InputOptions::default(),
+                ParamOptions::default(),
             )
         };
         Ok(Self {
@@ -201,13 +215,13 @@ fn module_migrations_run_per_instance_and_preserve_lineage() -> Result<()> {
             })
             .ok_or_else(|| graphwright::Error::State("missing candidate amount".into()))?;
         let mut record = local
-            .input(&id)?
+            .param(&id)?
             .cloned()
             .ok_or_else(|| graphwright::Error::State("missing saved amount".into()))?;
         assert_eq!(record.schema, "balance-in-dollars@1");
-        if let InputRecordState::Present(value) = record.state {
+        if let ParamRecordState::Present(value) = record.state {
             let dollars: Balance<1> = serde_json::from_value(value)?;
-            record.state = InputRecordState::Present(serde_json::to_value(dollars.to_cents()?)?);
+            record.state = ParamRecordState::Present(serde_json::to_value(dollars.to_cents()?)?);
         }
         record.schema = "balance-in-cents@1".into();
         local.replace(record)
@@ -249,19 +263,19 @@ fn restore_checks_declared_schema_and_delegates_value_invariants_to_the_codec() 
     // and both models have the same model and module schema versions.
     assert!(matches!(
         engine.restore::<MemberAccounts<1, 100>>(&saved),
-        Err(graphwright::Error::State(message)) if message.contains("incompatible saved input schema")
+        Err(graphwright::Error::State(message)) if message.contains("incompatible saved param schema")
     ));
 
     let mut invalid = saved.clone();
-    invalid.inputs[0].state = InputRecordState::Present(serde_json::json!(-1));
+    invalid.params[0].state = ParamRecordState::Present(serde_json::json!(-1));
     assert!(matches!(
         engine.restore::<DollarAccounts>(&invalid),
         Err(graphwright::Error::Serialization(error)) if error.to_string().contains("balance cannot be negative")
     ));
-    assert_eq!(engine.save(&original)?.inputs, saved.inputs);
+    assert_eq!(engine.save(&original)?.params, saved.params);
 
     let mut legacy = serde_json::to_value(&saved)?;
-    legacy["inputs"][0]["unit"] = serde_json::json!("Dollars");
+    legacy["params"][0]["unit"] = serde_json::json!("Dollars");
     assert!(serde_json::from_value::<ScenarioArtifact>(legacy).is_err());
     Ok(())
 }
@@ -284,10 +298,10 @@ fn strict_restore_preserves_committed_records_and_rejects_tampering() -> Result<
     assert_eq!(restored.get(restored.model().balance)?, &35);
     assert_eq!(restored.get(restored.model().tax)?, &2);
     assert_ne!(
-        restored.input_version(restored.model().balance)?,
-        edited.input_version(model.balance)?
+        restored.param_version(restored.model().balance)?,
+        edited.param_version(model.balance)?
     );
-    assert!(restored.input_version(restored.model().unused)?.is_none());
+    assert!(restored.param_version(restored.model().unused)?.is_none());
     assert!(result.get(restored.model().net).is_err());
     assert_eq!(
         engine
@@ -300,13 +314,13 @@ fn strict_restore_preserves_committed_records_and_rejects_tampering() -> Result<
     unknown.format_version += 1;
     assert!(engine.restore::<Account>(&unknown).is_err());
     let mut duplicate = artifact.clone();
-    duplicate.inputs.push(duplicate.inputs[0].clone());
+    duplicate.params.push(duplicate.params[0].clone());
     assert!(engine.restore::<Account>(&duplicate).is_err());
     let mut missing = artifact.clone();
-    missing.inputs.pop();
+    missing.params.pop();
     assert!(engine.restore::<Account>(&missing).is_err());
     let mut incompatible = artifact.clone();
-    incompatible.inputs[0].schema = "other-balance@1".into();
+    incompatible.params[0].schema = "other-balance@1".into();
     assert!(engine.restore::<Account>(&incompatible).is_err());
     let mut malformed = artifact.clone();
     malformed.configuration = serde_json::json!({"unexpected": "structure"});
@@ -318,7 +332,7 @@ fn strict_restore_preserves_committed_records_and_rejects_tampering() -> Result<
 #[test]
 fn explicit_historical_upgrade_reports_changes_and_keeps_the_original() -> Result<()> {
     let engine = Engine::new();
-    let saved: ScenarioArtifact = serde_json::from_str(include_str!("fixtures/account-v1.json"))?;
+    let saved = ScenarioArtifact::import_v1(include_bytes!("fixtures/account-v1.json").as_slice())?;
     let original = engine.restore::<OldAccount>(&saved)?;
     let model = original.model();
     assert_eq!(original.get(model.balance)?, &17);
@@ -338,10 +352,10 @@ fn explicit_historical_upgrade_reports_changes_and_keeps_the_original() -> Resul
         let unused = unused.clone();
         move |draft| {
             draft.initialize_default(tax.clone())?;
-            draft.add(graphwright::persistence::InputRecord {
+            draft.add(graphwright::persistence::ParamRecord {
                 id: unused.clone(),
                 schema: "i64@1".into(),
-                state: InputRecordState::Missing,
+                state: ParamRecordState::Missing,
             })
         }
     })?;
@@ -355,12 +369,12 @@ fn explicit_historical_upgrade_reports_changes_and_keeps_the_original() -> Resul
     let account = restored.model();
     assert_eq!(restored.lineage(), original.lineage());
     assert_eq!(restored.get(account.balance)?, &17);
-    assert!(restored.input_version(account.unused)?.is_none());
+    assert!(restored.param_version(account.unused)?.is_none());
     assert_eq!(
         engine.evaluate(&restored, account.net)?.get(account.net)?,
         &15
     );
-    assert!(saved.inputs.iter().any(|entry| entry.id == note));
+    assert!(saved.params.iter().any(|entry| entry.id == note));
     assert!(engine.restore::<Account>(&saved).is_err());
     assert_eq!(engine.restore::<OldAccount>(&saved)?.config(), &());
 
@@ -408,7 +422,7 @@ fn encoding_limits_do_not_prevent_typed_execution_or_cache_reuse() -> Result<()>
     impl Value for RuntimeValue {}
 
     struct RuntimeModel {
-        input: Input<RuntimeValue>,
+        param: Param<RuntimeValue>,
         output: Node<RuntimeValue>,
     }
 
@@ -430,28 +444,28 @@ fn encoding_limits_do_not_prevent_typed_execution_or_cache_reuse() -> Result<()>
                 },
             )?;
             let root = builder.root("runtime", "Runtime", "runtime-model")?;
-            let input = builder.input(
+            let param = builder.param(
                 &root,
-                "input",
-                "input",
+                "param",
+                "param",
                 Some(RuntimeValue(5)),
-                InputOptions::default(),
+                ParamOptions::default(),
             )?;
             let output = builder.compute(
                 &root,
                 "output",
                 NodeOptions::new("next-value@1"),
-                (input,),
+                (param,),
                 |value: &RuntimeValue| RuntimeValue(value.0 + 1),
             )?;
-            Ok(Self { input, output })
+            Ok(Self { param, output })
         }
     }
 
     let engine = Engine::new();
     let scenario = engine.create::<RuntimeModel>(())?;
     let model = scenario.model();
-    assert_eq!(scenario.get(model.input)?, &RuntimeValue(5));
+    assert_eq!(scenario.get(model.param)?, &RuntimeValue(5));
     let execution = engine.evaluate(&scenario, model.output)?;
     assert_eq!(execution.get(model.output)?, &RuntimeValue(6));
     let record = execution.record(model.output)?;
@@ -472,7 +486,7 @@ fn encoding_limits_do_not_prevent_typed_execution_or_cache_reuse() -> Result<()>
 }
 
 #[test]
-fn explicit_wire_compatibility_is_distinct_from_transforming_input_values() -> Result<()> {
+fn explicit_wire_compatibility_is_distinct_from_transforming_param_values() -> Result<()> {
     let engine = Engine::new();
     let state = engine.create::<DollarAccounts>(())?;
     let saved = engine.save(&state)?;
@@ -481,7 +495,7 @@ fn explicit_wire_compatibility_is_distinct_from_transforming_input_values() -> R
     let mut registry = MigrationRegistry::default();
     let target = engine.create::<MemberAccounts<1, 100>>(())?;
     for id in [&id, &right] {
-        let old = saved.inputs.iter().find(|input| &input.id == id).unwrap();
+        let old = saved.params.iter().find(|param| &param.id == id).unwrap();
         let new = target.graph().description().nodes[id]
             .schema
             .as_deref()
@@ -502,11 +516,11 @@ fn explicit_wire_compatibility_is_distinct_from_transforming_input_values() -> R
     );
     let mut invalid = saved.clone();
     invalid
-        .inputs
+        .params
         .iter_mut()
-        .find(|input| input.id == id)
+        .find(|param| param.id == id)
         .unwrap()
-        .state = InputRecordState::Present((-1).into());
+        .state = ParamRecordState::Present((-1).into());
     assert!(matches!(
         engine.upgrade::<MemberAccounts<1, 100>>(&invalid, &registry),
         Err(graphwright::Error::Serialization(_))
@@ -524,15 +538,15 @@ impl<const VERSION: u32> ModelDefinition for Inventory<VERSION> {
     fn build(builder: &mut GraphBuilder, (parent, members): Self::Config) -> Result<Self> {
         let root = builder.root("inventory", "Inventory", "inventory")?;
         builder.build_version("inventory@1");
-        builder.input(
+        builder.param(
             &root,
             "spare",
             "spare",
             Some(10_i64),
-            InputOptions::default(),
+            ParamOptions::default(),
         )?;
         if VERSION == 3 {
-            builder.input::<i64>(&root, "required", "required", None, InputOptions::default())?;
+            builder.param::<i64>(&root, "required", "required", None, ParamOptions::default())?;
         }
         let container = builder.collection(&root, &parent, &parent)?;
         builder.validate_structure(
@@ -544,12 +558,12 @@ impl<const VERSION: u32> ModelDefinition for Inventory<VERSION> {
         )?;
         for member in members {
             let item = builder.module(&container, &member, &member, "inventory-item")?;
-            let quantity = builder.input(
+            let quantity = builder.param(
                 &item,
                 "quantity",
                 "quantity",
                 Some(12_i64),
-                InputOptions::default(),
+                ParamOptions::default(),
             )?;
             builder.compute(
                 &item,
@@ -650,25 +664,25 @@ fn explicit_cross_parent_split_and_merge_record_structure_and_original_sources()
         );
         move |draft| {
             draft.configuration = serde_json::to_value(two_inventory())?;
-            let value = match &draft.input(&old).unwrap().state {
-                InputRecordState::Present(value) => value.as_i64().unwrap(),
-                InputRecordState::Missing => {
+            let value = match &draft.param(&old).unwrap().state {
+                ParamRecordState::Present(value) => value.as_i64().unwrap(),
+                ParamRecordState::Missing => {
                     return Err(graphwright::Error::State("missing original".into()));
                 }
             };
             draft.map_modules(std::slice::from_ref(&source_module), &split_modules)?;
-            draft.transform_inputs(
+            draft.transform_params(
                 std::slice::from_ref(&old),
                 vec![
-                    InputRecord {
+                    ParamRecord {
                         id: first.clone(),
                         schema: "i64@1".into(),
-                        state: InputRecordState::Present((value / 3).into()),
+                        state: ParamRecordState::Present((value / 3).into()),
                     },
-                    InputRecord {
+                    ParamRecord {
                         id: second.clone(),
                         schema: "i64@1".into(),
-                        state: InputRecordState::Present((value - value / 3).into()),
+                        state: ParamRecordState::Present((value - value / 3).into()),
                     },
                 ],
             )
@@ -685,37 +699,34 @@ fn explicit_cross_parent_split_and_merge_record_structure_and_original_sources()
             draft.configuration = serde_json::to_value(&merged_config)?;
             let sum = [&first, &second]
                 .into_iter()
-                .map(|id| match &draft.input(id).unwrap().state {
-                    InputRecordState::Present(value) => value.as_i64().unwrap(),
-                    InputRecordState::Missing => 0,
+                .map(|id| match &draft.param(id).unwrap().state {
+                    ParamRecordState::Present(value) => value.as_i64().unwrap(),
+                    ParamRecordState::Missing => 0,
                 })
                 .sum::<i64>();
             draft.map_modules(&split_modules, std::slice::from_ref(&merged_module))?;
-            draft.transform_inputs(
+            draft.transform_params(
                 &[first.clone(), second.clone()],
-                vec![InputRecord {
+                vec![ParamRecord {
                     id: merged.clone(),
                     schema: "i64@1".into(),
-                    state: InputRecordState::Present(sum.into()),
+                    state: ParamRecordState::Present(sum.into()),
                 }],
             )?;
-            draft.add(InputRecord {
+            draft.add(ParamRecord {
                 id: required.clone(),
                 schema: "i64@1".into(),
-                state: InputRecordState::Missing,
+                state: ParamRecordState::Missing,
             })
         }
     })?;
     let split = engine.upgrade::<Inventory<2>>(&saved, &registry)?;
     assert_eq!(
-        split.report.identities.inputs[&old],
+        split.report.identities.params[&old],
         [first.clone(), second.clone()].into()
     );
-    assert_eq!(
-        split.report.topology.as_ref().unwrap().nodes.removed.len(),
-        2
-    );
-    assert_eq!(split.report.topology.as_ref().unwrap().nodes.added.len(), 4);
+    assert_eq!(split.report.entries.removed.len(), 2);
+    assert_eq!(split.report.entries.added.len(), 4);
     assert!(!split.report.modules.removed.is_empty());
     assert!(matches!(
         engine.upgrade_with_policy::<Inventory<3>>(&split.scenario, &registry, UpgradePolicy::RequireComplete),
@@ -724,33 +735,30 @@ fn explicit_cross_parent_split_and_merge_record_structure_and_original_sources()
     let combined = engine.upgrade::<Inventory<3>>(&split.scenario, &registry)?;
     let direct = engine.upgrade::<Inventory<3>>(&saved, &registry)?;
     assert_eq!(
-        direct.report.identities.inputs[&old],
+        direct.report.identities.params[&old],
         [merged.clone()].into()
     );
-    assert_eq!(direct.scenario.inputs, combined.scenario.inputs);
+    assert_eq!(direct.scenario.params, combined.scenario.params);
     assert_eq!(combined.report.unresolved, [required].into());
     assert_eq!(
-        combined.report.identities.inputs[&first],
+        combined.report.identities.params[&first],
         [merged.clone()].into()
     );
     assert_eq!(
-        combined.report.identities.inputs[&second],
+        combined.report.identities.params[&second],
         [merged.clone()].into()
     );
     let state = engine.restore::<Inventory<3>>(&combined.scenario)?;
-    let input = state.graph().rebind_input::<i64>(&merged)?;
-    assert_eq!(*state.get(input)?, 12);
+    let param = state.graph().rebind_param::<i64>(&merged)?;
+    assert_eq!(*state.get(param)?, 12);
     let run = engine.run_all(&state)?;
     assert_eq!(run.snapshot().identity_migrations.len(), 2);
     assert_eq!(run.snapshot().migrations, [(1, 2), (2, 3)]);
-    let provenance = &run.record(input)?.source_history;
-    assert!(
-        provenance
-            .iter()
-            .any(|origin| origin.node == old && origin.kind == SourceKind::Default)
-    );
+    let provenance = &run.record(param)?.source_history;
+    assert_eq!(provenance.len(), 1);
+    assert_eq!(run.snapshot().identity_migrations[0].params[&old].len(), 2);
     assert_eq!(provenance.last().unwrap().kind, SourceKind::Restore);
-    assert_eq!(engine.save(&original)?.inputs, saved.inputs);
+    assert_eq!(engine.save(&original)?.params, saved.params);
     Ok(())
 }
 
@@ -763,12 +771,12 @@ fn malformed_artifact_headers_and_inventory_are_rejected() -> Result<()> {
     json["unexpected"] = true.into();
     assert!(serde_json::from_value::<ScenarioArtifact>(json).is_err());
     let mut disagrees = original.clone();
-    disagrees.topology.as_mut().unwrap().nodes.clear();
+    disagrees.entries.push(disagrees.entries[0].clone());
     assert!(matches!(
         engine.restore::<Inventory<1>>(&disagrees),
         Err(graphwright::Error::State(message)) if message.contains("inventory")
     ));
-    assert_eq!(engine.save(&scenario)?.inputs, original.inputs);
+    assert_eq!(engine.save(&scenario)?.params, original.params);
     Ok(())
 }
 

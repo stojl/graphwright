@@ -32,10 +32,10 @@ impl Value for Probability {}
 fn factor(rate: &DiscountRate) -> f64 { 1.0 / (1.0 + rate.0) }
 module! {
     Rates() {
-        pub input selected: bool = true;
-        pub input rate: DiscountRate = DiscountRate(0.03);
+        pub param selected: bool = true;
+        pub param rate: DiscountRate = DiscountRate(0.03);
         pub node a: f64 = factor(rate);
-        pub input b: f64 = 10.0;
+        pub param b: f64 = 10.0;
         pub node out: f64 = match selected {
             true => a,
             /* other arm */
@@ -89,7 +89,7 @@ fn main() -> graphwright::Result<()> {
             "tx.model().a",
             "0.02_f64",
             "E0308",
-            "expected `Input<f64>`",
+            "expected `Param<f64>`",
         ),
     ] {
         let result = check(arm, target, value)?;
@@ -106,7 +106,7 @@ fn helper(value: i64) -> i64 { value * MULTIPLIER }
 fn operation(value: &i64) -> i64 { helper(*value) }
 module! {
     Downstream() {
-        input source: i64 = 7;
+        param source: i64 = 7;
         pub node output: i64 = operation(source);
     }
 }

@@ -2,7 +2,7 @@
 
 Graphwright is a headless Rust library for typed computational models. Write domain mathematics as ordinary Rust functions, describe dependencies with `module!` or the typed builder, and evaluate immutable scenarios.
 
-Graphwright tracks computational structure. Rust domain types define units, currencies, and what makes a value valid. Use constructors and validated deserialization for individual values. Use `validate` to check relationships across the candidate's inputs and constants.
+Graphwright tracks computational structure. Rust domain types define units, currencies, and what makes a value valid. Use constructors and validated deserialization for individual values. Use `validate` to check relationships across the candidate's parameters and constants.
 
 ```rust
 use graphwright::{Engine, Result, Value, module};
@@ -27,10 +27,10 @@ fn present_value(amount: &Usd, rate: &DiscountRate, years: &u32) -> Usd {
 module! {
     pub Payment() {
         pub node value: Usd = present_value(amount, rate, years);
-        pub input amount: Usd = Usd(100.0);
-        pub input rate: DiscountRate =
+        pub param amount: Usd = Usd(100.0);
+        pub param rate: DiscountRate =
             DiscountRate::from_fraction(0.05).expect("valid default rate");
-        pub input years: u32 = 10;
+        pub param years: u32 = 10;
     }
 }
 
@@ -58,7 +58,7 @@ fn sum(values: &[&f64]) -> f64 { values.iter().map(|value| **value).sum() }
 
 module! {
     Group(config initial: f64) {
-        pub input people: f64 = initial;
+        pub param people: f64 = initial;
         pub node demand: f64 = double(people);
     }
 }
@@ -92,21 +92,71 @@ fn main() -> Result<()> {
 }
 ```
 
-The structural edit preserves group A's committed input and its compatible demand result. Acquire fresh handles from the candidate's typed interface. The initialization closure can stage edits using those handles before the candidate is validated.
+The structural edit preserves group A's committed parameter and its compatible demand result. Acquire fresh handles from the candidate's typed interface. The initialization closure can stage edits using those handles before the candidate is validated.
 
-`Engine::sweep` runs independent value branches with a caller-selected worker limit. It returns cases in input order and reports editing or request errors on the affected cases.
+`Engine::sweep` runs independent value branches with a caller-selected worker limit. It returns cases in the supplied order and reports editing or request errors on the affected cases.
 
 Use `@ "stable-key"` before a declaration's type or body to preserve its identity across renames. A collection key expression can return `CollectionKey::named(key, name)` to give an instance a separate readable name. Operations receive scalar references, ordered wildcards as `&[&T]`, and `keyed(...)` wildcards as `&[(&str, &T)]`. Use `groups[key].demand` to select a member during compilation. Declare aliases as `pub alias name: T = target;`.
+
+## Demand and refresh external data
+
+A `param` owns one writable slot per module instance. A module argument or alias
+references a canonical value and exposes a read-only `Node<T>`. The same
+receiving module can use a parameter, a `const` or a computed value. Use
+`param.node()` when you need an explicit read-only handle.
+
+Use an ordinary `node` or `try node` to acquire external data. An application
+can supply a reader at engine construction and capture it when wiring the
+operation. This example registers a file read whose filename is a declared
+graph dependency.
+
+```rust
+use graphwright::{Engine, ExecutionContext, GraphBuilder, Node, Result, Value};
+use std::path::PathBuf;
+
+struct Reader(PathBuf);
+
+struct Dataset(String);
+impl Value for Dataset {}
+
+fn wire_reader(
+    builder: &mut GraphBuilder,
+    dataset: Node<Dataset>,
+    name: Node<String>,
+) -> Result<()> {
+    let reader = builder.context().resource::<Reader>()?;
+    builder.operation_binding(dataset, "Reader::read@1")?;
+    builder.try_define(dataset, (name,), move |name: &String| {
+        std::fs::read_to_string(reader.0.join(name))
+            .map(Dataset)
+            .map_err(|error| error.to_string())
+    })
+}
+
+let context = ExecutionContext::new().with_resource(Reader("datasets".into()), "files@1")?;
+let engine = Engine::with_context(context);
+# Ok::<(), graphwright::Error>(())
+```
+
+Creating, restoring and editing a scenario binds resources without evaluating
+operations. A demand can reuse an earlier observation. When the application
+requires a new observation, call `tx.invalidate(dataset)` in `Engine::edit`
+or `Engine::reconfigure`. Use `tx.invalidate_id(&id)` for a canonical node
+found through inspection. The next demand in the resulting scenario runs the
+node again and consumers use its new value version. Previous scenarios and
+retained executions keep their own history. A new execution after cache
+eviction may observe changed external data.
 
 ## Inspect and save
 
 - `Graph::description`, `upstream`, and `downstream` expose potential dependencies. `Execution::record` exposes actual dependencies, provenance, outcomes, and diagnostics. Evaluations retain target values by default. `run_all` retains all values, and `Retention::Evidence` keeps outcome records without value contents.
 - `Execution::compare` aligns canonical nodes within a lineage. `compare_with` can explicitly align stable keys across lineages of the same model definition. The report includes source changes, per-execution divergence frontiers, and missing evidence. Evidence without a recorded lineage requires explicit alignment. Register a typed comparator for a domain value with `GraphBuilder::register_comparator`. For saved domain values, use `Snapshot::compare_using` with a graph that has the matching codecs and comparators. Standalone snapshot and CLI comparisons use the built-in comparators and show unavailable results for custom types.
-- `Engine::save` creates an authoritative scenario artifact with committed input states and configuration. Use `persistence::write_json_atomic` for file replacement, `Engine::restore` for strict restoration, and `MigrationRegistry` with `Engine::upgrade` for explicit schema changes. Format 1 artifacts include a canonical topology inventory for tracking retired identities and reviewing migrations. Historical files without that inventory retain their recorded module and input IDs. The default configuration codec rejects non-finite floats and present options encoded as JSON null. Use paired `ModelDefinition` configuration codecs with a versioned schema for additional representations.
-- `Scenario::manifest` records schemas, defaults, rule identities, and topology for review. `Scenario::readiness` reports known and possible missing inputs without evaluating computational nodes. `Scenario::check_complete` checks all sources and pending rules for workflows that require finalized state. Serialize `Execution::snapshot` separately to retain provenance, including source history and explicit references to unavailable historical producers.
-- Domain value types implement `Value` to opt in to semantic immutability. Common primitives and containers implement it already. Use `GraphBuilder::register` for Serde codecs or `register_codec` for custom encodings. Decode domain values through their validated constructors. Schema IDs identify the declared value contract and migrations implement changes in ordinary Rust. Comparison is registered separately from persistence. Input labels and descriptions appear in inspection and reports.
-- Operations must derive their results from declared arguments or recorded immutable configuration. Version individual operations through `#[graph(implementation = "operation@2")]` or builder options. Function pointers and captured callables reuse results within their compiled graph. Cross-revision reuse for these callables requires `GraphBuilder::operation_binding` to identify the selected code and `operation_configuration` to identify its captured parameters.
-- `GraphBuilder::build_version` sets a release label. Supply a transitive build identity through `GraphBuilder::build_identity` or the compile-time `GRAPHWRIGHT_BUILD_IDENTITY` variable for macro roots. The release process is responsible for covering the model, dependencies, toolchain, target, features, and options relevant to analysis. Strict restore reports build compatibility separately from recoverable state. `RestorePolicy::HistoricalImplementation` requires matching build identities. Execution settings and numerical comparison establish any stronger level of reproducibility.
+- `Engine::save` writes format 2 model state with structural configuration, owned parameters, and persistent identities and schemas. Use `persistence::write_json_atomic` for file replacement and `Engine::restore` for cold, strict restoration. `ScenarioArtifact::import_v1` extracts state and identities from historical format 1 model saves. Use `MigrationRegistry` with `Engine::upgrade` for explicit schema changes. The default configuration codec rejects non-finite floats and present options encoded as JSON null. Use paired `ModelDefinition` configuration codecs with a versioned schema for additional representations.
+- `Scenario::manifest` records schemas, defaults, rule identities and topology for review. `Scenario::readiness` reports known and possible missing parameters without running computations. `Scenario::check_complete` checks all parameter slots and pending rules for workflows that require finalized state.
+- Serialize `Execution::snapshot` separately to archive provenance and encoded retained results. `Snapshot::archived_value` checks the value fingerprint and schema, and returns absence when the archive lacks verified contents. `Execution::get` reads pinned values independently of the cache. Use `Snapshot::evidence_only` to omit the encoded payloads while retaining recorded outcomes and their evidence.
+- Domain value types implement `Value` to opt in to semantic immutability. Common primitives and containers implement it already. Use `GraphBuilder::register_schema` for a stable schema without a codec, `register` for a Serde codec, or `register_codec` for a custom encoding. Decode domain values through their validated constructors. Computed values and reconstructible constants can participate without serialization support.
+- Declare model-controlled operation settings as dependencies or recorded operation configuration. Version an operation through `#[graph(implementation = "operation@2")]` or builder options. Function pointers and captured callables default to reuse within their compiled graph. Use `operation_binding` to identify a callable across compilations and `operation_configuration` for any captured settings outside the recorded resource context.
+- `GraphBuilder::build_version` sets a release label. Supply a transitive build identity through `GraphBuilder::build_identity` or the compile-time `GRAPHWRIGHT_BUILD_IDENTITY` variable for macro roots. The release process is responsible for covering the model, dependencies, toolchain, target, features, and options relevant to analysis. Strict restore reports build compatibility separately from recoverable state. `RestorePolicy::HistoricalImplementation` requires matching build identities. A rerun can make a new observation. Historical retrieval uses the recorded execution and the values it retained.
 
 The CLI reads saved topology, execution, and session checkpoint JSON.
 

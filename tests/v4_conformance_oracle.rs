@@ -1,10 +1,10 @@
 //! Independent formula and demand oracle for a keyed capacity allocation model.
 
 use graphwright::engine::{ExecutionSettings, Outcome, ResultState, Retention};
-use graphwright::graph::{InputOptions, NodeOptions};
+use graphwright::graph::{NodeOptions, ParamOptions};
 use graphwright::{
-    Computed, Diagnostic, Engine, Error, GraphBuilder, Input, ModelDefinition, ModuleCollection,
-    Node, Result, Scenario, Targets,
+    Computed, Diagnostic, Engine, Error, GraphBuilder, ModelDefinition, ModuleCollection, Node,
+    Param, Result, Scenario, Targets,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,18 +21,18 @@ struct Config {
 }
 
 struct Group {
-    population: Input<i64>,
+    population: Param<i64>,
     demand: Node<i64>,
     allocation: Node<i64>,
 }
 
 struct Allocation {
     groups: ModuleCollection<Group>,
-    adjustment_a: Input<i64>,
-    adjustment_b: Input<i64>,
-    capacity: Input<i64>,
-    use_allocations: Input<bool>,
-    fallback: Input<i64>,
+    adjustment_a: Param<i64>,
+    adjustment_b: Param<i64>,
+    capacity: Param<i64>,
+    use_allocations: Param<bool>,
+    fallback: Param<i64>,
     total: Node<i64>,
     checksum: Node<i64>,
     selected: Node<i64>,
@@ -88,24 +88,24 @@ impl ModelDefinition for Allocation {
     fn build(builder: &mut GraphBuilder, config: Config) -> Result<Self> {
         builder.build_version("allocation-oracle-build");
         let root = builder.root("allocation", "Allocation", "allocation")?;
-        let source = InputOptions::default();
-        let adjustment_a = builder.input(&root, "a", "a", Some(2_i64), source)?;
-        let adjustment_b = builder.input(&root, "b", "b", Some(3_i64), source)?;
-        let capacity = builder.input(&root, "capacity", "capacity", Some(52_i64), source)?;
-        let use_allocations = builder.input(
+        let source = ParamOptions::default();
+        let adjustment_a = builder.param(&root, "a", "a", Some(2_i64), source)?;
+        let adjustment_b = builder.param(&root, "b", "b", Some(3_i64), source)?;
+        let capacity = builder.param(&root, "capacity", "capacity", Some(52_i64), source)?;
+        let use_allocations = builder.param(
             &root,
             "use_allocations",
             "use_allocations",
             Some(true),
             source,
         )?;
-        let fallback = builder.input(&root, "fallback", "fallback", Some(83_i64), source)?;
+        let fallback = builder.param(&root, "fallback", "fallback", Some(83_i64), source)?;
         let total = builder.reserve(&root, "total", "total", NodeOptions::new("sum@1"))?;
         let collection = builder.collection(&root, "groups", "groups")?;
         let mut members = Vec::new();
         for (index, group) in config.groups.into_iter().enumerate() {
             let scope = builder.module(&collection, &group.key, &group.key, "group")?;
-            let population = builder.input(
+            let population = builder.param(
                 &scope,
                 "population",
                 "population",
@@ -403,11 +403,11 @@ fn incremental_allocation_matches_a_direct_oracle_across_seeded_histories() -> R
                     next.populations
                         .insert(key.clone(), (action == 3).then_some(value));
                     engine.edit(base, |tx| {
-                        let input = tx.model().groups.get(key)?.population;
+                        let param = tx.model().groups.get(key)?.population;
                         if action == 3 {
-                            tx.set(input, value)
+                            tx.set(param, value)
                         } else {
-                            tx.clear(input)
+                            tx.clear(param)
                         }
                     })?
                 }
@@ -424,11 +424,11 @@ fn incremental_allocation_matches_a_direct_oracle_across_seeded_histories() -> R
                         Some(value)
                     };
                     engine.edit(base, |tx| {
-                        let input = tx.model().fallback;
+                        let param = tx.model().fallback;
                         if let Some(value) = next.fallback {
-                            tx.set(input, value)
+                            tx.set(param, value)
                         } else {
-                            tx.clear(input)
+                            tx.clear(param)
                         }
                     })?
                 }
@@ -477,8 +477,8 @@ fn incremental_allocation_matches_a_direct_oracle_across_seeded_histories() -> R
                     assert_eq!(candidate.graph().node_id(group.population)?, before);
                     if matches!(action, 0..=2) {
                         assert_eq!(
-                            candidate.input_version(group.population)?,
-                            base.input_version(prior.population)?
+                            candidate.param_version(group.population)?,
+                            base.param_version(prior.population)?
                         );
                     }
                 }
@@ -498,7 +498,7 @@ fn incremental_allocation_matches_a_direct_oracle_across_seeded_histories() -> R
 struct DagShape(Vec<(usize, usize, bool)>);
 
 struct RandomDag {
-    sources: [Input<i64>; 3],
+    sources: [Param<i64>; 3],
     nodes: Vec<Node<i64>>,
 }
 
@@ -516,7 +516,7 @@ impl ModelDefinition for RandomDag {
     fn build(builder: &mut GraphBuilder, shape: DagShape) -> Result<Self> {
         let root = builder.root("dag", "DAG", "random-dag")?;
         let sources = ["x", "y", "z"]
-            .map(|key| builder.input(&root, key, key, Some(1_i64), InputOptions::default()));
+            .map(|key| builder.param(&root, key, key, Some(1_i64), ParamOptions::default()));
         let [x, y, z] = sources;
         let sources = [x?, y?, z?];
         let mut nodes: Vec<_> = sources.iter().map(|source| source.node()).collect();
@@ -624,6 +624,9 @@ fn incremental_matches_clean_and_direct_evaluation_across_generated_dags() -> Re
                     },
                     |_| Ok(()),
                 )?;
+            } else if step % 7 == 0 {
+                let index = 3 + random_dag_value(&mut seed, shape.0.len());
+                scenario = engine.edit(&scenario, |tx| tx.invalidate(tx.model().nodes[index]))?;
             } else {
                 let index = random_dag_value(&mut seed, 3);
                 let value = random_dag_value(&mut seed, 7) as i64;
@@ -655,7 +658,7 @@ fn incremental_matches_clean_and_direct_evaluation_across_generated_dags() -> Re
                     }
                     DagValue::Missing => assert_eq!(
                         (record.outcome, cold.outcome),
-                        (Outcome::MissingInput, Outcome::MissingInput)
+                        (Outcome::MissingParam, Outcome::MissingParam)
                     ),
                     DagValue::Failed => assert_eq!(
                         (record.outcome, cold.outcome),

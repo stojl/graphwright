@@ -1,6 +1,6 @@
 use graphwright::{
-    Engine, GraphBuilder, Input, ModelDefinition, ModuleCollection, Node, Result,
-    graph::{InputOptions, NodeOptions},
+    Engine, GraphBuilder, ModelDefinition, ModuleCollection, Node, Param, Result,
+    graph::{NodeOptions, ParamOptions},
 };
 
 #[derive(Clone)]
@@ -16,7 +16,7 @@ struct Rollforward {
 
 struct ReserveYear {
     closing: Node<f64>,
-    contribution: Input<f64>,
+    contribution: Param<f64>,
 }
 
 fn accrue(opening: &f64, interest: &f64, contribution: &f64) -> f64 {
@@ -36,24 +36,24 @@ impl ModelDefinition for Rollforward {
             100_000.0,
             NodeOptions::new("opening@1"),
         )?;
-        let rate = builder.input(
+        let rate = builder.param(
             &root,
             "interest",
             "interest",
             Some(0.03),
-            InputOptions::default(),
+            ParamOptions::default(),
         )?;
         let mut declared = Vec::new();
         for period in &periods {
             let member = builder.module(&collection, &period.key, &period.key, "reserve-year@1")?;
             let end =
                 builder.reserve(&member, "closing", "closing", NodeOptions::new("accrue@1"))?;
-            let contribution = builder.input(
+            let contribution = builder.param(
                 &member,
                 "contribution",
                 "contribution",
                 Some(period.contribution),
-                InputOptions::default(),
+                ParamOptions::default(),
             )?;
             declared.push(ReserveYear {
                 closing: end,

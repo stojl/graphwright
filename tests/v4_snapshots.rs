@@ -1,7 +1,7 @@
 use graphwright::{
-    Engine, Error, Graph, Input, ModelDefinition, ModuleDefinition, Node, Result, Targets,
+    Engine, Error, Graph, ModelDefinition, ModuleDefinition, Node, Param, Result, Targets,
     engine::{ExecutionSettings, Outcome, ResultState, Retention},
-    graph::{Argument, InputOptions, NodeOptions},
+    graph::{Argument, NodeOptions, ParamOptions},
     module,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,9 +20,9 @@ fn present(value: &Option<i64>) -> bool {
 
 module! {
     Interval() {
-        pub input low: i64 = 2;
-        pub input high: i64 = 9;
-        pub input data: Option<i64>;
+        pub param low: i64 = 2;
+        pub param high: i64 = 9;
+        pub param data: Option<i64>;
         pub node width: i64 = subtract(high, low);
         pub node present: bool = present(data);
         validate bounds = validate_interval(low, high);
@@ -36,7 +36,7 @@ fn independent_branches_are_atomic_and_retained_results_survive_eviction() -> Re
     let model = base.model();
     let before = engine.run_all(&base)?;
     assert_eq!(before.get(model.width)?, &7);
-    assert_eq!(before.outcome(model.data)?, ResultState::MissingInput);
+    assert_eq!(before.outcome(model.data)?, ResultState::MissingParam);
     assert_eq!(before.outcome(model.present)?, ResultState::Blocked);
 
     let left = engine.edit(&base, |tx| tx.set(model.low, 3))?;
@@ -44,12 +44,12 @@ fn independent_branches_are_atomic_and_retained_results_survive_eviction() -> Re
     assert_eq!(base.lineage(), right.lineage());
     assert_ne!(left.id(), right.id());
     assert_ne!(
-        left.input_version(model.low)?,
-        right.input_version(model.low)?
+        left.param_version(model.low)?,
+        right.param_version(model.low)?
     );
     assert_eq!(
-        left.input_version(model.high)?,
-        base.input_version(model.high)?
+        left.param_version(model.high)?,
+        base.param_version(model.high)?
     );
 
     let left_result = engine.evaluate(&left, model.width)?;
@@ -79,7 +79,7 @@ fn independent_branches_are_atomic_and_retained_results_survive_eviction() -> Re
         tx.set(model.low, -1)?;
         tx.set(model.data, None)
     })?;
-    assert!(repaired.input_version(model.data)?.is_some());
+    assert!(repaired.param_version(model.data)?.is_some());
     assert_eq!(
         engine
             .evaluate(&repaired, model.present)?
@@ -131,7 +131,7 @@ fn independent_branches_are_atomic_and_retained_results_survive_eviction() -> Re
             .len(),
         1
     );
-    assert_eq!(base.compare(&left)?.inputs.len(), 1);
+    assert_eq!(base.compare(&left)?.params.len(), 1);
     Ok(())
 }
 
@@ -211,7 +211,7 @@ fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result
     impl Value for Opaque {}
 
     struct Reporting {
-        amount: Input<i64>,
+        amount: Param<i64>,
         value: Node<Opaque>,
     }
     impl ModelDefinition for Reporting {
@@ -225,12 +225,12 @@ fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result
                     ValueComparison::Different(serde_json::json!([a.0, b.0]))
                 }
             });
-            let amount = builder.input(
+            let amount = builder.param(
                 &root,
                 "amount",
                 "amount",
                 Some(7_i64),
-                InputOptions::default(),
+                ParamOptions::default(),
             )?;
             let value = builder.reserve(&root, "value", "value", NodeOptions::new("report@1"))?;
             builder.define_report(value, (amount,), |value: &i64| Computed {
@@ -301,8 +301,8 @@ fn fail() -> std::result::Result<i64, &'static str> {
 
 module! {
     Alternatives() {
-        pub input alternate: bool = false;
-        pub constant fallback @ "plain": i64 = 42;
+        pub param alternate: bool = false;
+        pub const fallback @ "plain": i64 = 42;
         pub alias result_alias: i64 = result;
         pub try node bad: i64 = fail();
         pub node result: i64 = match alternate {
@@ -315,8 +315,8 @@ module! {
 
 module! {
     CyclicConditional() {
-        input choice: bool = false;
-        constant good: i64 = 1;
+        param choice: bool = false;
+        const good: i64 = 1;
         node selected: i64 = match choice {
             false => good,
             true => selected,
@@ -379,7 +379,7 @@ fn conditional_records_actual_demand_and_isolates_inactive_failure() -> Result<(
 }
 
 struct ArgumentsModel {
-    a: Input<i64>,
+    a: Param<i64>,
     output: Node<i64>,
 }
 
@@ -388,8 +388,8 @@ impl ModelDefinition for ArgumentsModel {
 
     fn build(builder: &mut graphwright::GraphBuilder, mode: u8) -> Result<Self> {
         let root = builder.root("arguments", "arguments", "arguments")?;
-        let a = builder.input(&root, "a", "a", Some(7_i64), InputOptions::default())?;
-        let b = builder.input(&root, "b", "b", Some(2_i64), InputOptions::default())?;
+        let a = builder.param(&root, "a", "a", Some(7_i64), ParamOptions::default())?;
+        let b = builder.param(&root, "b", "b", Some(2_i64), ParamOptions::default())?;
         let output = builder.reserve(&root, "delta", "delta", NodeOptions::new("subtract@1"))?;
         let args = match mode {
             0 => (a, b),
@@ -470,8 +470,8 @@ fn sum(values: &[&i64]) -> i64 {
 
 module! {
     LinkedGroup(peer: i64, config initial: NonClone) {
-        pub input risk @ "exposure": i64 = *initial.0;
-        pub input adjustment: i64;
+        pub param risk @ "exposure": i64 = *initial.0;
+        pub param adjustment: i64;
         pub node difference: i64 = subtract(peer, adjustment);
     }
 }
@@ -494,7 +494,7 @@ fn spec(id: &str, peer: &str, risk: i64) -> GroupSpec {
 }
 
 #[test]
-fn keyed_structural_edits_reconcile_inputs_and_reuse_unchanged_computations() -> Result<()> {
+fn keyed_structural_edits_reconcile_params_and_reuse_unchanged_computations() -> Result<()> {
     let engine = Engine::new();
     let initial = engine.create::<LinkedModel>(vec![spec("A", "B", 8), spec("B", "A", 12)])?;
     assert_eq!(KEY_EVALUATIONS.load(Ordering::Relaxed), 2);
@@ -536,8 +536,8 @@ fn keyed_structural_edits_reconcile_inputs_and_reuse_unchanged_computations() ->
     let a = after.model().groups.get("A")?;
     assert_eq!(after.get(a.risk)?, &15);
     assert_eq!(
-        after.input_version(a.risk)?,
-        base.input_version(base.model().groups.get("A")?.risk)?
+        after.param_version(a.risk)?,
+        base.param_version(base.model().groups.get("A")?.risk)?
     );
     let total = after.model().total;
     let run = engine.evaluate(&after, total)?;
@@ -565,8 +565,8 @@ fn keyed_structural_edits_reconcile_inputs_and_reuse_unchanged_computations() ->
 
 module! {
     BuilderEquivalent() {
-        pub input a: i64 = 7;
-        pub input b: i64 = 2;
+        pub param a: i64 = 7;
+        pub param b: i64 = 2;
         pub node delta: i64 = subtract(a, b);
     }
 }
@@ -597,8 +597,8 @@ fn macro_and_builder_generate_the_same_graph() -> Result<()> {
                 ))
             },
         )?;
-        let a = builder.input(&root, "a", "a", Some(7_i64), InputOptions::default())?;
-        let b = builder.input(&root, "b", "b", Some(2_i64), InputOptions::default())?;
+        let a = builder.param(&root, "a", "a", Some(7_i64), ParamOptions::default())?;
+        let b = builder.param(&root, "b", "b", Some(2_i64), ParamOptions::default())?;
         builder.define(output, (a, b), subtract)
     })?;
     let engine = Engine::new();
@@ -619,7 +619,7 @@ fn nonnegative(risk: &i64) -> std::result::Result<i64, &'static str> {
 
 module! {
     Exposure(config initial: i64) {
-        pub input risk: i64 = initial;
+        pub param risk: i64 = initial;
         pub try node exposure: i64 = nonnegative(risk);
     }
 }
@@ -629,8 +629,8 @@ module! {
         pub module groups = for (id, value) in specs {
             id => Exposure(value)
         };
-        pub input use_exposures: bool = true;
-        constant fallback: i64 = 10;
+        pub param use_exposures: bool = true;
+        const fallback: i64 = 10;
         node total: i64 = sum(groups[*].exposure);
         pub node selected: i64 = match use_exposures {
             true => total,
@@ -787,7 +787,7 @@ module! {
 
 module! {
     PeerComputation(peer: i64) {
-        constant zero: i64 = 0;
+        const zero: i64 = 0;
         pub node result: i64 = subtract(peer, zero);
     }
 }
@@ -838,8 +838,8 @@ fn value(projected: &f64, rate: &f64, spread: &f64) -> f64 {
 
 module! {
     MeasuredAsset(rate: f64, config initial: f64) {
-        pub input amount: f64 = initial;
-        pub input spread: f64 = 0.01;
+        pub param amount: f64 = initial;
+        pub param spread: f64 = 0.01;
         pub node projection: f64 = project_amount(amount);
         pub node risk: f64 = risk(projection);
         pub node value: f64 = value(projection, rate, spread);
@@ -848,7 +848,7 @@ module! {
 
 module! {
     MeasuredPortfolio() {
-        pub input basis: f64 = 0.04;
+        pub param basis: f64 = 0.04;
         pub module assets = for (id, payment) in [("north", 15.0), ("south", 30.0)] {
             id => MeasuredAsset(basis, payment)
         };
@@ -912,16 +912,16 @@ impl ModuleDefinition for ManualChild {
     fn bind(
         builder: &mut graphwright::GraphBuilder,
         interface: &Self,
-        (input,): Self::Bindings,
+        (param,): Self::Bindings,
     ) -> Result<()> {
-        builder.bind(interface.incoming, input)
+        builder.bind(interface.incoming, param)
     }
 }
 
 module! {
     HybridModel() {
         pub module child = ManualChild(amount);
-        pub input amount: i64 = 10;
+        pub param amount: i64 = 10;
     }
 }
 
@@ -941,9 +941,9 @@ fn macro_instances_can_embed_builder_authored_templates_and_vice_versa() -> Resu
     })?;
     assert_eq!(
         engine
-            .evaluate_inputs(
+            .evaluate_params(
                 &graph,
-                &graphwright::InputState::with_defaults(&graph)?,
+                &graphwright::ParamState::with_defaults(&graph)?,
                 graphwright::engine::RunRequest::node(&graph, output)?,
                 ExecutionSettings::default()
             )?
@@ -959,8 +959,8 @@ fn multiply_i64(a: &i64, b: &i64) -> i64 {
 
 module! {
     ConfiguredSources(config rules: (i64, i64)) {
-        pub input amount: i64 = rules.0;
-        pub constant factor: i64 = rules.1;
+        pub param amount: i64 = rules.0;
+        pub const factor: i64 = rules.1;
         pub node total: i64 = multiply_i64(amount, factor);
     }
 }
@@ -985,8 +985,8 @@ fn structural_edits_refresh_constants_and_preserve_missing_or_committed_slots() 
     assert_eq!(new.get(total)?, &35);
     assert_eq!(new.record(total)?.outcome, Outcome::Evaluated);
     assert_eq!(
-        edited.input_version(edited.model().amount)?,
-        after.input_version(after.model().amount)?
+        edited.param_version(edited.model().amount)?,
+        after.param_version(after.model().amount)?
     );
     assert_ne!(
         historical
@@ -1016,7 +1016,7 @@ fn structural_edits_refresh_constants_and_preserve_missing_or_committed_slots() 
         |_| Ok(()),
     )?;
     assert_eq!(
-        still_missing.input_version(still_missing.model().amount)?,
+        still_missing.param_version(still_missing.model().amount)?,
         None
     );
     let reset = engine.edit(&still_missing, |tx| tx.reset(tx.model().amount))?;

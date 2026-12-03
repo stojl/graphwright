@@ -83,7 +83,7 @@ function chip(text, className = "") {
 }
 
 function labelFor(node) {
-  return node.input?.label ?? layout[node.name].label;
+  return node.param?.label ?? layout[node.name].label;
 }
 
 function valueParts(value, node, signed = false) {
@@ -106,7 +106,7 @@ function formattedValue(value, node, signed = false) {
 }
 
 function makeControls() {
-  const inputs = reference.nodes.filter((node) => node.input);
+  const inputs = reference.nodes.filter((node) => node.param);
   inputs.sort((a, b) => layout[a.name].row - layout[b.name].row);
   for (const node of inputs) {
     const id = `input-${node.name}`;
@@ -120,7 +120,7 @@ function makeControls() {
     input.step = "any";
     input.required = true;
     input.value = node.value;
-    input.title = node.input.description;
+    input.title = node.param.description;
     const shell = element("div", { className: "input-shell" });
     const suffix = element("span", { className: "input-unit", text: layout[node.name].suffix });
     suffix.id = `${id}-suffix`;
@@ -277,7 +277,7 @@ function renderInspector() {
   if (node.first_divergence) statuses.append(chip("First divergence", "chip-origin"));
 
   const description = element("p", {
-    className: "inspector-description", text: node.input?.description ?? meta.definition,
+    className: "inspector-description", text: node.param?.description ?? meta.definition,
   });
   const content = [path, title, reading, statuses, description];
   if (node.error) {
@@ -306,7 +306,7 @@ function renderInspector() {
     }
     dependencies.append(list);
   } else {
-    dependencies.append(element("p", { text: "None · scenario input" }));
+    dependencies.append(element("p", { text: "None · scenario parameter" }));
   }
   content.push(dependencies);
 
@@ -373,7 +373,7 @@ function renderRun(run) {
   renderAudit();
   selectNode(selectedId);
   const counters = [
-    ["Input", `${controls.size} inputs`],
+    ["Param", `${controls.size} parameters`],
     ["Evaluated", `${run.evaluated} evaluated`],
     ["Reused", `${run.reused} reused`],
     ["Failed", `${run.failed} failed`],
@@ -404,7 +404,7 @@ function setRunState(state, label) {
 }
 
 function updateRunState() {
-  const dirty = current.nodes.some((node) => node.input && controls.get(node.name).input.valueAsNumber !== node.value);
+  const dirty = current.nodes.some((node) => node.param && controls.get(node.name).input.valueAsNumber !== node.value);
   if (dirty) setRunState("draft", "Unrun changes");
   else if (current.failed) setRunState("error", "Scenario has a calculation failure");
   else setRunState("ready", current.reference ? "Reference scenario" : "Scenario evaluated");

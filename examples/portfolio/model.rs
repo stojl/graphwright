@@ -140,8 +140,8 @@ fn sum(values: &[&UsdLiability]) -> UsdLiability {
 
 module! {
     pub Group(inflation: Rate, discount_rate: Rate, config spec: GroupSpec) {
-        pub input payment: AnnualPayment = spec.annual_payment;
-        pub input years: ProjectionYears = spec.years;
+        pub param payment: AnnualPayment = spec.annual_payment;
+        pub param years: ProjectionYears = spec.years;
         node cashflows: Cashflows = project(payment, inflation, years);
         pub node liability: UsdLiability = discount(cashflows, discount_rate);
     }
@@ -159,10 +159,10 @@ module! {
 module! {
     pub PortfolioModel @ "Portfolio"(config companies: Vec<CompanySpec>) {
         pub module market {
-            pub input inflation: Rate = Rate::from_fraction(0.02).expect("valid inflation");
-            pub input discount: Rate = Rate::from_fraction(0.05).expect("valid discount");
-            pub input shock: Rate;
-            pub input basis: Basis = Basis::Base;
+            pub param inflation: Rate = Rate::from_fraction(0.02).expect("valid inflation");
+            pub param discount: Rate = Rate::from_fraction(0.05).expect("valid discount");
+            pub param shock: Rate;
+            pub param basis: Basis = Basis::Base;
             node stress_discount: Rate = stressed_rate(discount, shock);
             pub node rate: Rate = match basis {
                 Basis::Base => discount,

@@ -1,7 +1,7 @@
-use super::ModelLineageId;
+use super::{InvalidationGeneration, ModelLineageId};
 use crate::identity::occurrence;
 use crate::{
-    Error, Graph, Input, NodeId, Result, Value,
+    Error, Graph, NodeId, Param, Result, Value,
     graph::{
         CandidateSources, GraphRevision, GraphRevisionId, ValidationRuleId, ValidatorOperation,
     },
@@ -13,10 +13,10 @@ use serde_json::Value as Json;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct StoredInput {
+struct StoredParam {
     schema: Option<String>,
     rust_type: String,
     state: Option<StoredValue>,
@@ -39,11 +39,11 @@ struct StoredScenario {
     lineage: Option<ModelLineageId>,
     #[serde(default)]
     definition: Option<String>,
-    inputs: BTreeMap<NodeId, StoredInput>,
+    params: BTreeMap<NodeId, StoredParam>,
 }
 
 #[derive(Clone)]
-pub(crate) struct InputValue {
+pub(crate) struct ParamValue {
     pub value: Erased,
     pub revision: Uuid,
     pub history: Arc<[SourceOrigin]>,
@@ -64,6 +64,7 @@ pub enum SourceKind {
     Default,
     Set,
     Reset,
+    /// Origin marker in older execution evidence.
     Import,
     Migration,
     Restore,
@@ -71,7 +72,7 @@ pub enum SourceKind {
     Constant(GraphRevisionId),
 }
 
-impl InputValue {
+impl ParamValue {
     pub(super) fn new(
         value: Erased,
         id: &NodeId,
@@ -122,35 +123,37 @@ pub struct ValidationViolation {
 enum Data {
     Attached {
         graph: Graph,
-        values: Arc<BTreeMap<NodeId, InputValue>>,
+        values: Arc<BTreeMap<NodeId, ParamValue>>,
     },
     Detached(StoredScenario),
 }
 
-/// Input values and historical state for a live session.
+/// Param values and historical state for a live session.
 /// For independent, immutable branches use [super::Scenario].
 #[derive(Clone)]
-pub struct InputState {
+pub struct ParamState {
     data: Data,
     revision: Uuid,
     lineage: ModelLineageId,
     pending_validations: Arc<[String]>,
+    initial_generation: InvalidationGeneration,
+    invalidations: Arc<BTreeMap<NodeId, InvalidationGeneration>>,
 }
 
-impl std::fmt::Debug for InputState {
+impl std::fmt::Debug for ParamState {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.debug_struct("InputState")
+        out.debug_struct("ParamState")
             .field("graph", self.graph_revision())
             .field("revision", &self.revision)
             .finish_non_exhaustive()
     }
 }
 
-impl InputState {
+impl ParamState {
     pub fn with_defaults(graph: &Graph) -> Result<Self> {
-        let mut inputs = Self::new(graph.clone());
-        inputs.validate(graph)?;
-        Ok(inputs)
+        let mut params = Self::new(graph.clone());
+        params.validate(graph)?;
+        Ok(params)
     }
 
     pub(crate) fn new(graph: Graph) -> Self {
@@ -163,7 +166,7 @@ impl InputState {
                 graph.compiled(id).default.as_ref().map(|value| {
                     (
                         id.clone(),
-                        InputValue::new(value.clone(), id, revision, SourceKind::Default, []),
+                        ParamValue::new(value.clone(), id, revision, SourceKind::Default, []),
                     )
                 })
             })
@@ -173,7 +176,7 @@ impl InputState {
 
     pub(crate) fn attached(
         graph: Graph,
-        values: BTreeMap<NodeId, InputValue>,
+        values: BTreeMap<NodeId, ParamValue>,
         revision: Uuid,
         lineage: ModelLineageId,
     ) -> Self {
@@ -185,6 +188,8 @@ impl InputState {
             revision,
             lineage,
             pending_validations: Arc::default(),
+            initial_generation: InvalidationGeneration(occurrence()),
+            invalidations: Arc::default(),
         }
     }
 
@@ -204,6 +209,58 @@ impl InputState {
         self.revision = revision;
     }
 
+    pub(super) fn generation(&self, id: &NodeId) -> InvalidationGeneration {
+        self.invalidations
+            .get(id)
+            .copied()
+            .unwrap_or(self.initial_generation)
+    }
+
+    pub(super) fn graph(&self) -> Result<&Graph> {
+        Ok(self.live()?.0)
+    }
+
+    pub(super) fn invalidate(&mut self, id: &NodeId) -> Result<()> {
+        let (graph, _) = self.live()?;
+        let node = graph
+            .description()
+            .nodes
+            .get(id)
+            .ok_or_else(|| query(format!("unknown node {id}")))?;
+        if node.param.is_some() || node.constant {
+            return Err(Error::NotComputed {
+                path: node.path.clone(),
+            });
+        }
+        Arc::make_mut(&mut self.invalidations)
+            .insert(id.clone(), InvalidationGeneration(occurrence()));
+        Ok(())
+    }
+
+    pub(super) fn inherit_generations(
+        &mut self,
+        base: &Self,
+        previous: &Graph,
+        next: &Graph,
+        restored: &std::collections::BTreeSet<NodeId>,
+    ) {
+        self.initial_generation = base.initial_generation;
+        let mut overrides = BTreeMap::new();
+        for (id, node) in &next.description().nodes {
+            if node.param.is_some() || node.constant {
+                continue;
+            }
+            if next.compatible_node(previous, id) {
+                if let Some(generation) = base.invalidations.get(id) {
+                    overrides.insert(id.clone(), *generation);
+                }
+            } else if restored.contains(id) || previous.description().nodes.contains_key(id) {
+                overrides.insert(id.clone(), InvalidationGeneration(occurrence()));
+            }
+        }
+        self.invalidations = Arc::new(overrides);
+    }
+
     pub fn graph_revision(&self) -> &GraphRevision {
         match &self.data {
             Data::Attached { graph, .. } => graph.revision(),
@@ -211,43 +268,43 @@ impl InputState {
         }
     }
 
-    pub fn input_revision<T: Value>(&self, input: Input<T>) -> Result<Option<Uuid>> {
+    pub fn param_revision<T: Value>(&self, param: Param<T>) -> Result<Option<Uuid>> {
         let (graph, values) = self.live()?;
         Ok(values
-            .get(graph.node_id(input)?)
+            .get(graph.node_id(param)?)
             .map(|value| value.revision))
     }
 
-    pub fn get<T: Value>(&self, input: Input<T>) -> Result<&T> {
+    pub fn get<T: Value>(&self, param: Param<T>) -> Result<&T> {
         let (graph, values) = self.live()?;
-        let id = graph.node_id(input)?;
+        let id = graph.node_id(param)?;
         downcast(
             &values
                 .get(id)
-                .ok_or_else(|| Error::MissingInput {
+                .ok_or_else(|| Error::MissingParam {
                     path: graph.description().nodes[id].path.clone(),
                 })?
                 .value,
         )
     }
 
-    pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
+    pub fn set<T: Value>(&mut self, param: Param<T>, value: T) -> Result<()> {
         let revision = occurrence();
-        self.stage(input, InputEdit::Set(value), revision)?;
+        self.stage(param, ParamEdit::Set(value), revision)?;
         self.revision = revision;
         Ok(())
     }
 
-    pub fn reset<T: Value>(&mut self, input: Input<T>) -> Result<()> {
+    pub fn reset<T: Value>(&mut self, param: Param<T>) -> Result<()> {
         let revision = occurrence();
-        self.stage(input, InputEdit::Reset, revision)?;
+        self.stage(param, ParamEdit::Reset, revision)?;
         self.revision = revision;
         Ok(())
     }
 
-    pub fn clear<T: Value>(&mut self, input: Input<T>) -> Result<()> {
+    pub fn clear<T: Value>(&mut self, param: Param<T>) -> Result<()> {
         let revision = occurrence();
-        self.stage(input, InputEdit::Clear, revision)?;
+        self.stage(param, ParamEdit::Clear, revision)?;
         self.revision = revision;
         Ok(())
     }
@@ -264,23 +321,22 @@ impl InputState {
 
     pub(super) fn stage<T: Value>(
         &mut self,
-        input: Input<T>,
-        edit: InputEdit<T>,
+        param: Param<T>,
+        edit: ParamEdit<T>,
         scenario: Uuid,
     ) -> Result<NodeId> {
         let Data::Attached { graph, values } = &mut self.data else {
             return Err(state("restore the scenario before editing it"));
         };
-        let id = graph.node_id(input)?.clone();
+        let id = graph.node_id(param)?.clone();
         let value = match edit {
-            InputEdit::Set(value) => Some((Arc::new(value) as Erased, SourceKind::Set)),
-            InputEdit::Import(value) => Some((Arc::new(value) as Erased, SourceKind::Import)),
-            InputEdit::Clear => None,
-            InputEdit::Reset => Some((Self::default_value(graph, &id)?, SourceKind::Reset)),
+            ParamEdit::Set(value) => Some((Arc::new(value) as Erased, SourceKind::Set)),
+            ParamEdit::Clear => None,
+            ParamEdit::Reset => Some((Self::default_value(graph, &id)?, SourceKind::Reset)),
         };
         let values = Arc::make_mut(values);
         if let Some((value, kind)) = value {
-            values.insert(id.clone(), InputValue::new(value, &id, scenario, kind, []));
+            values.insert(id.clone(), ParamValue::new(value, &id, scenario, kind, []));
         } else {
             values.remove(&id);
         }
@@ -300,7 +356,7 @@ impl InputState {
                         .constant
                         .as_ref()
                         .map(|(value, _)| value)
-                        .or_else(|| self.values().get(id).map(|input| &input.value))
+                        .or_else(|| self.values().get(id).map(|param| &param.value))
                 })
                 .collect();
             let check = match &validator.operation {
@@ -341,11 +397,11 @@ impl InputState {
         &self.pending_validations
     }
 
-    pub(super) fn values(&self) -> &BTreeMap<NodeId, InputValue> {
+    pub(super) fn values(&self) -> &BTreeMap<NodeId, ParamValue> {
         self.live().expect("internal scenarios are attached").1
     }
 
-    pub(super) fn link_replacement(&mut self, id: &NodeId, prior: &InputValue) {
+    pub(super) fn link_replacement(&mut self, id: &NodeId, prior: &ParamValue) {
         let Data::Attached { values, .. } = &mut self.data else {
             unreachable!("candidate scenarios are attached");
         };
@@ -359,15 +415,15 @@ impl InputState {
         }
     }
 
-    fn live(&self) -> Result<(&Graph, &BTreeMap<NodeId, InputValue>)> {
+    fn live(&self) -> Result<(&Graph, &BTreeMap<NodeId, ParamValue>)> {
         match &self.data {
             Data::Attached { graph, values } => Ok((graph, values)),
-            Data::Detached(_) => Err(state("restore the scenario to query typed inputs")),
+            Data::Detached(_) => Err(state("restore the scenario to query typed params")),
         }
     }
 
     pub fn restore(self, graph: &Graph) -> Result<Self> {
-        let mut inputs = match &self.data {
+        let mut params = match &self.data {
             Data::Attached { graph: owner, .. } if owner.revision_id() == graph.revision_id() => {
                 Ok(self)
             }
@@ -381,13 +437,13 @@ impl InputState {
                 decode(graph, saved)
             }
         }?;
-        inputs.validate(graph)?;
-        Ok(inputs)
+        params.validate(graph)?;
+        Ok(params)
     }
 
     /// Restore a portable scenario into an explicitly chosen compatible graph.
-    /// Saved inputs are matched by persistent identity and registered schema.
-    /// New inputs receive this graph's defaults. Unknown saved IDs are rejected.
+    /// Saved params are matched by persistent identity and registered schema.
+    /// New params receive this graph's defaults. Unknown saved IDs are rejected.
     pub fn migrate_saved(self, graph: &Graph) -> Result<Self> {
         let saved = self.stored()?;
         if &saved.graph == graph.revision() {
@@ -402,7 +458,7 @@ impl InputState {
         }
         if let Data::Attached { values, .. } = &mut next.data {
             let values = Arc::make_mut(values);
-            values.retain(|id, _| !saved.inputs.contains_key(id));
+            values.retain(|id, _| !saved.params.contains_key(id));
             values.extend(decoded.values().clone());
         }
         next.validate(graph)?;
@@ -414,15 +470,15 @@ impl InputState {
             Data::Detached(saved) => return Ok(saved.clone()),
             Data::Attached { graph, values } => (graph, values),
         };
-        let inputs = graph
+        let params = graph
             .description()
             .nodes
             .iter()
-            .filter(|(_, metadata)| metadata.input.is_some())
+            .filter(|(_, metadata)| metadata.param.is_some())
             .map(|(id, metadata)| {
                 let state = match values.get(id) {
                     None => None,
-                    Some(input) => {
+                    Some(param) => {
                         let codec = graph.compiled(id).codec.as_ref().ok_or_else(|| {
                             query(format!(
                                 "no persistence codec registered for {}",
@@ -430,15 +486,15 @@ impl InputState {
                             ))
                         })?;
                         Some(StoredValue {
-                            revision: input.revision,
-                            value: codec.encode(&input.value)?,
-                            history: input.history.to_vec(),
+                            revision: param.revision,
+                            value: codec.encode(&param.value)?,
+                            history: param.history.to_vec(),
                         })
                     }
                 };
                 Ok((
                     id.clone(),
-                    StoredInput {
+                    StoredParam {
                         schema: metadata.schema.clone(),
                         rust_type: metadata.rust_type.clone(),
                         state,
@@ -456,19 +512,18 @@ impl InputState {
                     .definition
                     .clone(),
             ),
-            inputs,
+            params,
         })
     }
 }
 
-pub(super) enum InputEdit<T> {
+pub(super) enum ParamEdit<T> {
     Set(T),
-    Import(T),
     Clear,
     Reset,
 }
 
-fn decode(graph: &Graph, saved: &StoredScenario) -> Result<InputState> {
+fn decode(graph: &Graph, saved: &StoredScenario) -> Result<ParamState> {
     if saved.format != FORMAT {
         return Err(state(format!(
             "unsupported scenario format {}",
@@ -480,33 +535,33 @@ fn decode(graph: &Graph, saved: &StoredScenario) -> Result<InputState> {
             .description()
             .nodes
             .iter()
-            .filter(|(_, metadata)| metadata.input.is_some())
+            .filter(|(_, metadata)| metadata.param.is_some())
             .map(|(id, _)| id)
-            .eq(saved.inputs.keys())
+            .eq(saved.params.keys())
     {
         return Err(state(
-            "saved scenario inputs do not match its graph revision",
+            "saved scenario params do not match its graph revision",
         ));
     }
-    let mut inputs = BTreeMap::new();
-    for (id, stored) in &saved.inputs {
+    let mut params = BTreeMap::new();
+    for (id, stored) in &saved.params {
         let metadata = graph
             .description()
             .nodes
             .get(id)
-            .filter(|node| node.input.is_some())
-            .ok_or_else(|| state(format!("unknown saved input {id}")))?;
+            .filter(|node| node.param.is_some())
+            .ok_or_else(|| state(format!("unknown saved param {id}")))?;
         if stored.schema != metadata.schema
             || (stored.schema.is_none() && stored.rust_type != metadata.rust_type)
         {
             return Err(state(format!(
-                "incompatible saved input schema for {}",
+                "incompatible saved param schema for {}",
                 metadata.path
             )));
         }
         if let Some(stored_value) = &stored.state {
             let codec = graph.compiled(id).codec.as_ref().ok_or_else(|| {
-                state(format!("missing codec for saved input {}", metadata.path,))
+                state(format!("missing codec for saved param {}", metadata.path,))
             })?;
             let value = codec.decode(&stored_value.value)?;
             let history = if stored_value.history.is_empty() {
@@ -519,15 +574,15 @@ fn decode(graph: &Graph, saved: &StoredScenario) -> Result<InputState> {
             } else {
                 stored_value.history.clone()
             };
-            inputs.insert(
+            params.insert(
                 id.clone(),
-                InputValue::new(value, id, saved.revision, SourceKind::Restore, history),
+                ParamValue::new(value, id, saved.revision, SourceKind::Restore, history),
             );
         }
     }
-    Ok(InputState::attached(
+    Ok(ParamState::attached(
         graph.clone(),
-        inputs,
+        params,
         saved.revision,
         saved.lineage.unwrap_or_else(ModelLineageId::new),
     ))
@@ -538,7 +593,7 @@ fn same_saved_definition(graph: &Graph, saved: &StoredScenario) -> bool {
     saved.definition.as_ref() == Some(&desc.modules[&desc.root].definition)
 }
 
-impl Serialize for InputState {
+impl Serialize for ParamState {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         self.stored()
             .map_err(serde::ser::Error::custom)?
@@ -546,7 +601,7 @@ impl Serialize for InputState {
     }
 }
 
-impl<'de> Deserialize<'de> for InputState {
+impl<'de> Deserialize<'de> for ParamState {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let mut saved = StoredScenario::deserialize(deserializer)?;
         if saved.format != FORMAT {
@@ -558,6 +613,8 @@ impl<'de> Deserialize<'de> for InputState {
             lineage,
             data: Data::Detached(saved),
             pending_validations: Arc::default(),
+            initial_generation: InvalidationGeneration(occurrence()),
+            invalidations: Arc::default(),
         })
     }
 }

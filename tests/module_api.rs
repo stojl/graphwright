@@ -1,5 +1,5 @@
 use graphwright::{
-    Engine, Graph, InputState, LiveHistory, Result,
+    Engine, Graph, LiveHistory, ParamState, Result,
     audit::Status,
     engine::{ExecutionSettings, Outcome, RunRequest},
     graph::NodeOptions,
@@ -35,7 +35,7 @@ module! {
     Economy(taxes: f64) {
         pub node net_income: f64 = subtract(gross_income, taxes);
         pub node gross_income: f64 = income(population);
-        pub input population: u32;
+        pub param population: u32;
     }
 }
 
@@ -45,7 +45,7 @@ mod fiscal {
     module! {
         pub Taxation(gross_income: f64) {
             pub node taxes: f64 = multiply(gross_income, rate);
-            pub input rate: f64 = 0.25;
+            pub param rate: f64 = 0.25;
         }
     }
 }
@@ -86,7 +86,7 @@ fn mutual_module_references_follow_node_topology_and_preserve_unaffected_cache()
     let report = graph.node_id(model.outputs.report)?;
     assert_eq!(
         incomplete.snapshot.records[missing].outcome,
-        Outcome::MissingInput
+        Outcome::MissingParam
     );
     assert_eq!(
         incomplete.snapshot.records[report].blocked_by,
@@ -175,7 +175,7 @@ fn spec(id: &str, population: f64) -> GroupSpec {
 
 module! {
     DemandGroup(fraction: f64, shared: f64, config population: f64) {
-        pub input people: f64 = population;
+        pub param people: f64 = population;
         pub node allocation: f64 = multiply(demand, fraction);
         pub node label: String = label(demand);
         node raw: f64 = identity(people);
@@ -198,8 +198,8 @@ module! {
         node fraction: f64 = proportion(capacity, total_demand);
         pub node total_demand: f64 = sum(groups[*].demand);
         node shared: f64 = expensive(multiplier);
-        pub input multiplier: f64 = 2.0;
-        pub input capacity: f64 = 60.0;
+        pub param multiplier: f64 = 2.0;
+        pub param capacity: f64 = 60.0;
     }
 }
 
@@ -284,9 +284,9 @@ fn ordered_wildcards_share_work_and_redistribute_across_the_same_instances() -> 
 
     let (empty, no_groups) = Graph::build(|g| Allocation::build(g, Vec::new()))?;
     assert!(no_groups.groups.is_empty());
-    let empty_run = Engine::new().evaluate_inputs(
+    let empty_run = Engine::new().evaluate_params(
         &empty,
-        &InputState::with_defaults(&empty)?,
+        &ParamState::with_defaults(&empty)?,
         RunRequest::node(&empty, no_groups.outputs.nested.total_allocated)?,
         ExecutionSettings::default(),
     )?;
@@ -310,15 +310,15 @@ module! {
     First @ "ordered"() {
         pub node output: f64 = multiply(intermediate, factor);
         node intermediate: f64 = identity(value);
-        pub input value: f64 = 3.0;
-        input factor: f64 = 2.0;
+        pub param value: f64 = 3.0;
+        param factor: f64 = 2.0;
     }
 }
 
 module! {
     Reordered @ "ordered"() {
-        input factor: f64 = 2.0;
-        pub input value: f64 = 3.0;
+        param factor: f64 = 2.0;
+        pub param value: f64 = 3.0;
         node intermediate: f64 = identity(value);
         pub node output: f64 = multiply(intermediate, factor);
     }
@@ -334,11 +334,11 @@ fn declarations_can_reorder_without_changing_node_order_or_identity() -> Result<
         first.dependencies(original.output)?,
         second.dependencies(next.output)?
     );
-    let mut scenario = InputState::with_defaults(&first)?;
+    let mut scenario = ParamState::with_defaults(&first)?;
     assert!(scenario.set(next.value, 2.0).is_err());
     assert!(RunRequest::node(&first, next.output).is_err());
     assert!(
-        run_all(&second, &InputState::with_defaults(&second)?)?
+        run_all(&second, &ParamState::with_defaults(&second)?)?
             .get(original.output)
             .is_err()
     );
@@ -346,7 +346,7 @@ fn declarations_can_reorder_without_changing_node_order_or_identity() -> Result<
     assert_eq!(identical.revision(), first.revision());
     assert!(scenario.set(other_interface.value, 4.0).is_err());
     scenario.set(original.value, 4.0)?;
-    let saved: InputState = serde_json::from_slice(&serde_json::to_vec(&scenario)?)?;
+    let saved: ParamState = serde_json::from_slice(&serde_json::to_vec(&scenario)?)?;
     assert_eq!(
         *run_all(&identical, &saved)?.get(other_interface.output)?,
         8.0
@@ -431,12 +431,12 @@ module! {
 #[test]
 fn result_is_a_value_without_try() -> Result<()> {
     let (graph, model) = Graph::build(ResultAsValue::build)?;
-    let execution = run_all(&graph, &InputState::with_defaults(&graph)?)?;
+    let execution = run_all(&graph, &ParamState::with_defaults(&graph)?)?;
     assert_eq!(execution.get(model.result)?, &Err("domain value".into()));
     assert!(!execution.snapshot().has_failures());
     Ok(())
 }
 
-fn run_all(graph: &Graph, inputs: &InputState) -> Result<graphwright::Execution> {
-    Engine::new().evaluate_inputs(graph, inputs, RunRequest::All, ExecutionSettings::default())
+fn run_all(graph: &Graph, params: &ParamState) -> Result<graphwright::Execution> {
+    Engine::new().evaluate_params(graph, params, RunRequest::All, ExecutionSettings::default())
 }

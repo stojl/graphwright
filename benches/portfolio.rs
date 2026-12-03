@@ -4,7 +4,7 @@ mod model;
 use graphwright::{
     Engine, GraphBuilder, ModelDefinition, Node, Result as GraphResult, Targets,
     engine::{ExecutionSettings, Outcome, Retention},
-    graph::{InputOptions, NodeOptions},
+    graph::{NodeOptions, ParamOptions},
 };
 use model::{AnnualPayment, Basis, GroupSpec, Portfolio, ProjectionYears, Rate, groups};
 use std::{
@@ -102,18 +102,18 @@ impl ModelDefinition for LargeValues {
         let mut nodes = Vec::new();
         for offset in 0..SERIES_COUNT {
             let key = format!("offset_{offset}");
-            let input = builder.input(
+            let param = builder.param(
                 &root,
                 &key,
                 &key,
                 Some(offset as u64),
-                InputOptions::default(),
+                ParamOptions::default(),
             )?;
             nodes.push(builder.compute(
                 &root,
                 &format!("series_{offset}"),
                 NodeOptions::new("series@1"),
-                (input,),
+                (param,),
                 series,
             )?);
         }

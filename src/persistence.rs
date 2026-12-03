@@ -11,8 +11,8 @@ use std::{
 pub(crate) mod checked_json;
 
 pub use crate::engine::{
-    ExternalArtifact, IdentityMigration, InputRecord, InputRecordState, MigrationDraft,
-    MigrationRegistry, ModelManifest, ModuleMigration, ModuleRecord, ModuleUpgrade, RestorePolicy,
+    EntryKind, EntryRecord, IdentityMigration, MigrationDraft, MigrationRegistry, ModelManifest,
+    ModuleMigration, ModuleRecord, ModuleUpgrade, ParamRecord, ParamRecordState, RestorePolicy,
     ScenarioArtifact, Upgrade, UpgradePolicy, UpgradeReport, UpgradeTopology,
 };
 
@@ -78,7 +78,7 @@ pub(crate) mod optional_json {
 }
 
 use crate::{
-    InputState,
+    ParamState,
     engine::{Commit, Snapshot},
     graph::Description,
 };
@@ -86,7 +86,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub(crate) const CHECKPOINT_FORMAT: u32 = 1;
+pub(crate) const CHECKPOINT_FORMAT: u32 = 2;
 
 /// A record of the configuration, graph, and scenario observed at a commit.
 #[derive(Serialize, Deserialize)]
@@ -96,7 +96,7 @@ pub struct Revision<C> {
     pub topology: Arc<Description>,
     #[serde(serialize_with = "serialize_configuration")]
     pub configuration: Arc<C>,
-    pub scenario: InputState,
+    pub scenario: ParamState,
 }
 
 fn serialize_configuration<C: Serialize, S: serde::Serializer>(

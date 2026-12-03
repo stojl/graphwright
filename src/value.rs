@@ -91,6 +91,7 @@ pub(crate) fn downcast<T: Value>(value: &Erased) -> Result<&T> {
 
 #[derive(Clone)]
 pub(crate) struct Registry {
+    pub schemas: HashMap<TypeId, String>,
     pub codecs: HashMap<TypeId, Codec>,
     pub comparators: HashMap<TypeId, Arc<Compare>>,
 }
@@ -106,6 +107,7 @@ impl Default for Registry {
 impl Registry {
     fn primitives() -> Self {
         let mut registry = Self {
+            schemas: HashMap::new(),
             codecs: HashMap::new(),
             comparators: HashMap::new(),
         };
@@ -198,6 +200,7 @@ impl Registry {
         encode: impl Fn(&T) -> Result<Json> + Send + Sync + 'static,
         decode: impl Fn(&Json) -> Result<T> + Send + Sync + 'static,
     ) {
+        self.schemas.insert(TypeId::of::<T>(), schema.into());
         self.codecs.insert(
             TypeId::of::<T>(),
             Codec {

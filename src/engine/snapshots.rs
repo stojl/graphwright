@@ -1,11 +1,12 @@
 use super::{
-    Execution, ExecutionSettings, InputState, Migration, Retention, RunRequest, StructureChange,
+    Execution, ExecutionContext, ExecutionSettings, Migration, ParamState, Retention, RunRequest,
+    StructureChange,
     execution::{Cache, CacheKey, Cached, Prepared},
     reconcile::{self, Retired},
-    scenario::InputEdit,
+    scenario::ParamEdit,
 };
 use crate::{
-    Graph, GraphBuilder, Input, Node, NodeId, Result, Value,
+    Graph, GraphBuilder, Node, NodeId, Param, Result, Value,
     graph::{BuildCompatibility, Target},
     query, state,
 };
@@ -19,8 +20,8 @@ use uuid::Uuid;
 mod artifact;
 mod sweep;
 pub use artifact::{
-    ExternalArtifact, IdentityMigration, InputRecord, InputRecordState, MigrationDraft,
-    MigrationRegistry, ModelManifest, ModuleMigration, ModuleRecord, ModuleUpgrade, RestorePolicy,
+    EntryKind, EntryRecord, IdentityMigration, MigrationDraft, MigrationRegistry, ModelManifest,
+    ModuleMigration, ModuleRecord, ModuleUpgrade, ParamRecord, ParamRecordState, RestorePolicy,
     ScenarioArtifact, Upgrade, UpgradePolicy, UpgradeReport, UpgradeTopology,
 };
 pub use sweep::{SweepCase, SweepEvaluation};
@@ -84,8 +85,9 @@ macro_rules! runtime_id {
 runtime_id!(ScenarioId);
 runtime_id!(ValueVersionId);
 runtime_id!(ExecutionId);
+runtime_id!(InvalidationGeneration);
 
-/// Known and possible missing inputs reachable without evaluating a node.
+/// Known and possible missing params reachable without evaluating a node.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Readiness {
     pub missing: BTreeSet<NodeId>,
@@ -94,16 +96,16 @@ pub struct Readiness {
     pub conditional: bool,
 }
 
-/// Changes in committed inputs and structural configuration.
+/// Changes in committed params and structural configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScenarioComparison {
     pub configuration_changed: bool,
     pub topology_changed: bool,
-    pub inputs: BTreeMap<NodeId, InputDifference>,
+    pub params: BTreeMap<NodeId, ParamDifference>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InputDifference {
+pub enum ParamDifference {
     Added(Option<ValueVersionId>),
     Removed(Option<ValueVersionId>),
     Changed {
@@ -113,18 +115,17 @@ pub enum InputDifference {
     Incompatible,
 }
 
-/// An immutable graph, interface, configuration, and committed input snapshot.
+/// An immutable graph, interface, configuration, and committed param snapshot.
 pub struct Scenario<M: ModelDefinition> {
     graph: Graph,
     model: Arc<M>,
     config: Arc<M::Config>,
-    inputs: InputState,
+    params: ParamState,
     retired: Arc<Retired>,
     structure_change: Option<Arc<StructureChange>>,
     migrations: Arc<[(u32, u32)]>,
     module_migrations: Arc<[ModuleUpgrade]>,
     identity_migrations: Arc<[IdentityMigration]>,
-    external_artifacts: Arc<BTreeMap<NodeId, ExternalArtifact>>,
     restored_implementation: Option<BuildCompatibility>,
 }
 
@@ -134,13 +135,12 @@ impl<M: ModelDefinition> Clone for Scenario<M> {
             graph: self.graph.clone(),
             model: self.model.clone(),
             config: self.config.clone(),
-            inputs: self.inputs.clone(),
+            params: self.params.clone(),
             retired: self.retired.clone(),
             structure_change: self.structure_change.clone(),
             migrations: self.migrations.clone(),
             module_migrations: self.module_migrations.clone(),
             identity_migrations: self.identity_migrations.clone(),
-            external_artifacts: self.external_artifacts.clone(),
             restored_implementation: self.restored_implementation,
         }
     }
@@ -148,11 +148,11 @@ impl<M: ModelDefinition> Clone for Scenario<M> {
 
 impl<M: ModelDefinition> Scenario<M> {
     pub fn id(&self) -> ScenarioId {
-        ScenarioId(self.inputs.revision())
+        ScenarioId(self.params.revision())
     }
 
     pub fn lineage(&self) -> ModelLineageId {
-        self.inputs.lineage()
+        self.params.lineage()
     }
 
     pub fn graph(&self) -> &Graph {
@@ -167,28 +167,28 @@ impl<M: ModelDefinition> Scenario<M> {
         &self.config
     }
 
-    pub fn get<T: Value>(&self, input: Input<T>) -> Result<&T> {
-        self.inputs.get(input)
+    pub fn get<T: Value>(&self, param: Param<T>) -> Result<&T> {
+        self.params.get(param)
     }
 
-    /// An absent version denotes a missing input. A present `Option::None`
+    /// An absent version denotes a missing param. A present `Option::None`
     /// has a version, like any other committed value.
-    pub fn input_version<T: Value>(&self, input: Input<T>) -> Result<Option<ValueVersionId>> {
-        Ok(self.inputs.input_revision(input)?.map(ValueVersionId))
+    pub fn param_version<T: Value>(&self, param: Param<T>) -> Result<Option<ValueVersionId>> {
+        Ok(self.params.param_revision(param)?.map(ValueVersionId))
     }
 
     pub fn pending_validations(&self) -> &[String] {
-        self.inputs.pending_validations()
+        self.params.pending_validations()
     }
 
-    /// Require every committed input and every validation rule to be resolved.
+    /// Require every committed param and every validation rule to be resolved.
     pub fn check_complete(&self) -> Result<()> {
         let missing: Vec<_> = self
             .graph
             .description()
             .nodes
             .iter()
-            .filter(|(id, node)| node.input.is_some() && !self.inputs.values().contains_key(*id))
+            .filter(|(id, node)| node.param.is_some() && !self.params.values().contains_key(*id))
             .map(|(id, _)| id.clone())
             .collect();
         let pending = self.pending_validations();
@@ -205,10 +205,6 @@ impl<M: ModelDefinition> Scenario<M> {
         self.structure_change.as_deref()
     }
 
-    pub fn external_artifacts(&self) -> &BTreeMap<NodeId, ExternalArtifact> {
-        &self.external_artifacts
-    }
-
     /// Implementation compatibility reported at the last restore boundary.
     pub fn restored_implementation(&self) -> Option<BuildCompatibility> {
         self.restored_implementation
@@ -222,11 +218,11 @@ impl<M: ModelDefinition> Scenario<M> {
         self.graph.refresh(&previous.graph, node)
     }
 
-    pub fn refresh_input<T: Value>(&self, previous: &Self, input: Input<T>) -> Result<Input<T>> {
+    pub fn refresh_param<T: Value>(&self, previous: &Self, param: Param<T>) -> Result<Param<T>> {
         if self.lineage() != previous.lineage() {
             return Err(query("handle refresh requires a common model lineage"));
         }
-        self.graph.refresh_input(&previous.graph, input)
+        self.graph.refresh_param(&previous.graph, param)
     }
 
     pub fn readiness(&self, targets: Targets) -> Result<Readiness> {
@@ -243,7 +239,7 @@ impl<M: ModelDefinition> Scenario<M> {
             }
             let node = &self.graph.description().nodes[&id];
             let compiled = self.graph.compiled(&id);
-            if node.input.is_some() && !self.inputs.values().contains_key(&id) {
+            if node.param.is_some() && !self.params.values().contains_key(&id) {
                 if required {
                     readiness.missing.insert(id);
                 } else {
@@ -261,10 +257,10 @@ impl<M: ModelDefinition> Scenario<M> {
                     .expect("conditional has a selector");
                 stack.push((selector.clone(), required));
                 let source = self
-                    .inputs
+                    .params
                     .values()
                     .get(selector)
-                    .map(|input| &input.value)
+                    .map(|param| &param.value)
                     .or_else(|| {
                         self.graph
                             .compiled(selector)
@@ -298,38 +294,38 @@ impl<M: ModelDefinition> Scenario<M> {
         let old_nodes = &self.graph.description().nodes;
         let new_nodes = &candidate.graph.description().nodes;
         let ids: BTreeSet<_> = old_nodes.keys().chain(new_nodes.keys()).collect();
-        let mut inputs = BTreeMap::new();
+        let mut params = BTreeMap::new();
         for id in ids {
-            let old = old_nodes.get(id).filter(|node| node.input.is_some());
-            let new = new_nodes.get(id).filter(|node| node.input.is_some());
+            let old = old_nodes.get(id).filter(|node| node.param.is_some());
+            let new = new_nodes.get(id).filter(|node| node.param.is_some());
             let baseline = self
-                .inputs
+                .params
                 .values()
                 .get(id)
-                .map(|input| ValueVersionId(input.revision));
+                .map(|param| ValueVersionId(param.revision));
             let next = candidate
-                .inputs
+                .params
                 .values()
                 .get(id)
-                .map(|input| ValueVersionId(input.revision));
+                .map(|param| ValueVersionId(param.revision));
             let difference = match (old, new) {
                 (Some(_), Some(_)) if !candidate.graph.compatible_node(&self.graph, id) => {
-                    InputDifference::Incompatible
+                    ParamDifference::Incompatible
                 }
-                (Some(_), Some(_)) if baseline != next => InputDifference::Changed {
+                (Some(_), Some(_)) if baseline != next => ParamDifference::Changed {
                     baseline,
                     candidate: next,
                 },
-                (Some(_), None) => InputDifference::Removed(baseline),
-                (None, Some(_)) => InputDifference::Added(next),
+                (Some(_), None) => ParamDifference::Removed(baseline),
+                (None, Some(_)) => ParamDifference::Added(next),
                 _ => continue,
             };
-            inputs.insert(id.clone(), difference);
+            params.insert(id.clone(), difference);
         }
         Ok(ScenarioComparison {
             configuration_changed: self.config() != candidate.config(),
             topology_changed: self.graph.revision() != candidate.graph.revision(),
-            inputs,
+            params,
         })
     }
 }
@@ -337,6 +333,7 @@ impl<M: ModelDefinition> Scenario<M> {
 /// Staged edits to a candidate scenario.
 pub struct Transaction<M: ModelDefinition> {
     candidate: Scenario<M>,
+    invalidated: BTreeSet<NodeId>,
 }
 
 impl<M: ModelDefinition> Transaction<M> {
@@ -344,48 +341,45 @@ impl<M: ModelDefinition> Transaction<M> {
         self.candidate.model()
     }
 
-    pub fn get<T: Value>(&self, input: Input<T>) -> Result<&T> {
-        self.candidate.get(input)
+    pub fn get<T: Value>(&self, param: Param<T>) -> Result<&T> {
+        self.candidate.get(param)
     }
 
-    pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
-        self.stage(input, InputEdit::Set(value))
+    pub fn set<T: Value>(&mut self, param: Param<T>, value: T) -> Result<()> {
+        self.stage(param, ParamEdit::Set(value))
     }
 
-    pub fn clear<T: Value>(&mut self, input: Input<T>) -> Result<()> {
-        self.stage(input, InputEdit::Clear)
+    pub fn clear<T: Value>(&mut self, param: Param<T>) -> Result<()> {
+        self.stage(param, ParamEdit::Clear)
     }
 
-    pub fn reset<T: Value>(&mut self, input: Input<T>) -> Result<()> {
-        self.stage(input, InputEdit::Reset)
+    pub fn reset<T: Value>(&mut self, param: Param<T>) -> Result<()> {
+        self.stage(param, ParamEdit::Reset)
     }
 
-    /// Stage a value produced by a caller's import or verification workflow.
-    pub fn set_from_artifact<T: Value>(
-        &mut self,
-        input: Input<T>,
-        value: T,
-        source: ExternalArtifact,
-    ) -> Result<()> {
-        source.check_identity()?;
-        let revision = self.candidate.inputs.revision();
-        let id = self
-            .candidate
-            .inputs
-            .stage(input, InputEdit::Import(value), revision)?;
-        Arc::make_mut(&mut self.candidate.external_artifacts).insert(id, source);
+    /// Request a fresh result for this computed node when it is next demanded.
+    pub fn invalidate<T: Value>(&mut self, node: impl Into<Node<T>>) -> Result<()> {
+        let id = self.candidate.graph.node_id(node)?.clone();
+        self.invalidate_id(&id)
+    }
+
+    /// Invalidate a canonical computed node by its identity in the candidate graph.
+    pub fn invalidate_id(&mut self, id: &NodeId) -> Result<()> {
+        if !self.invalidated.contains(id) {
+            self.candidate.params.invalidate(id)?;
+            self.invalidated.insert(id.clone());
+        }
         Ok(())
     }
 
-    fn stage<T: Value>(&mut self, input: Input<T>, edit: InputEdit<T>) -> Result<()> {
-        let revision = self.candidate.inputs.revision();
-        let id = self.candidate.inputs.stage(input, edit, revision)?;
-        Arc::make_mut(&mut self.candidate.external_artifacts).remove(&id);
+    fn stage<T: Value>(&mut self, param: Param<T>, edit: ParamEdit<T>) -> Result<()> {
+        let revision = self.candidate.params.revision();
+        self.candidate.params.stage(param, edit, revision)?;
         Ok(())
     }
 
     fn commit(mut self) -> Result<Scenario<M>> {
-        self.candidate.inputs.validate(&self.candidate.graph)?;
+        self.candidate.params.validate(&self.candidate.graph)?;
         Ok(self.candidate)
     }
 }
@@ -511,6 +505,7 @@ impl RuntimeCache {
 #[derive(Clone)]
 pub struct Engine {
     cache: Arc<Mutex<RuntimeCache>>,
+    context: ExecutionContext,
 }
 
 impl Default for Engine {
@@ -524,12 +519,27 @@ impl Engine {
         Self::default()
     }
 
+    /// Supply typed application resources for model compilation and restore.
+    pub fn with_context(context: ExecutionContext) -> Self {
+        Self::with_context_and_cache_capacity(context, 16_384)
+    }
+
     /// Limit cached successful results across all lineages. Zero disables
     /// reuse across requests. Executions retain their own references.
     pub fn with_cache_capacity(entries: usize) -> Self {
+        Self::with_context_and_cache_capacity(ExecutionContext::new(), entries)
+    }
+
+    /// Supply construction resources and limit cache entries across lineages.
+    pub fn with_context_and_cache_capacity(context: ExecutionContext, entries: usize) -> Self {
         Self {
             cache: Arc::new(Mutex::new(RuntimeCache::new(entries))),
+            context,
         }
+    }
+
+    fn compile<M: ModelDefinition>(&self, config: M::Config) -> Result<(Graph, M)> {
+        Graph::build_with_context(self.context.clone(), |builder| M::build(builder, config))
     }
 
     pub fn cached_entry_count(&self) -> Result<usize> {
@@ -543,19 +553,18 @@ impl Engine {
     where
         M::Config: Clone + Send + Sync + 'static,
     {
-        let (graph, model) = Graph::build(|builder| M::build(builder, config.clone()))?;
-        let inputs = InputState::with_defaults(&graph)?;
+        let (graph, model) = self.compile::<M>(config.clone())?;
+        let params = ParamState::with_defaults(&graph)?;
         Ok(Scenario {
             graph,
             model: Arc::new(model),
             config: Arc::new(config),
-            inputs,
+            params,
             retired: Arc::default(),
             structure_change: None,
             migrations: Arc::default(),
             module_migrations: Arc::default(),
             identity_migrations: Arc::default(),
-            external_artifacts: Arc::default(),
             restored_implementation: None,
         })
     }
@@ -567,16 +576,17 @@ impl Engine {
     ) -> Result<Scenario<M>> {
         let mut tx = Transaction {
             candidate: base.clone(),
+            invalidated: BTreeSet::new(),
         };
         tx.candidate
-            .inputs
+            .params
             .set_revision(crate::identity::occurrence());
         edit(&mut tx)?;
         tx.commit()
     }
 
     /// Compile a candidate topology and stage edits using its new typed handles.
-    /// Compatible surviving inputs retain their committed state.
+    /// Compatible surviving params retain their committed state.
     pub fn reconfigure<M: ModelDefinition>(
         &self,
         base: &Scenario<M>,
@@ -602,69 +612,41 @@ impl Engine {
     {
         let mut config = base.config().clone();
         configure(&mut config)?;
-        let (graph, model) = Graph::build(|builder| M::build(builder, config.clone()))?;
+        let (graph, model) = self.compile::<M>(config.clone())?;
         let model = Arc::new(model);
         let config = Arc::new(config);
-        let mut external_artifacts = Arc::default();
         let plan = reconcile::prepare(
             base.graph(),
-            &base.inputs,
+            &base.params,
             &graph,
             (*base.retired).clone(),
             migrate,
-            |inputs| {
+            |params| {
                 let mut tx = Transaction {
+                    invalidated: BTreeSet::new(),
                     candidate: Scenario {
                         graph: graph.clone(),
                         model: model.clone(),
                         config: config.clone(),
-                        inputs: inputs.clone(),
+                        params: params.clone(),
                         retired: base.retired.clone(),
                         structure_change: None,
                         migrations: base.migrations.clone(),
                         module_migrations: base.module_migrations.clone(),
                         identity_migrations: base.identity_migrations.clone(),
                         restored_implementation: base.restored_implementation,
-                        external_artifacts: Arc::new(
-                            base.external_artifacts
-                                .iter()
-                                .filter(|(id, _)| {
-                                    inputs
-                                        .values()
-                                        .get(*id)
-                                        .zip(base.inputs.values().get(*id))
-                                        .is_some_and(|(next, prior)| {
-                                            next.revision == prior.revision
-                                        })
-                                })
-                                .map(|(id, artifact)| (id.clone(), artifact.clone()))
-                                .collect(),
-                        ),
                     },
                 };
                 initialize(&mut tx)?;
-                *inputs = tx.candidate.inputs;
-                external_artifacts = tx.candidate.external_artifacts;
+                *params = tx.candidate.params;
                 Ok(())
             },
         )?;
-        for (old, new) in &plan.change.remapped_inputs {
-            if let Some(artifact) = base.external_artifacts.get(old)
-                && base
-                    .inputs
-                    .values()
-                    .get(old)
-                    .zip(plan.scenario.values().get(new))
-                    .is_some_and(|(prior, next)| prior.revision == next.revision)
-            {
-                Arc::make_mut(&mut external_artifacts).insert(new.clone(), artifact.clone());
-            }
-        }
         let mut identity_migrations = base.identity_migrations.to_vec();
         let identities = IdentityMigration {
-            inputs: plan
+            params: plan
                 .change
-                .remapped_inputs
+                .remapped_params
                 .iter()
                 .map(|(old, new)| (old.clone(), BTreeSet::from([new.clone()])))
                 .collect(),
@@ -679,13 +661,12 @@ impl Engine {
             graph,
             model,
             config,
-            inputs: plan.scenario,
+            params: plan.scenario,
             retired: Arc::new(plan.retired),
             structure_change: Some(Arc::new(plan.change)),
             migrations: base.migrations.clone(),
             module_migrations: base.module_migrations.clone(),
             identity_migrations: identity_migrations.into(),
-            external_artifacts,
             restored_implementation: base.restored_implementation,
         })
     }
@@ -735,18 +716,18 @@ impl Engine {
         )
     }
 
-    /// Evaluate historical session inputs on a compatible graph with a fresh
+    /// Evaluate historical session params on a compatible graph with a fresh
     /// cache. Typed scenarios use `evaluate` and `run_all` instead.
-    pub fn evaluate_inputs(
+    pub fn evaluate_params(
         &self,
         graph: &Graph,
-        inputs: &InputState,
+        params: &ParamState,
         request: RunRequest,
         settings: ExecutionSettings,
     ) -> Result<Execution> {
-        let inputs = inputs.clone().restore(graph)?;
+        let params = params.clone().restore(graph)?;
         Ok(
-            Prepared::new(graph.clone(), inputs, request, settings, None)?
+            Prepared::new(graph.clone(), params, request, settings, None)?
                 .execute()
                 .0,
         )
@@ -775,12 +756,11 @@ impl Engine {
         let cache = self.capture_cache(scenario.lineage())?;
         let mut prepared = Prepared::new(
             scenario.graph.clone(),
-            scenario.inputs.clone(),
+            scenario.params.clone(),
             request,
             settings,
             cache,
         )?;
-        prepared.external_artifacts = scenario.external_artifacts.clone();
         prepared.migrations = scenario.migrations.clone();
         prepared.module_migrations = scenario.module_migrations.clone();
         prepared.identity_migrations = scenario.identity_migrations.clone();

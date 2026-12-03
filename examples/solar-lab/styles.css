@@ -366,7 +366,7 @@ select {
 .node-reading { display: flex; align-items: center; gap: 5px; }
 .node-value { color: var(--muted); font: 600 .72rem/1.2 var(--mono); }
 .dot { --status: var(--quiet); width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--status); }
-.dot-input { background: none; border: 1px solid var(--quiet); }
+.dot-param { background: none; border: 1px solid var(--quiet); }
 .dot-evaluated { --status: var(--green); }
 .dot-reused { --status: var(--violet); }
 .dot-failed, .dot-blocked { --status: var(--red); }

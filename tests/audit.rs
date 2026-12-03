@@ -1,8 +1,8 @@
 use graphwright::{
-    Engine, Graph, InputState, LiveHistory, Result,
+    Engine, Graph, LiveHistory, ParamState, Result,
     audit::Status,
     engine::{ExecutionSettings, Outcome, RunRequest, Snapshot},
-    graph::InputOptions,
+    graph::ParamOptions,
     module,
     persistence::{read_json, write_json},
     value::ValueComparison,
@@ -39,7 +39,7 @@ fn identity(value: &u32) -> u32 {
 
 module! {
     Solver() {
-        pub input iterations: u32 = 12;
+        pub param iterations: u32 = 12;
         pub try node solution: u32 = solve(iterations);
         pub node total: u32 = identity(solution);
         pub node independent: u32 = identity(iterations);
@@ -117,7 +117,7 @@ fn value(amount: &f64) -> Measurement {
 
 module! {
     Reading() {
-        pub input amount: f64 = 10.0;
+        pub param amount: f64 = 10.0;
 
         pub node measurement: Measurement = value(amount);
 
@@ -152,7 +152,7 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
         });
         Reading::build(g)
     })?;
-    let mut scenario = InputState::with_defaults(&graph)?;
+    let mut scenario = ParamState::with_defaults(&graph)?;
     let baseline = run_all(&graph, &scenario)?;
     scenario.set(model.amount, 10.05)?;
     let candidate = run_all(&graph, &scenario)?;
@@ -189,7 +189,7 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
         g.register::<Measurement>("measurement@1")?;
         Reading::build(g)
     })?;
-    let run = run_all(&serde_only, &InputState::with_defaults(&serde_only)?)?;
+    let run = run_all(&serde_only, &ParamState::with_defaults(&serde_only)?)?;
     assert_eq!(run.get(serde_only_model.measurement)?.amount, 10.0);
     assert_eq!(run.compare(&run)?.nodes[id].status, Status::Unavailable);
     assert_eq!(
@@ -229,8 +229,8 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
 
 module! {
     NestedGroup(config number: u32) {
-        pub input input: u32 = number;
-        pub node result: u32 = identity(input);
+        pub param param: u32 = number;
+        pub node result: u32 = identity(param);
     }
 }
 
@@ -274,16 +274,16 @@ fn nested_hierarchy_is_used_for_inspection_impact_and_cli() -> Result<()> {
             ],
         )
     })?;
-    let scenario = InputState::with_defaults(&graph)?;
+    let scenario = ParamState::with_defaults(&graph)?;
     let run = run_all(&graph, &scenario)?;
     let north = model.companies.get("north")?;
     assert_eq!(
         north.groups.iter().map(|(key, _)| key).collect::<Vec<_>>(),
         ["active", "retired"]
     );
-    let input = graph.node_id(north.groups.get("active")?.input)?;
+    let param = graph.node_id(north.groups.get("active")?.param)?;
     assert_eq!(*run.get(model.output.total)?, 23);
-    let impact = graph.description().impact(input)?;
+    let impact = graph.description().impact(param)?;
     assert_eq!(impact.len(), 3);
     assert!(impact.contains(graph.node_id(model.output.total)?));
 
@@ -299,7 +299,7 @@ fn nested_hierarchy_is_used_for_inspection_impact_and_cli() -> Result<()> {
     let saved = directory.0.join("baseline.json");
     write_json(run.snapshot(), std::fs::File::create(&saved)?)?;
     let mut edited = scenario;
-    edited.set(north.groups.get("active")?.input, 30)?;
+    edited.set(north.groups.get("active")?.param, 30)?;
     let candidate = directory.0.join("candidate.json");
     write_json(
         run_all(&graph, &edited)?.snapshot(),
@@ -322,12 +322,12 @@ fn nested_hierarchy_is_used_for_inspection_impact_and_cli() -> Result<()> {
     let stdout = cli(&["inspect", saved, "output.total"])?;
     let inspected: serde_json::Value = read_json(stdout.as_slice())?;
     assert_eq!(inspected["execution"]["value"], 23);
-    let stdout = cli(&["impact", saved, "companies.north.groups.active.input"])?;
+    let stdout = cli(&["impact", saved, "companies.north.groups.active.param"])?;
     let impacted: Vec<String> = read_json(stdout.as_slice())?;
     assert!(impacted.contains(&"output.total".into()));
     let stdout = cli(&["diff", saved, candidate, "--module", "companies.north"])?;
     let report: graphwright::audit::Report = read_json(stdout.as_slice())?;
-    assert_eq!(report.first_divergences(), &[input.clone()].into());
+    assert_eq!(report.first_divergences(), &[param.clone()].into());
     let stdout = cli(&[
         "graph",
         saved,
@@ -343,22 +343,22 @@ fn nested_hierarchy_is_used_for_inspection_impact_and_cli() -> Result<()> {
 }
 
 #[test]
-fn wide_integer_inputs_round_trip_without_float_rounding() -> Result<()> {
-    let (graph, input) = Graph::build(|g| {
+fn wide_integer_params_round_trip_without_float_rounding() -> Result<()> {
+    let (graph, param) = Graph::build(|g| {
         let root = g.root("check", "Check", "check@1")?;
-        g.input(
+        g.param(
             &root,
             "amount",
             "amount",
             Some(0_u128),
-            InputOptions::default(),
+            ParamOptions::default(),
         )
     })?;
-    let mut scenario = InputState::with_defaults(&graph)?;
-    scenario.set(input, 9_007_199_254_740_993)?;
-    let saved: InputState = serde_json::from_slice(&serde_json::to_vec(&scenario)?)?;
+    let mut scenario = ParamState::with_defaults(&graph)?;
+    scenario.set(param, 9_007_199_254_740_993)?;
+    let saved: ParamState = serde_json::from_slice(&serde_json::to_vec(&scenario)?)?;
     let restored = saved.restore(&graph)?;
-    assert_eq!(*restored.get(input)?, 9_007_199_254_740_993);
+    assert_eq!(*restored.get(param)?, 9_007_199_254_740_993);
     Ok(())
 }
 
@@ -372,7 +372,7 @@ fn thrice(amount: &u32) -> u32 {
 
 module! {
     OldProjection @ "projection"() {
-        pub input amount: u32 = 2;
+        pub param amount: u32 = 2;
         node intermediate: u32 = twice(amount);
         pub node total: u32 = identity(intermediate);
     }
@@ -380,7 +380,7 @@ module! {
 
 module! {
     NewProjection @ "projection"() {
-        pub input amount: u32 = 200;
+        pub param amount: u32 = 200;
         node adjusted @ "intermediate": u32 = thrice(amount);
         pub node total: u32 = identity(adjusted);
     }
@@ -396,15 +396,15 @@ fn saved_scenarios_and_private_intermediates_align_across_model_releases() -> Re
         builder.build_version("projection@2");
         NewProjection::build(builder)
     })?;
-    let mut baseline_scenario = InputState::with_defaults(&old)?;
+    let mut baseline_scenario = ParamState::with_defaults(&old)?;
     baseline_scenario.set(original.amount, 10)?;
-    let saved: graphwright::InputState =
+    let saved: graphwright::ParamState =
         serde_json::from_slice(&serde_json::to_vec(&baseline_scenario)?)?;
     let migrated = saved.migrate_saved(&new)?;
 
     assert_ne!(
-        migrated.input_revision(updated.amount)?,
-        baseline_scenario.input_revision(original.amount)?
+        migrated.param_revision(updated.amount)?,
+        baseline_scenario.param_revision(original.amount)?
     );
     let baseline = run_all(&old, &baseline_scenario)?;
     let candidate = run_all(&new, &migrated)?;
@@ -423,6 +423,6 @@ fn saved_scenarios_and_private_intermediates_align_across_model_releases() -> Re
     Ok(())
 }
 
-fn run_all(graph: &Graph, inputs: &InputState) -> Result<graphwright::Execution> {
-    Engine::new().evaluate_inputs(graph, inputs, RunRequest::All, ExecutionSettings::default())
+fn run_all(graph: &Graph, params: &ParamState) -> Result<graphwright::Execution> {
+    Engine::new().evaluate_params(graph, params, RunRequest::All, ExecutionSettings::default())
 }

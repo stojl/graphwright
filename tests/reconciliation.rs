@@ -1,8 +1,8 @@
 use graphwright::{
-    Engine, Error, Graph, InputState, LiveHistory, Result,
+    Engine, Error, Graph, LiveHistory, ParamState, Result,
     audit::Status,
     engine::{Change, EditContext, EventKind, ExecutionSettings, Outcome, RunRequest},
-    graph::{CollectionKey, GraphBuilder, InputOptions, NodeOptions},
+    graph::{CollectionKey, GraphBuilder, NodeOptions, ParamOptions},
     module,
     persistence::{Checkpoint, read_json, write_json},
 };
@@ -54,7 +54,7 @@ fn spec(key: &str, people: f64) -> Spec {
 
 module! {
     Group(allocation_fraction: f64, shared_rate: f64, config initial: f64) {
-        pub input people: f64 = initial;
+        pub param people: f64 = initial;
         node population: f64 = doubled(people);
         pub node demand: f64 = demand(population, shared_rate);
         pub node allocation: f64 = demand(demand, allocation_fraction);
@@ -70,8 +70,8 @@ module! {
             pub node total: f64 = total(groups[*].allocation);
             pub node ordered: String = ordered(keyed(groups[*].demand));
         }
-        pub input capacity: f64 = 20.0;
-        input rate: f64 = 1.0;
+        pub param capacity: f64 = 20.0;
+        param rate: f64 = 1.0;
         node shared_rate: f64 = doubled(rate);
         node total_demand: f64 = total(groups[*].demand);
         node allocation_fraction: f64 = fraction(total_demand, capacity);
@@ -101,7 +101,7 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
         tx.set(a.people, 10.0)
     })?;
     let base = engine.view();
-    let people_revision = base.scenario.input_revision(a.people)?;
+    let people_revision = base.scenario.param_revision(a.people)?;
     let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
     assert_eq!(*baseline.execution.get(v1.model.outputs.total)?, 20.0);
     assert_eq!(
@@ -129,7 +129,7 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
     };
     assert_eq!(structure.modules.added.len(), 2);
     assert!(structure.nodes.retained.contains(&a_people));
-    assert_eq!(structure.inputs.len(), 2);
+    assert_eq!(structure.params.len(), 2);
 
     let v2 = engine.view();
     assert_eq!(v2.structure, add.structure);
@@ -139,9 +139,9 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
     assert_eq!(*v2.scenario.get(a2.people)?, 10.0);
     assert_eq!(*v2.scenario.get(b2.people)?, 20.0);
     assert_eq!(*v2.scenario.get(v2.model.groups.get("c")?.people)?, 30.0);
-    assert_eq!(v2.scenario.input_revision(a2.people)?, people_revision);
+    assert_eq!(v2.scenario.param_revision(a2.people)?, people_revision);
     assert!(v2.scenario.get(a.people).is_err());
-    let refreshed = v2.graph.refresh_input(&v1.graph, a.people)?;
+    let refreshed = v2.graph.refresh_param(&v1.graph, a.people)?;
     assert_eq!(v2.graph.node_id(refreshed)?, &a_people);
 
     let added = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
@@ -166,7 +166,7 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
     assert!(
         added
             .execution
-            .compare(&Engine::new().evaluate_inputs(
+            .compare(&Engine::new().evaluate_params(
                 &v2.graph,
                 &v2.scenario,
                 RunRequest::All,
@@ -248,7 +248,7 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
     assert_ne!(
         restored
             .scenario
-            .input_revision(restored.model.groups.get("a")?.people)?,
+            .param_revision(restored.model.groups.get("a")?.people)?,
         people_revision
     );
     assert!(
@@ -299,7 +299,7 @@ module! {
 }
 
 #[test]
-fn invalid_topology_and_input_batches_roll_back() -> Result<()> {
+fn invalid_topology_and_param_batches_roll_back() -> Result<()> {
     let engine = LiveHistory::configured(vec![spec("a", 5.0)], |g, config| {
         CheckedAllocation::build(g, Vec::clone(config))
     })?;
@@ -430,15 +430,15 @@ struct Kernel {
 }
 
 type KernelModel = (
-    graphwright::Input<f64>,
+    graphwright::Param<f64>,
     graphwright::Node<f64>,
     graphwright::Node<f64>,
 );
 
 fn kernel(g: &mut GraphBuilder, config: &Kernel) -> Result<KernelModel> {
     let root = g.root("kernel", "kernel", "kernel@1")?;
-    let a = g.input(&root, "a", "a", Some(3.0_f64), InputOptions::default())?;
-    let b = g.input(&root, "b", "b", Some(8.0_f64), InputOptions::default())?;
+    let a = g.param(&root, "a", "a", Some(3.0_f64), ParamOptions::default())?;
+    let b = g.param(&root, "b", "b", Some(8.0_f64), ParamOptions::default())?;
     if config.require_ordered_bounds {
         g.validate_candidate(&root, "ordered-bounds", (a, b), |low: &f64, high: &f64| {
             (low <= high).then_some(()).ok_or("low exceeds high")
@@ -512,7 +512,7 @@ fn operation_version_edge_and_configuration_invalidate_the_same_node_id() -> Res
         },
         |migration| {
             let id = migration.previous_graph().node_id(previous.model.0)?;
-            migration.set(migration.candidate().rebind_input(id)?, 8.0)
+            migration.set(migration.candidate().rebind_param(id)?, 8.0)
         },
     )?;
     let migrated = engine.view();
@@ -521,41 +521,41 @@ fn operation_version_edge_and_configuration_invalidate_the_same_node_id() -> Res
 }
 
 #[test]
-fn compatible_scenario_persistence_keeps_missing_inputs_and_checks_schema() -> Result<()> {
+fn compatible_scenario_persistence_keeps_missing_params_and_checks_schema() -> Result<()> {
     let (old, value) = Graph::build(|g| {
         let root = g.root("model", "model", "model@1")?;
-        g.input::<f64>(&root, "value", "value", None, InputOptions::default())
+        g.param::<f64>(&root, "value", "value", None, ParamOptions::default())
     })?;
     assert!(
-        InputState::with_defaults(&old)?
-            .input_revision(value)?
+        ParamState::with_defaults(&old)?
+            .param_revision(value)?
             .is_none()
     );
-    let bytes = serde_json::to_vec(&InputState::with_defaults(&old)?)?;
+    let bytes = serde_json::to_vec(&ParamState::with_defaults(&old)?)?;
 
     let (new, value) = Graph::build(|g| {
         let root = g.root("model", "model", "model@2")?;
-        g.input(
+        g.param(
             &root,
             "value",
             "value",
             Some(1.0_f64),
-            InputOptions::default(),
+            ParamOptions::default(),
         )
     })?;
-    let saved: InputState = serde_json::from_slice(&bytes)?;
+    let saved: ParamState = serde_json::from_slice(&bytes)?;
     assert!(saved.clone().restore(&new).is_err());
     let migrated = saved.clone().migrate_saved(&new)?;
     assert!(migrated.get(value).is_err());
 
     let (incompatible, _) = Graph::build(|g| {
         let root = g.root("model", "model", "model@2")?;
-        g.input(
+        g.param(
             &root,
             "value",
             "value",
             Some(1_u32),
-            InputOptions::default(),
+            ParamOptions::default(),
         )
     })?;
     assert!(saved.migrate_saved(&incompatible).is_err());
@@ -575,15 +575,15 @@ fn doubled_amount(amount: &u32) -> u32 {
 module! {
     Captioned(config text: (String, String)) {
         #[graph(label = &text.0, description = &text.1)]
-        pub input amount: u32 = 3;
-        input limit: u32 = 8;
+        pub param amount: u32 = 3;
+        param limit: u32 = 8;
         validate bounds = bounded_amount(amount, limit);
         pub node total: u32 = doubled_amount(amount);
     }
 }
 
 #[test]
-fn input_annotations_change_inspection_without_changing_model_contracts() -> Result<()> {
+fn param_annotations_change_inspection_without_changing_model_contracts() -> Result<()> {
     let engine = Engine::new();
     let captions = || ("Original".into(), "Original description".into());
     let renamed = || ("Revised".into(), "Revised description".into());
@@ -602,19 +602,19 @@ fn input_annotations_change_inspection_without_changing_model_contracts() -> Res
     assert_eq!(candidate.graph().node_id(candidate.model().amount)?, id);
     assert_eq!(candidate.graph().revision(), original.graph().revision());
     assert_eq!(
-        candidate.input_version(candidate.model().amount)?,
-        original.input_version(original.model().amount)?
+        candidate.param_version(candidate.model().amount)?,
+        original.param_version(original.model().amount)?
     );
     assert!(!original.compare(&candidate)?.topology_changed);
     let change = candidate.structure_change().unwrap();
     assert!(change.metadata_only.contains(id));
     assert!(change.schema_changed.is_empty());
-    let input = candidate.graph().description().nodes[id]
-        .input
+    let param = candidate.graph().description().nodes[id]
+        .param
         .as_ref()
         .unwrap();
-    assert_eq!(input.label, "Revised");
-    assert_eq!(input.description, "Revised description");
+    assert_eq!(param.label, "Revised");
+    assert_eq!(param.description, "Revised description");
     assert!(matches!(
         engine.edit(&candidate, |tx| tx.set(tx.model().amount, 9)),
         Err(Error::Validation(_))

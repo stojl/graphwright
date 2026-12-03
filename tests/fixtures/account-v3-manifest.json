@@ -1,10 +1,10 @@
 {
-  "format_version": 1,
+  "format_version": 2,
   "model_definition": "account",
   "model_schema_version": 3,
   "configuration_schema": "configuration@1",
   "topology": {
-    "revision": "8d108caac8899d160a9c701bea4b3eb814f5c8e7a6d7e61f41d1739d55b6c92c",
+    "revision": "e7cf4bd5e70ef934236422016a2668806a5bb15ac4b9fded7430894095b32e6c",
     "build": "accounts@3",
     "root": "/m7:account",
     "modules": {
@@ -19,13 +19,13 @@
             "Computation": "/m7:account/n3:net"
           },
           "principal": {
-            "Input": "/m7:account/n7:balance"
+            "Param": "/m7:account/n7:balance"
           },
           "tax": {
-            "Input": "/m7:account/n3:tax"
+            "Param": "/m7:account/n3:tax"
           },
           "unused": {
-            "Input": "/m7:account/n6:unused"
+            "Param": "/m7:account/n6:unused"
           }
         },
         "members": null
@@ -43,7 +43,7 @@
         "callable": "<v4_persistence::Account as graphwright::engine::snapshots::ModelDefinition>::build::{{closure}}",
         "public": true,
         "output": false,
-        "input": null,
+        "param": null,
         "constant": false,
         "dependencies": [
           "/m7:account/n3:tax",
@@ -68,11 +68,11 @@
         "module": "/m7:account",
         "schema": "i64@1",
         "rust_type": "i64",
-        "implementation": "input@1",
+        "implementation": "param@1",
         "callable": null,
         "public": true,
         "output": false,
-        "input": {
+        "param": {
           "label": "tax",
           "description": "",
           "has_default": true,
@@ -92,11 +92,11 @@
         "module": "/m7:account",
         "schema": "i64@1",
         "rust_type": "i64",
-        "implementation": "input@1",
+        "implementation": "param@1",
         "callable": null,
         "public": true,
         "output": false,
-        "input": {
+        "param": {
           "label": "unused",
           "description": "",
           "has_default": false
@@ -115,11 +115,11 @@
         "module": "/m7:account",
         "schema": "i64@1",
         "rust_type": "i64",
-        "implementation": "input@1",
+        "implementation": "param@1",
         "callable": null,
         "public": true,
         "output": false,
-        "input": {
+        "param": {
           "label": "principal",
           "description": "",
           "has_default": true,
