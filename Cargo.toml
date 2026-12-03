@@ -21,3 +21,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 tiny_http = "0.12"
+
+[[bench]]
+name = "portfolio"
+harness = false

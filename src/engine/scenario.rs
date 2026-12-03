@@ -1,5 +1,6 @@
+use crate::identity::occurrence;
 use crate::{
-    Graph, Input, NodeId, Result, Value,
+    Error, Graph, Input, NodeId, Result, Value,
     graph::{GraphRevision, validate_input},
     query, state,
     value::{Erased, downcast},
@@ -38,6 +39,12 @@ pub(crate) struct InputValue {
     pub revision: Uuid,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationViolation {
+    pub path: String,
+    pub message: String,
+}
+
 #[derive(Clone)]
 enum Data {
     Attached {
@@ -47,26 +54,33 @@ enum Data {
     Detached(StoredScenario),
 }
 
-/// Authoritative writable values for an immutable graph. A deserialized scenario
-/// can be run on a matching graph or attached with [Graph::restore_scenario].
+/// Input values and historical state for a live session.
+/// For independent, immutable branches use [super::Scenario].
 #[derive(Clone)]
-pub struct Scenario {
+pub struct InputState {
     data: Data,
     revision: Uuid,
+    pending_validations: Arc<[String]>,
 }
 
-impl std::fmt::Debug for Scenario {
+impl std::fmt::Debug for InputState {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.debug_struct("Scenario")
+        out.debug_struct("InputState")
             .field("graph", self.graph_revision())
             .field("revision", &self.revision)
             .finish_non_exhaustive()
     }
 }
 
-impl Scenario {
+impl InputState {
+    pub fn with_defaults(graph: &Graph) -> Result<Self> {
+        let mut inputs = Self::new(graph.clone());
+        inputs.validate(graph)?;
+        Ok(inputs)
+    }
+
     pub(crate) fn new(graph: Graph) -> Self {
-        let revision = Uuid::new_v4();
+        let revision = occurrence();
         let values = graph
             .description()
             .nodes
@@ -77,7 +91,7 @@ impl Scenario {
                         id.clone(),
                         InputValue {
                             value: value.clone(),
-                            revision,
+                            revision: occurrence(),
                         },
                     )
                 })
@@ -97,11 +111,16 @@ impl Scenario {
                 values: Arc::new(values),
             },
             revision,
+            pending_validations: Arc::default(),
         }
     }
 
     pub fn revision(&self) -> Uuid {
         self.revision
+    }
+
+    pub(super) fn set_revision(&mut self, revision: Uuid) {
+        self.revision = revision;
     }
 
     pub fn graph_revision(&self) -> &GraphRevision {
@@ -135,12 +154,94 @@ impl Scenario {
     }
 
     pub fn set<T: Value>(&mut self, input: Input<T>, value: T) -> Result<()> {
-        self.apply(input, Some(Arc::new(value)), Uuid::new_v4())
+        self.apply(input, Some(Arc::new(value)), occurrence())
             .map(|_| ())
     }
 
     pub fn reset<T: Value>(&mut self, input: Input<T>) -> Result<()> {
-        self.apply(input, None, Uuid::new_v4()).map(|_| ())
+        self.apply(input, None, occurrence()).map(|_| ())
+    }
+
+    pub(super) fn stage<T: Value>(&mut self, input: Input<T>, edit: InputEdit<T>) -> Result<()> {
+        let Data::Attached { graph, values } = &mut self.data else {
+            return Err(state("restore the scenario before editing it"));
+        };
+        let id = graph.node_id(input)?.clone();
+        let value = match edit {
+            InputEdit::Set(value) => Some(Arc::new(value) as Erased),
+            InputEdit::Clear => None,
+            InputEdit::Reset => Some(graph.compiled(&id).default.clone().ok_or_else(|| {
+                state(format!(
+                    "no default for {}",
+                    graph.description().nodes[&id].path
+                ))
+            })?),
+        };
+        let values = Arc::make_mut(values);
+        if let Some(value) = value {
+            values.insert(
+                id,
+                InputValue {
+                    value,
+                    revision: occurrence(),
+                },
+            );
+        } else {
+            values.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&mut self, graph: &Graph) -> Result<()> {
+        let mut violations = Vec::new();
+        for (id, value) in self.values() {
+            if let Err(error) = checked_value(graph, id, &value.value) {
+                violations.push(ValidationViolation {
+                    path: graph.description().nodes[id].path.clone(),
+                    message: error.to_string(),
+                });
+            }
+        }
+        let mut pending = Vec::new();
+        for validator in graph.validations() {
+            let values: Option<Vec<_>> = validator
+                .dependencies
+                .iter()
+                .map(|id| {
+                    graph
+                        .compiled(id)
+                        .constant
+                        .as_ref()
+                        .map(|(value, _)| value)
+                        .or_else(|| self.values().get(id).map(|input| &input.value))
+                })
+                .collect();
+            if let Some(values) = values {
+                if let Err(error) = (validator.operation)(&values) {
+                    violations.push(ValidationViolation {
+                        path: validator.path.clone(),
+                        message: error.message,
+                    });
+                }
+            } else {
+                pending.push(validator.path.clone());
+            }
+        }
+        if !violations.is_empty() {
+            return Err(Error::Validation(violations));
+        }
+        self.pending_validations = pending.into();
+        Ok(())
+    }
+
+    pub(super) fn finalize(&mut self, graph: &Graph) -> Result<()> {
+        self.validate(graph)?;
+        self.revision = occurrence();
+        Ok(())
+    }
+
+    pub(super) fn pending_validations(&self) -> &[String] {
+        &self.pending_validations
     }
 
     pub(super) fn apply<T: Value>(
@@ -156,7 +257,13 @@ impl Scenario {
         let value = value.or_else(|| graph.compiled(&id).default.clone());
         if let Some(value) = value {
             checked_value(graph, &id, &value)?;
-            Arc::make_mut(values).insert(id.clone(), InputValue { value, revision });
+            Arc::make_mut(values).insert(
+                id.clone(),
+                InputValue {
+                    value,
+                    revision: occurrence(),
+                },
+            );
         } else {
             Arc::make_mut(values).remove(&id);
         }
@@ -175,9 +282,11 @@ impl Scenario {
         }
     }
 
-    pub(super) fn attach(self, graph: &Graph) -> Result<Self> {
-        match &self.data {
-            Data::Attached { graph: owner, .. } if owner.owner() == graph.owner() => Ok(self),
+    pub fn restore(self, graph: &Graph) -> Result<Self> {
+        let mut inputs = match &self.data {
+            Data::Attached { graph: owner, .. } if owner.revision_id() == graph.revision_id() => {
+                Ok(self)
+            }
             Data::Attached { .. } => Err(state("scenario belongs to another graph")),
             Data::Detached(saved) => {
                 if &saved.graph != graph.revision() {
@@ -187,7 +296,9 @@ impl Scenario {
                 }
                 decode(graph, saved)
             }
-        }
+        }?;
+        inputs.validate(graph)?;
+        Ok(inputs)
     }
 
     /// Restore a portable scenario into an explicitly chosen compatible graph.
@@ -196,7 +307,9 @@ impl Scenario {
     pub fn migrate_saved(self, graph: &Graph) -> Result<Self> {
         let saved = self.stored()?;
         if &saved.graph == graph.revision() {
-            return decode(graph, &saved);
+            let mut restored = decode(graph, &saved)?;
+            restored.validate(graph)?;
+            return Ok(restored);
         }
         let decoded = decode(graph, &saved)?;
         let mut next = Self::new(graph.clone());
@@ -205,6 +318,7 @@ impl Scenario {
             values.retain(|id, _| !saved.inputs.contains_key(id));
             values.extend(decoded.values().clone());
         }
+        next.validate(graph)?;
         Ok(next)
     }
 
@@ -253,7 +367,13 @@ impl Scenario {
     }
 }
 
-fn decode(graph: &Graph, saved: &StoredScenario) -> Result<Scenario> {
+pub(super) enum InputEdit<T> {
+    Set(T),
+    Clear,
+    Reset,
+}
+
+fn decode(graph: &Graph, saved: &StoredScenario) -> Result<InputState> {
     if saved.format != FORMAT {
         return Err(state(format!(
             "unsupported scenario format {}",
@@ -299,12 +419,12 @@ fn decode(graph: &Graph, saved: &StoredScenario) -> Result<Scenario> {
                 id.clone(),
                 InputValue {
                     value,
-                    revision: stored_value.revision,
+                    revision: occurrence(),
                 },
             );
         }
     }
-    Ok(Scenario::attached(graph.clone(), inputs, saved.revision))
+    Ok(InputState::attached(graph.clone(), inputs, saved.revision))
 }
 
 pub(crate) fn checked_value(graph: &Graph, id: &NodeId, value: &Erased) -> Result<()> {
@@ -319,7 +439,7 @@ pub(crate) fn checked_value(graph: &Graph, id: &NodeId, value: &Erased) -> Resul
     validate_input(&descriptor.path, compiled.validator.as_deref(), value)
 }
 
-impl Serialize for Scenario {
+impl Serialize for InputState {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         self.stored()
             .map_err(serde::ser::Error::custom)?
@@ -327,7 +447,7 @@ impl Serialize for Scenario {
     }
 }
 
-impl<'de> Deserialize<'de> for Scenario {
+impl<'de> Deserialize<'de> for InputState {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let saved = StoredScenario::deserialize(deserializer)?;
         if saved.format != FORMAT {
@@ -336,6 +456,7 @@ impl<'de> Deserialize<'de> for Scenario {
         Ok(Self {
             revision: saved.revision,
             data: Data::Detached(saved),
+            pending_validations: Arc::default(),
         })
     }
 }

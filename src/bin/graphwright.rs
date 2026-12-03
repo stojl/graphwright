@@ -1,5 +1,6 @@
 use graphwright::{
     Error, Result,
+    audit::Alignment,
     engine::Snapshot,
     graph::{Description, Inspection},
     persistence::{Checkpoint, read_json, write_json},
@@ -10,7 +11,7 @@ use std::{collections::BTreeSet, fs::File, io, process::ExitCode};
 const USAGE: &str = "Usage
   graphwright inspect ARTIFACT [PATH]
   graphwright impact ARTIFACT NODE_PATH
-  graphwright diff BASELINE_SNAPSHOT CANDIDATE_SNAPSHOT [--module PATH]
+  graphwright diff BASELINE_SNAPSHOT CANDIDATE_SNAPSHOT [--module PATH] [--align-stable-keys]
   graphwright graph ARTIFACT [--format dot] [--collapse MODULE_PATH]...
 
 ARTIFACT is a Graphwright topology, execution snapshot, or checkpoint JSON file.
@@ -26,7 +27,11 @@ enum Artifact {
 
 impl Artifact {
     fn load(path: &str) -> Result<Self> {
-        read_json(io::BufReader::new(File::open(path)?))
+        let artifact: Self = read_json(io::BufReader::new(File::open(path)?))?;
+        if let Some(snapshot) = artifact.snapshot() {
+            snapshot.check_format()?;
+        }
+        Ok(artifact)
     }
 
     fn topology(&self) -> Result<&Description> {
@@ -78,6 +83,9 @@ fn inspect(file: &str, path: Option<&str>) -> Result<()> {
                 Inspection::Node { id, .. } => {
                     artifact.snapshot().and_then(|run| run.records.get(*id))
                 }
+                Inspection::Port { port, .. } => artifact
+                    .snapshot()
+                    .and_then(|run| run.records.get(&port.resolved)),
                 _ => None,
             };
             output(&View {
@@ -91,7 +99,11 @@ fn inspect(file: &str, path: Option<&str>) -> Result<()> {
 fn impact(file: &str, path: &str) -> Result<()> {
     let artifact = Artifact::load(file)?;
     let graph = artifact.topology()?;
-    let id = graph.find(path).ok_or_else(|| unknown("node", path))?;
+    let id = match graph.inspect(path) {
+        Some(Inspection::Node { id, .. }) => id,
+        Some(Inspection::Port { port, .. }) => &port.resolved,
+        _ => return Err(unknown("node", path)),
+    };
     let paths: BTreeSet<_> = graph
         .impact(id)?
         .iter()
@@ -100,20 +112,31 @@ fn impact(file: &str, path: &str) -> Result<()> {
     output(&paths)
 }
 
-fn diff(baseline: &str, candidate: &str, path: Option<&str>) -> Result<()> {
+fn diff(baseline: &str, candidate: &str, mut options: &[&str]) -> Result<()> {
     let baseline: Snapshot = read_json(io::BufReader::new(File::open(baseline)?))?;
     let candidate: Snapshot = read_json(io::BufReader::new(File::open(candidate)?))?;
-    let report = match path {
-        None => baseline.compare(&candidate)?,
-        Some(path) => {
-            let id = candidate
-                .graph
-                .find_module(path)
-                .or_else(|| baseline.graph.find_module(path))
-                .ok_or_else(|| unknown("module", path))?;
-            baseline.compare_module(&candidate, id)?
+    let mut module = None;
+    let mut alignment = Alignment::Lineage;
+    while !options.is_empty() {
+        match options {
+            ["--module", path, rest @ ..] if module.is_none() => {
+                module = Some(
+                    candidate
+                        .graph
+                        .find_module(path)
+                        .or_else(|| baseline.graph.find_module(path))
+                        .ok_or_else(|| unknown("module", path))?,
+                );
+                options = rest;
+            }
+            ["--align-stable-keys", rest @ ..] if alignment == Alignment::Lineage => {
+                alignment = Alignment::StableKeys;
+                options = rest;
+            }
+            _ => return Err(Error::Query(USAGE.into())),
         }
-    };
+    }
+    let report = baseline.compare_with(&candidate, module, alignment, None)?;
     output(&report)
 }
 
@@ -159,8 +182,7 @@ fn run(args: &[&str]) -> Result<()> {
         ["inspect", file] => inspect(file, None),
         ["inspect", file, path] => inspect(file, Some(path)),
         ["impact", file, path] => impact(file, path),
-        ["diff", baseline, candidate] => diff(baseline, candidate, None),
-        ["diff", baseline, candidate, "--module", path] => diff(baseline, candidate, Some(path)),
+        ["diff", baseline, candidate, options @ ..] => diff(baseline, candidate, options),
         ["graph", file, options @ ..] => graph(file, options),
         _ => Err(Error::Query(USAGE.into())),
     }

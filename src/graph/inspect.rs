@@ -131,10 +131,19 @@ impl Description {
                     writeln!(dot, "  subgraph {} {{", quote(&format!("cluster_{id}"))).unwrap();
                     writeln!(dot, "    label={};", quote(&module.name)).unwrap();
                     stack.push(Visit::EndModule);
-                    stack.extend(module.entries.values().rev().map(|entry| match entry {
-                        Entry::Module(id) => Visit::Module(id),
-                        Entry::Input(id) | Entry::Computation(id) => Visit::Node(id),
-                    }));
+                    stack.extend(
+                        module
+                            .entries
+                            .values()
+                            .rev()
+                            .filter_map(|entry| match entry {
+                                Entry::Module(id) => Some(Visit::Module(id)),
+                                Entry::Input(id) | Entry::Constant(id) | Entry::Computation(id) => {
+                                    Some(Visit::Node(id))
+                                }
+                                Entry::Alias(_) => None,
+                            }),
+                    );
                 }
                 Visit::Module(_) => {}
                 Visit::EndModule => dot.push_str("  }\n"),

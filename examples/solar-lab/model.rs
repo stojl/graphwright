@@ -1,5 +1,5 @@
 use graphwright::{
-    Engine, Graph, NodeId, Result,
+    Graph, LiveHistory, NodeId, Result,
     audit::Status,
     engine::{Execution, ExecutionSettings, Outcome, Provenance, RunRequest},
     graph::InputDescription,
@@ -108,7 +108,7 @@ impl Lab {
     pub fn run(&self, assumptions: Option<Assumptions>) -> Result<Vec<u8>> {
         // Each candidate forks from a freshly evaluated reference, so requests
         // are independent and cache reuse is always measured against the baseline.
-        let engine = Engine::new(self.graph.clone())?;
+        let engine = LiveHistory::new(self.graph.clone())?;
         let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
         let Some(values) = assumptions else {
             return self.encode(&baseline.execution, &baseline.execution, true);

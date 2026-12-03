@@ -1,5 +1,5 @@
 use graphwright::{
-    Engine, Error, Graph, Result, Scenario,
+    Engine, Error, Graph, InputState, LiveHistory, Result,
     audit::Status,
     engine::{Change, EditContext, EventKind, ExecutionSettings, Outcome, RunRequest},
     graph::{CollectionKey, GraphBuilder, InputOptions, NodeOptions},
@@ -55,7 +55,7 @@ fn spec(key: &str, people: f64) -> Spec {
 module! {
     Group(allocation_fraction: f64, shared_rate: f64, config initial: f64) {
         pub input people: f64 = initial;
-        node population = doubled(people);
+        node population: f64 = doubled(people);
         pub node demand: f64 = demand(population, shared_rate);
         pub node allocation: f64 = demand(demand, allocation_fraction);
     }
@@ -72,9 +72,9 @@ module! {
         }
         pub input capacity: f64 = 20.0;
         input rate: f64 = 1.0;
-        node shared_rate = doubled(rate);
-        node total_demand = total(groups[*].demand);
-        node allocation_fraction = fraction(total_demand, capacity);
+        node shared_rate: f64 = doubled(rate);
+        node total_demand: f64 = total(groups[*].demand);
+        node allocation_fraction: f64 = fraction(total_demand, capacity);
     }
 }
 
@@ -85,7 +85,7 @@ fn compile(g: &mut GraphBuilder, specs: &[Spec]) -> Result<Allocation> {
 #[test]
 fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result<()> {
     let compiler = |g: &mut GraphBuilder, specs: &Vec<Spec>| compile(g, specs);
-    let engine = Engine::configured(vec![spec("a", 5.0), spec("b", 20.0)], compiler)?;
+    let engine = LiveHistory::configured(vec![spec("a", 5.0), spec("b", 20.0)], compiler)?;
     let v1 = engine.view();
     let a = v1.model.groups.get("a")?;
     let b = v1.model.groups.get("b")?;
@@ -166,7 +166,12 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
     assert!(
         added
             .execution
-            .compare(&v2.graph.run_all(&v2.scenario)?)?
+            .compare(&Engine::new().evaluate_inputs(
+                &v2.graph,
+                &v2.scenario,
+                RunRequest::All,
+                ExecutionSettings::default()
+            )?)?
             .matches()
     );
 
@@ -231,7 +236,7 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
     write_json(&engine.checkpoint(), &mut buffer)?;
     let checkpoint: Checkpoint<Vec<Spec>> = read_json(buffer.as_slice())?;
     assert_eq!(checkpoint.revisions.len(), engine.history().len() + 1);
-    let reopened = Engine::reopen(checkpoint, compiler)?;
+    let reopened = LiveHistory::reopen(checkpoint, compiler)?;
     let restored = reopened.view();
     assert_eq!(restored.structure, removed.structure);
     assert_eq!(
@@ -240,7 +245,7 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
             .get(restored.model.groups.get("a")?.people)?,
         10.0
     );
-    assert_eq!(
+    assert_ne!(
         restored
             .scenario
             .input_revision(restored.model.groups.get("a")?.people)?,
@@ -282,7 +287,7 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
 
 #[test]
 fn invalid_topology_and_input_batches_roll_back() -> Result<()> {
-    let engine = Engine::configured(vec![spec("a", 5.0)], |g, config| {
+    let engine = LiveHistory::configured(vec![spec("a", 5.0)], |g, config| {
         let model = Allocation::build(g, Vec::clone(config))?;
         for (_, group) in model.groups.iter() {
             g.validate_input(group.people, "population@1", |people: &f64| {
@@ -337,7 +342,7 @@ fn concurrent_value_commit_survives_candidate_compilation_and_old_run_cannot_pub
 {
     let entered = Arc::new(Barrier::new(2));
     let resume = Arc::new(Barrier::new(2));
-    let engine = Engine::configured(vec![spec("a", 5.0)], {
+    let engine = LiveHistory::configured(vec![spec("a", 5.0)], {
         let (entered, resume) = (entered.clone(), resume.clone());
         move |g, config| {
             let model = Allocation::build(g, Vec::clone(config))?;
@@ -458,7 +463,7 @@ fn kernel(g: &mut GraphBuilder, config: &Kernel) -> Result<KernelModel> {
 
 #[test]
 fn operation_version_edge_and_configuration_invalidate_the_same_node_id() -> Result<()> {
-    let engine = Engine::configured(
+    let engine = LiveHistory::configured(
         Kernel {
             edge: false,
             version: "multiply@1",
@@ -522,8 +527,12 @@ fn compatible_scenario_persistence_keeps_missing_inputs_and_checks_schema() -> R
         let root = g.root("model", "model", "model@1")?;
         g.input::<f64>(&root, "value", "value", None, InputOptions::default())
     })?;
-    assert!(old.scenario().input_revision(value)?.is_none());
-    let bytes = serde_json::to_vec(&old.scenario())?;
+    assert!(
+        InputState::with_defaults(&old)?
+            .input_revision(value)?
+            .is_none()
+    );
+    let bytes = serde_json::to_vec(&InputState::with_defaults(&old)?)?;
 
     let (new, value) = Graph::build(|g| {
         let root = g.root("model", "model", "model@2")?;
@@ -535,8 +544,8 @@ fn compatible_scenario_persistence_keeps_missing_inputs_and_checks_schema() -> R
             InputOptions::default(),
         )
     })?;
-    let saved: Scenario = serde_json::from_slice(&bytes)?;
-    assert!(new.restore_scenario(saved.clone()).is_err());
+    let saved: InputState = serde_json::from_slice(&bytes)?;
+    assert!(saved.clone().restore(&new).is_err());
     let migrated = saved.clone().migrate_saved(&new)?;
     assert!(migrated.get(value).is_err());
 

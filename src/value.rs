@@ -9,8 +9,48 @@ use std::{
     sync::Arc,
 };
 
+/// Opt in for a type whose observable computational contents stay immutable
+/// after publication. Thread safety alone does not satisfy this contract.
 pub trait Value: Any + Send + Sync {}
-impl<T: Any + Send + Sync> Value for T {}
+
+macro_rules! values {
+    ($($ty:ty),+ $(,)?) => {$(impl Value for $ty {})+};
+}
+
+values!(
+    (),
+    bool,
+    char,
+    String,
+    &'static str,
+    Json,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    f32,
+    f64,
+);
+
+impl<T: Value> Value for Vec<T> {}
+impl<T: Value> Value for Option<T> {}
+impl<T: Value, E: Value> Value for std::result::Result<T, E> {}
+impl<T: Value> Value for Box<T> {}
+impl<T: Value> Value for Arc<T> {}
+impl<T: Value> Value for Arc<[T]> {}
+impl<T: Value, const N: usize> Value for [T; N] {}
+impl<K: Value, V: Value> Value for std::collections::BTreeMap<K, V> {}
+impl<T: Value> Value for std::collections::BTreeSet<T> {}
+impl<A: Value, B: Value> Value for (A, B) {}
+impl<A: Value, B: Value, C: Value> Value for (A, B, C) {}
 
 pub(crate) type Erased = Arc<dyn Any + Send + Sync>;
 
@@ -50,9 +90,12 @@ impl Policy {
         let delta = (baseline - candidate).abs();
         if baseline.is_finite() && candidate.is_finite() {
             let scale = baseline.abs().max(candidate.abs());
-            if delta <= self.absolute
-                || (baseline / scale - candidate / scale).abs() <= self.relative
-            {
+            let relative = if delta.is_finite() {
+                delta / scale
+            } else {
+                (baseline / scale - candidate / scale).abs()
+            };
+            if delta <= self.absolute || (self.relative > 0.0 && relative <= self.relative) {
                 return ValueComparison::WithinTolerance(
                     serde_json::json!({ "absolute_delta": delta }),
                 );
@@ -71,14 +114,13 @@ pub enum ValueComparison {
 
 type Encode = dyn Fn(&Erased) -> Result<Json> + Send + Sync;
 type Decode = dyn Fn(&Json) -> Result<Erased> + Send + Sync;
-type Compare = dyn Fn(&Erased, &Erased, Policy) -> Result<ValueComparison> + Send + Sync;
+pub(crate) type Compare = dyn Fn(&Erased, &Erased, Policy) -> Result<ValueComparison> + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct Codec {
     pub schema: String,
     encode: Arc<Encode>,
     decode: Arc<Decode>,
-    pub compare: Arc<Compare>,
 }
 
 impl Codec {
@@ -149,12 +191,14 @@ fn compare_children<'a>(
 
 pub(crate) struct Registry {
     pub codecs: HashMap<TypeId, Codec>,
+    pub comparators: HashMap<TypeId, Arc<Compare>>,
 }
 
 impl Default for Registry {
     fn default() -> Self {
         let mut registry = Self {
             codecs: HashMap::new(),
+            comparators: HashMap::new(),
         };
         macro_rules! ordinary {
             ($($ty:ty => $schema:literal),+ $(,)?) => {$(
@@ -226,15 +270,19 @@ impl Registry {
                 schema: schema.into(),
                 encode: Arc::new(|value| Ok(serde_json::to_value(downcast::<T>(value)?)?)),
                 decode: Arc::new(|value| Ok(Arc::new(serde_json::from_value::<T>(value.clone())?))),
-                compare: Arc::new(|a, b, policy| {
+            },
+        );
+        self.comparators
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| {
+                Arc::new(|a, b, policy| {
                     Ok(serde_compare(
                         &serde_json::to_value(downcast::<T>(a)?)?,
                         &serde_json::to_value(downcast::<T>(b)?)?,
                         policy,
                     ))
-                }),
-            },
-        );
+                })
+            });
     }
 
     pub fn insert<T: Value>(
@@ -250,10 +298,57 @@ impl Registry {
                 schema: schema.into(),
                 encode: Arc::new(move |value| encode(downcast::<T>(value)?)),
                 decode: Arc::new(move |json| Ok(Arc::new(decode(json)?))),
-                compare: Arc::new(move |a, b, policy| {
-                    Ok(compare(downcast::<T>(a)?, downcast::<T>(b)?, policy))
-                }),
             },
         );
+        self.register_comparator(compare);
+    }
+
+    pub fn register_comparator<T: Value>(
+        &mut self,
+        compare: impl Fn(&T, &T, Policy) -> ValueComparison + Send + Sync + 'static,
+    ) {
+        self.comparators.insert(
+            TypeId::of::<T>(),
+            Arc::new(move |a, b, policy| Ok(compare(downcast(a)?, downcast(b)?, policy))),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Policy, ValueComparison};
+
+    #[test]
+    fn floating_comparison_handles_exact_boundaries_and_nonfinite_values() {
+        let tolerance = Policy::tolerance(0.25, 0.0);
+        assert!(matches!(
+            tolerance.compare_f64(1.0, 1.25),
+            ValueComparison::WithinTolerance(_)
+        ));
+        assert!(matches!(
+            tolerance.compare_f64(1.0, 1.250_000_000_1),
+            ValueComparison::Different(_)
+        ));
+        assert_eq!(Policy::EXACT.compare_f64(-0.0, 0.0), ValueComparison::Equal);
+        assert_eq!(
+            Policy::EXACT.compare_f64(f64::NAN, f64::NAN),
+            ValueComparison::Equal
+        );
+        assert_eq!(
+            Policy::EXACT.compare_f64(f64::INFINITY, f64::INFINITY),
+            ValueComparison::Equal
+        );
+        assert!(matches!(
+            tolerance.compare_f64(f64::INFINITY, f64::MAX),
+            ValueComparison::Different(_)
+        ));
+        assert!(matches!(
+            Policy::EXACT.compare_f64(1.0, f64::from_bits(1.0_f64.to_bits() + 1)),
+            ValueComparison::Different(_)
+        ));
+        assert!(matches!(
+            Policy::tolerance(0.0, 1.9).compare_f64(-f64::MAX, f64::MAX),
+            ValueComparison::Different(_)
+        ));
     }
 }

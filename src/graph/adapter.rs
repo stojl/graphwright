@@ -1,4 +1,4 @@
-use super::{Operation, OperationFailure, Slot};
+use super::{Computed, Operation, OperationFailure, Slot};
 use crate::{
     Input, Node, Result, Value, query,
     value::{Erased, downcast},
@@ -21,7 +21,7 @@ impl<T: Value> Projection<T> {
 
 pub enum Shape {
     Scalar,
-    Ordered,
+    Ordered(Vec<String>),
     Keyed(Vec<String>),
 }
 
@@ -90,7 +90,7 @@ impl<T: Value> Dependency for Projection<T> {
     type Borrowed<'a> = &'a [&'a T];
     fn slots(&self) -> Slots {
         Slots {
-            shape: Shape::Ordered,
+            shape: Shape::Ordered(self.0.iter().map(|(key, _)| key.clone()).collect()),
             slots: self.0.iter().map(|(_, node)| node.raw).collect(),
         }
     }
@@ -140,7 +140,7 @@ pub trait Arguments<F, O, E>: sealed::Arguments {
     fn operation(
         self,
         function: F,
-        convert: fn(E) -> std::result::Result<O, OperationFailure>,
+        convert: fn(E) -> std::result::Result<Computed<O>, OperationFailure>,
     ) -> Arc<Operation>;
 }
 
@@ -157,9 +157,9 @@ where
     fn operation(
         self,
         function: F,
-        convert: fn(E) -> std::result::Result<O, OperationFailure>,
+        convert: fn(E) -> std::result::Result<Computed<O>, OperationFailure>,
     ) -> Arc<Operation> {
-        Arc::new(move |_| Ok(Arc::new(convert(function())?)))
+        Arc::new(move |_| convert(function()).map(Computed::erase))
     }
 }
 
@@ -177,11 +177,11 @@ macro_rules! arguments {
                 vec![$(self.$index.slots()),+]
             }
 
-            fn operation(self, function: F, convert: fn(E) -> std::result::Result<O, OperationFailure>) -> Arc<Operation> {
+            fn operation(self, function: F, convert: fn(E) -> std::result::Result<Computed<O>, OperationFailure>) -> Arc<Operation> {
                 Arc::new(move |values| {
                     let mut values = values.iter();
                     $(let $arg = self.$index.read(&mut values).map_err(|error| error.to_string())?;)+
-                    Ok(Arc::new(convert(function($($ty::pass(&$arg)),+))?))
+                    convert(function($($ty::pass(&$arg)),+)).map(Computed::erase)
                 })
             }
         }

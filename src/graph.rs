@@ -11,7 +11,7 @@ pub use inspect::Inspection;
 
 use crate::{
     Result, query,
-    value::{Codec, Erased, Policy, Value},
+    value::{Codec, Compare, Erased, Policy, Value},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -48,17 +48,29 @@ id!(ModuleId);
 id!(PortId);
 id!(GraphRevision);
 
+/// Type-erased identity of a checked typed handle, for heterogeneous requests.
+#[derive(Clone, Copy)]
+pub(crate) struct Target(Slot, TypeId);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Slot {
-    owner: u64,
+    owner: GraphRevisionId,
     index: usize,
 }
 
 /// A read-only typed handle scoped to one compiled graph.
 pub struct Node<T> {
     raw: Slot,
-    marker: PhantomData<fn() -> T>,
+    marker: PhantomData<fn(T) -> T>,
 }
+
+/// Unique identity of one in-memory graph compilation, even if its description
+/// has the same fingerprint as another compilation.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct GraphRevisionId(uuid::Uuid);
 
 impl<T> Copy for Node<T> {}
 impl<T> Clone for Node<T> {
@@ -78,6 +90,12 @@ impl<T> Node<T> {
             raw,
             marker: PhantomData,
         }
+    }
+}
+
+impl<T: Value> Node<T> {
+    pub(crate) fn target(self) -> Target {
+        Target(self.raw, TypeId::of::<T>())
     }
 }
 
@@ -107,9 +125,10 @@ impl<T> From<Input<T>> for Node<T> {
 
 #[derive(Clone, Debug)]
 pub struct Module {
-    owner: u64,
+    owner: GraphRevisionId,
     id: ModuleId,
     root: bool,
+    path: String,
 }
 impl Module {
     pub fn module_id(&self) -> &ModuleId {
@@ -118,6 +137,25 @@ impl Module {
     pub fn is_root(&self) -> bool {
         self.root
     }
+}
+
+/// Construction protocol for a reusable module. A declaration reserves its
+/// interface and incoming ports. Bindings may refer to later declarations or
+/// other members of the same collection.
+pub trait ModuleDefinition: Sized {
+    /// Construction arguments, with `()` in positions reserved for ports.
+    type Construction;
+    /// Typed dependency bindings, with `()` in construction argument positions.
+    type Bindings;
+    const DEFINITION: &'static str;
+    const SCHEMA_VERSION: u32 = 1;
+
+    fn declare(
+        builder: &mut GraphBuilder,
+        scope: Module,
+        config: Self::Construction,
+    ) -> Result<Self>;
+    fn bind(builder: &mut GraphBuilder, interface: &Self, inputs: Self::Bindings) -> Result<()>;
 }
 
 /// A collection member's stable key and readable name.
@@ -155,6 +193,7 @@ impl From<&str> for CollectionKey {
 #[derive(Debug)]
 pub struct ModuleCollection<M> {
     id: ModuleId,
+    path: String,
     members: Vec<(String, M)>,
     index: BTreeMap<String, usize>,
 }
@@ -173,7 +212,18 @@ impl<M> ModuleCollection<M> {
         self.index
             .get(key)
             .map(|&index| &self.members[index].1)
-            .ok_or_else(|| query(format!("unknown collection member {key:?}")))
+            .ok_or_else(|| {
+                query(format!(
+                    "unknown collection member {key:?} in {}",
+                    self.path
+                ))
+            })
+    }
+
+    #[doc(hidden)]
+    pub fn __build_member(&self, key: &str) -> Result<&M> {
+        self.get(key)
+            .map_err(|error| crate::build(error.to_string()))
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &M)> + DoubleEndedIterator {
@@ -189,17 +239,16 @@ impl<M> ModuleCollection<M> {
         )
     }
 
-    #[doc(hidden)]
-    pub fn __new(module: &Module) -> Self {
+    fn new(module: &Module) -> Self {
         Self {
             id: module.id.clone(),
+            path: module.path.clone(),
             members: Vec::new(),
             index: BTreeMap::new(),
         }
     }
 
-    #[doc(hidden)]
-    pub fn __push(&mut self, key: String, member: M) {
+    fn push(&mut self, key: String, member: M) {
         self.index.insert(key.clone(), self.members.len());
         self.members.push((key, member));
     }
@@ -228,6 +277,7 @@ pub struct InputOptions<'a> {
     pub node: NodeOptions<'a>,
     pub label: &'a str,
     pub description: &'a str,
+    pub unit: Option<&'a str>,
 }
 impl Default for InputOptions<'_> {
     fn default() -> Self {
@@ -235,6 +285,7 @@ impl Default for InputOptions<'_> {
             node: NodeOptions::new("input@1"),
             label: "",
             description: "",
+            unit: None,
         }
     }
 }
@@ -243,6 +294,8 @@ impl Default for InputOptions<'_> {
 pub struct InputDescription {
     pub label: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     pub has_default: bool,
     #[serde(
         default,
@@ -253,13 +306,30 @@ pub struct InputDescription {
     pub validation: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Argument {
     Scalar(NodeId),
-    Ordered(Vec<NodeId>),
+    Ordered(#[serde(deserialize_with = "decode_ordered_members")] Vec<(String, NodeId)>),
     Keyed(Vec<(String, NodeId)>),
 }
 
+fn decode_ordered_members<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<(String, NodeId)>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RecordedMembers {
+        WithKeys(Vec<(String, NodeId)>),
+        Legacy(Vec<NodeId>),
+    }
+
+    match RecordedMembers::deserialize(deserializer)? {
+        RecordedMembers::WithKeys(members) => Ok(members),
+        RecordedMembers::Legacy(nodes) => {
+            Ok(nodes.into_iter().map(|id| (String::new(), id)).collect())
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeDescription {
     pub path: String,
@@ -274,6 +344,14 @@ pub struct NodeDescription {
     pub public: bool,
     pub output: bool,
     pub input: Option<InputDescription>,
+    #[serde(default)]
+    pub constant: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::persistence::optional_json"
+    )]
+    pub constant_value: Option<Json>,
     pub dependencies: Vec<NodeId>,
     pub arguments: Vec<Argument>,
     pub incoming: Vec<PortId>,
@@ -284,13 +362,17 @@ pub struct NodeDescription {
     )]
     pub configuration: Option<Json>,
     pub fallible: bool,
+    #[serde(default)]
+    pub conditional: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Entry {
     Module(ModuleId),
     Input(NodeId),
+    Constant(NodeId),
     Computation(NodeId),
+    Alias(PortId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,9 +381,22 @@ pub struct ModuleDescription {
     pub name: String,
     pub local_key: String,
     pub definition: String,
+    #[serde(
+        default = "initial_schema_version",
+        skip_serializing_if = "is_initial_schema"
+    )]
+    pub schema_version: u32,
     pub parent: Option<ModuleId>,
     pub entries: BTreeMap<String, Entry>,
     pub members: Option<Vec<ModuleId>>,
+}
+
+fn initial_schema_version() -> u32 {
+    1
+}
+
+fn is_initial_schema(version: &u32) -> bool {
+    *version == initial_schema_version()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +413,10 @@ pub struct PortDescription {
     pub rust_type: String,
     pub binding: Binding,
     pub resolved: NodeId,
+    #[serde(default)]
+    pub alias: bool,
+    #[serde(default)]
+    pub public: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -328,6 +427,8 @@ pub struct Description {
     pub modules: BTreeMap<ModuleId, ModuleDescription>,
     pub nodes: BTreeMap<NodeId, NodeDescription>,
     pub ports: BTreeMap<PortId, PortDescription>,
+    #[serde(default)]
+    pub validations: BTreeMap<String, Vec<Argument>>,
 }
 
 impl Description {
@@ -363,23 +464,128 @@ impl From<String> for OperationFailure {
     }
 }
 
-type Operation = dyn Fn(&[&Erased]) -> std::result::Result<Erased, OperationFailure> + Send + Sync;
+/// A domain observation that accompanies a successful value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub code: String,
+    pub message: String,
+    pub details: Option<Json>,
+}
+
+/// A successful computation with optional domain observations.
+pub struct Computed<T> {
+    pub value: T,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl<T> Computed<T> {
+    pub fn new(value: T) -> Self {
+        Self {
+            value,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn erase(self) -> ComputedValue
+    where
+        T: Value,
+    {
+        ComputedValue {
+            value: Arc::new(self.value),
+            diagnostics: self.diagnostics,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct ComputedValue {
+    pub(crate) value: Erased,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+}
+
+type Operation =
+    dyn Fn(&[&Erased]) -> std::result::Result<ComputedValue, OperationFailure> + Send + Sync;
+type BranchSelector = dyn Fn(&Erased) -> Result<usize> + Send + Sync;
 type Validator = dyn Fn(&Erased) -> Result<()> + Send + Sync;
+
+#[derive(Clone)]
+pub(crate) enum Computation {
+    Apply(Arc<Operation>),
+    Conditional(Arc<BranchSelector>),
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OperationSignature {
+    build: String,
+    module_definition: String,
+    module_schema_version: u32,
+    implementation: String,
+    callable: Option<TypeId>,
+    output_type: TypeId,
+    output_schema: Option<String>,
+    configuration: Option<String>,
+    fallible: bool,
+    conditional: bool,
+    arguments: Vec<Argument>,
+}
+
+impl OperationSignature {
+    fn new(
+        build: &str,
+        module: &ModuleDescription,
+        node: &NodeDescription,
+        callable: Option<TypeId>,
+        output_type: TypeId,
+        configuration: Option<String>,
+    ) -> Self {
+        Self {
+            build: build.into(),
+            module_definition: module.definition.clone(),
+            module_schema_version: module.schema_version,
+            implementation: node.implementation.clone(),
+            callable,
+            output_type,
+            output_schema: node.schema.clone(),
+            configuration,
+            fallible: node.fallible,
+            conditional: node.conditional,
+            arguments: node.arguments.clone(),
+        }
+    }
+
+    pub(crate) fn same_implementation(&self, candidate: &Self) -> bool {
+        self.build == candidate.build
+            && self.module_definition == candidate.module_definition
+            && self.module_schema_version == candidate.module_schema_version
+            && self.implementation == candidate.implementation
+            && self.callable == candidate.callable
+            && self.configuration == candidate.configuration
+            && self.fallible == candidate.fallible
+            && self.conditional == candidate.conditional
+    }
+}
 
 pub(crate) struct CompiledNode {
     pub type_id: TypeId,
     pub codec: Option<Codec>,
     pub default: Option<Erased>,
+    pub constant: Option<(Erased, uuid::Uuid)>,
     pub validator: Option<Arc<Validator>>,
-    pub operation: Option<Arc<Operation>>,
-    pub configuration_signature: Option<blake3::Hash>,
-    pub callable_type: Option<TypeId>,
+    pub operation: Option<Computation>,
+    pub signature: Option<Arc<OperationSignature>>,
+    pub argument_nodes: Vec<NodeId>,
+}
+
+pub(crate) struct CandidateValidator {
+    pub path: String,
+    pub dependencies: Vec<NodeId>,
+    pub operation: Arc<Operation>,
 }
 
 #[derive(Clone)]
 pub struct Graph(Arc<Compiled>);
 struct Compiled {
-    owner: u64,
+    owner: GraphRevisionId,
     description: Arc<Description>,
     order: Vec<NodeId>,
     by_slot: Vec<NodeId>,
@@ -387,6 +593,7 @@ struct Compiled {
     nodes: BTreeMap<NodeId, CompiledNode>,
     consumers: BTreeMap<NodeId, BTreeSet<NodeId>>,
     registry: crate::value::Registry,
+    validations: Vec<CandidateValidator>,
 }
 
 impl Graph {
@@ -401,6 +608,10 @@ impl Graph {
     }
     pub fn revision(&self) -> &GraphRevision {
         &self.description().revision
+    }
+
+    pub fn revision_id(&self) -> GraphRevisionId {
+        self.0.owner
     }
     pub fn order(&self) -> &[NodeId] {
         &self.0.order
@@ -418,15 +629,34 @@ impl Graph {
         Ok(affected)
     }
 
+    /// Return all transitive potential dependencies, excluding the node itself.
+    pub fn upstream<T: Value>(&self, node: impl Into<Node<T>>) -> Result<BTreeSet<NodeId>> {
+        let id = self.node_id(node)?;
+        let mut required = self.required([id.clone()])?;
+        required.remove(id);
+        Ok(required)
+    }
+
+    /// Inspect one organizational module by persistent identity.
+    pub fn inspect_module(&self, id: &ModuleId) -> Result<&ModuleDescription> {
+        self.description()
+            .modules
+            .get(id)
+            .ok_or_else(|| query(format!("unknown module {id}")))
+    }
+
     pub fn node_id<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&NodeId> {
-        let slot = node.into().raw;
+        self.target_id(node.into().target())
+    }
+
+    pub(crate) fn target_id(&self, Target(slot, expected): Target) -> Result<&NodeId> {
         let id = self
             .0
             .by_slot
             .get(slot.index)
             .filter(|_| slot.owner == self.0.owner)
             .ok_or_else(|| query("handle belongs to another graph"))?;
-        if self.compiled(id).type_id != TypeId::of::<T>() {
+        if self.compiled(id).type_id != expected {
             return Err(query("incompatible handle schema"));
         }
         Ok(id)
@@ -467,7 +697,10 @@ impl Graph {
         let descriptor = &previous.description().nodes[id];
         let refreshed = self.rebind(id)?;
         let next = &self.description().nodes[id];
-        if next.schema != descriptor.schema || next.input.is_some() != descriptor.input.is_some() {
+        if next.schema != descriptor.schema
+            || next.input.is_some() != descriptor.input.is_some()
+            || next.constant != descriptor.constant
+        {
             return Err(query(format!("incompatible schema for {}", next.path)));
         }
         Ok(refreshed)
@@ -477,9 +710,6 @@ impl Graph {
         Ok(Input(self.refresh(previous, input)?))
     }
 
-    pub(crate) fn owner(&self) -> u64 {
-        self.0.owner
-    }
     pub(crate) fn description_arc(&self) -> Arc<Description> {
         self.0.description.clone()
     }
@@ -488,6 +718,14 @@ impl Graph {
     }
     pub(crate) fn codec(&self, id: TypeId) -> Option<&Codec> {
         self.0.registry.codecs.get(&id)
+    }
+
+    pub(crate) fn comparator(&self, id: TypeId) -> Option<&Compare> {
+        self.0.registry.comparators.get(&id).map(Arc::as_ref)
+    }
+
+    pub(crate) fn validations(&self) -> &[CandidateValidator] {
+        &self.0.validations
     }
 
     pub(crate) fn affected(&self, seeds: impl IntoIterator<Item = NodeId>) -> BTreeSet<NodeId> {

@@ -4,11 +4,18 @@ extern crate self as graphwright;
 pub mod audit;
 pub mod engine;
 pub mod graph;
+mod identity;
 pub mod persistence;
 pub mod value;
 
-pub use engine::{Engine, Execution, Scenario};
-pub use graph::{Graph, GraphBuilder, Input, ModuleCollection, ModuleId, Node, NodeId};
+pub use engine::{
+    Engine, Execution, ExecutionId, InputState, LiveHistory, ModelDefinition, ModelLineageId,
+    Scenario, ScenarioId, Session, Targets, Transaction, ValueVersionId,
+};
+pub use graph::{
+    Computed, Diagnostic, Graph, GraphBuilder, GraphRevisionId, Input, ModuleCollection,
+    ModuleDefinition, ModuleId, Node, NodeId,
+};
 pub use value::Value;
 
 /// Errors in construction, state management, and querying a model.
@@ -19,8 +26,15 @@ pub enum Error {
     Build(String),
     #[error("{0}")]
     State(String),
+    #[error("candidate validation failed: {0:?}")]
+    Validation(Vec<engine::ValidationViolation>),
     #[error("{0}")]
     Query(String),
+    #[error("{path} has no retained result ({state:?})")]
+    ResultUnavailable {
+        path: String,
+        state: engine::ResultState,
+    },
     #[error("{0}")]
     Conflict(String),
     #[error(transparent)]
@@ -68,7 +82,7 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 /// module! {
 ///     Child() {
 ///         input base: u32 = 4;
-///         node private = identity(base);
+///         node private: u32 = identity(base);
 ///     }
 /// }
 /// module! {
@@ -77,5 +91,33 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 ///         pub node value: u32 = identity(child.private);
 ///     }
 /// }
+/// ```
+///
+/// Thread-safe mutable types still require explicit value opt-in.
+///
+/// ```compile_fail
+/// use graphwright::{module, Engine};
+/// use std::sync::atomic::AtomicU32;
+/// module! {
+///     InvalidValue() {
+///         pub input counter: AtomicU32 = AtomicU32::new(0);
+///     }
+/// }
+/// let _ = Engine::new().create::<InvalidValue>(());
+/// ```
+///
+/// An alias to an input only exposes a read handle.
+///
+/// ```compile_fail
+/// use graphwright::{module, Engine};
+/// module! {
+///     AliasedInput() {
+///         input source: u32 = 1;
+///         pub alias value: u32 = source;
+///     }
+/// }
+/// let engine = Engine::new();
+/// let initial = engine.create::<AliasedInput>(()).unwrap();
+/// engine.edit(&initial, |tx| tx.set(tx.model().value, 3)).unwrap();
 /// ```
 pub use graphwright_macros::module;

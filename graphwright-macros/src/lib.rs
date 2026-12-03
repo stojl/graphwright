@@ -15,6 +15,9 @@ mod keyword {
     syn::custom_keyword!(input);
     syn::custom_keyword!(node);
     syn::custom_keyword!(module);
+    syn::custom_keyword!(constant);
+    syn::custom_keyword!(alias);
+    syn::custom_keyword!(validate);
 }
 
 struct Definition {
@@ -77,11 +80,28 @@ enum Kind {
         ty: Type,
         default: Option<Expr>,
     },
+    Constant {
+        ty: Type,
+        value: Expr,
+    },
+    Alias {
+        ty: Type,
+        target: Reference,
+    },
+    Validate {
+        function: Path,
+        args: Vec<Reference>,
+    },
     Node {
-        ty: Option<Type>,
+        ty: Type,
         fallible: bool,
         function: Path,
         args: Vec<Reference>,
+    },
+    Conditional {
+        ty: Type,
+        selector: Reference,
+        arms: Vec<(Pat, Reference)>,
     },
     Inline(Vec<Item>),
     Instance(Instance),
@@ -116,8 +136,13 @@ impl Parse for Instance {
 struct Reference {
     base: Ident,
     fields: Vec<Ident>,
-    projection: Option<Vec<Ident>>,
+    member: Option<(Selection, Vec<Ident>)>,
     keyed: bool,
+}
+
+enum Selection {
+    Wildcard,
+    Key(Box<Expr>),
 }
 
 impl Parse for Reference {
@@ -127,7 +152,10 @@ impl Parse for Reference {
             let body;
             parenthesized!(body in input);
             let mut reference: Self = body.parse()?;
-            if !body.is_empty() || reference.projection.is_none() || reference.keyed {
+            if !body.is_empty()
+                || !matches!(reference.member, Some((Selection::Wildcard, _)))
+                || reference.keyed
+            {
                 return Err(Error::new(
                     base.span(),
                     "keyed takes one wildcard projection",
@@ -137,25 +165,32 @@ impl Parse for Reference {
             return Ok(reference);
         }
         let fields = parse_fields(input)?;
-        let projection = if input.peek(syn::token::Bracket) {
-            let wildcard;
-            bracketed!(wildcard in input);
-            wildcard.parse::<Token![*]>()?;
-            if !wildcard.is_empty() {
-                return Err(wildcard.error("expected a wildcard [*]"));
+        let member = if input.peek(syn::token::Bracket) {
+            let index;
+            bracketed!(index in input);
+            let lookahead = index.fork();
+            let selection =
+                if lookahead.parse::<Option<Token![*]>>()?.is_some() && lookahead.is_empty() {
+                    index.parse::<Token![*]>()?;
+                    Selection::Wildcard
+                } else {
+                    Selection::Key(Box::new(index.parse()?))
+                };
+            if !index.is_empty() {
+                return Err(index.error("expected one collection key"));
             }
             let members = parse_fields(input)?;
             if members.is_empty() {
-                return Err(input.error("a wildcard must select a public member"));
+                return Err(input.error("a collection reference must select a public member"));
             }
-            Some(members)
+            Some((selection, members))
         } else {
             None
         };
         Ok(Self {
             base,
             fields,
-            projection,
+            member,
             keyed: false,
         })
     }
@@ -194,23 +229,35 @@ impl Parse for Item {
             .call(Attribute::parse_outer)?
             .into_iter()
             .map(|attribute| {
+                if attribute.path().is_ident("range") {
+                    let value: Expr = attribute.parse_args()?;
+                    return Ok(vec![(format_ident!("range"), value)]);
+                }
+                if attribute.path().is_ident("unit") {
+                    let unit: Expr = attribute.parse_args()?;
+                    return Ok(vec![(
+                        format_ident!("unit"),
+                        syn::parse_quote!(stringify!(#unit)),
+                    )]);
+                }
                 if !attribute.path().is_ident("graph") {
-                    return Err(Error::new_spanned(attribute, "expected #[graph(...)]"));
+                    return Err(Error::new_spanned(attribute, "unknown model attribute"));
                 }
                 attribute
-                    .parse_args_with(Punctuated::<syn::MetaNameValue, Token![,]>::parse_terminated)
+                    .parse_args_with(Punctuated::<syn::MetaNameValue, Token![,]>::parse_terminated)?
+                    .into_iter()
+                    .map(|option| {
+                        let name = option.path.get_ident().ok_or_else(|| {
+                            Error::new_spanned(&option.path, "expected an option name")
+                        })?;
+                        Ok((name.clone(), option.value))
+                    })
+                    .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .flatten()
-            .map(|option| {
-                let name = option
-                    .path
-                    .get_ident()
-                    .ok_or_else(|| Error::new_spanned(&option.path, "expected an option name"))?;
-                Ok((name.clone(), option.value))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         let visibility = input.parse()?;
         if input.peek(keyword::module) {
             input.parse::<keyword::module>()?;
@@ -254,43 +301,107 @@ impl Parse for Item {
         }
         let fallible = input.parse::<Option<Token![try]>>()?.is_some();
         let kind_input = !fallible && input.parse::<Option<keyword::input>>()?.is_some();
-        if !kind_input {
+        let constant =
+            !fallible && !kind_input && input.parse::<Option<keyword::constant>>()?.is_some();
+        let alias = !fallible
+            && !kind_input
+            && !constant
+            && input.parse::<Option<keyword::alias>>()?.is_some();
+        let validate = !fallible
+            && !kind_input
+            && !constant
+            && !alias
+            && input.parse::<Option<keyword::validate>>()?.is_some();
+        if !(kind_input || constant || alias || validate) {
             input.parse::<keyword::node>()?;
         }
         let name: Ident = input.parse()?;
-        let ty = if input.parse::<Option<Token![:]>>()?.is_some() {
-            Some(input.parse()?)
-        } else {
-            None
-        };
         let key = stable_key(input)?;
+        let ty = if validate {
+            None
+        } else {
+            input
+                .parse::<Token![:]>()
+                .map_err(|_| Error::new(name.span(), "an explicit value type is required"))?;
+            Some(input.parse()?)
+        };
         let kind = if kind_input {
-            let ty = ty.ok_or_else(|| Error::new(name.span(), "input requires a value type"))?;
             let default = if input.parse::<Option<Token![=]>>()?.is_some() {
                 Some(input.parse()?)
             } else {
                 None
             };
-            Kind::Input { ty, default }
-        } else {
-            if ty.is_none() && !matches!(visibility, Visibility::Inherited) {
-                return Err(Error::new(
-                    name.span(),
-                    "public nodes require an explicit result type",
-                ));
+            Kind::Input {
+                ty: ty.unwrap(),
+                default,
             }
+        } else if constant {
             input.parse::<Token![=]>()?;
+            Kind::Constant {
+                ty: ty.unwrap(),
+                value: input.parse()?,
+            }
+        } else if alias {
+            input.parse::<Token![=]>()?;
+            Kind::Alias {
+                ty: ty.unwrap(),
+                target: input.parse()?,
+            }
+        } else {
+            input.parse::<Token![=]>()?;
+            if !validate && input.parse::<Option<Token![match]>>()?.is_some() {
+                if fallible {
+                    return Err(Error::new(
+                        name.span(),
+                        "conditional nodes take their failures from selected dependencies",
+                    ));
+                }
+                let selector = input.parse()?;
+                let arms;
+                braced!(arms in input);
+                let arms = arms
+                    .parse_terminated(
+                        |arm| {
+                            let pattern = arm.call(Pat::parse_multi_with_leading_vert)?;
+                            arm.parse::<Token![=>]>()?;
+                            Ok((pattern, arm.parse()?))
+                        },
+                        Token![,],
+                    )?
+                    .into_iter()
+                    .collect();
+                input.parse::<Token![;]>()?;
+                return Ok(Self {
+                    visibility,
+                    name,
+                    key,
+                    options,
+                    kind: Kind::Conditional {
+                        ty: ty.unwrap(),
+                        selector,
+                        arms,
+                    },
+                });
+            }
             let function = input.call(Path::parse_mod_style)?;
             let args;
             parenthesized!(args in input);
-            Kind::Node {
-                ty,
-                fallible,
-                function,
-                args: args
-                    .parse_terminated(Reference::parse, Token![,])?
-                    .into_iter()
-                    .collect(),
+            let args = args
+                .parse_terminated(Reference::parse, Token![,])?
+                .into_iter()
+                .collect();
+            if let Some(ty) = ty {
+                Kind::Node {
+                    ty,
+                    fallible,
+                    function,
+                    args,
+                }
+            } else {
+                if key.is_some() || !matches!(visibility, Visibility::Inherited) {
+                    return Err(Error::new(name.span(), "validators have a local rule name"));
+                }
+                Kind::Validate { function, args }
             }
         };
         input.parse::<Token![;]>()?;
@@ -464,6 +575,32 @@ fn expand(definition: Definition) -> Result<Tokens> {
         finish,
         ..
     } = generator.phases;
+    let root_definition = if incoming_slots.is_empty() {
+        let (ty, pattern, args) = match params.as_slice() {
+            [] => (quote!(()), quote!(()), quote!()),
+            [parameter] => {
+                let ty = &parameter.ty;
+                let name = &parameter.name;
+                (quote!(#ty), quote!(#name), quote!(#name))
+            }
+            _ => (
+                quote!((#(#config_types,)*)),
+                quote!((#(#config_pattern,)*)),
+                quote!(#(#config_pattern),*),
+            ),
+        };
+        quote! {
+            impl #gw::ModelDefinition for #name {
+                type Config = #ty;
+
+                fn build(#builder: &mut #gw::GraphBuilder, #pattern: Self::Config) -> #gw::Result<Self> {
+                    Self::build(#builder, #args)
+                }
+            }
+        }
+    } else {
+        quote!()
+    };
     Ok(quote! {
         #(#structs)*
         #visibility struct #name {
@@ -471,29 +608,33 @@ fn expand(definition: Definition) -> Result<Tokens> {
             __gw_incoming: (#(#incoming_types,)*),
             #(#fields,)*
         }
+        #root_definition
 
         impl #name {
             pub fn module_id(&self) -> &#gw::ModuleId { &self.__gw_id }
 
             pub fn build(#builder: &mut #gw::GraphBuilder, #(#build_params),*) -> #gw::Result<Self> {
                 #builder.__default_build_version(concat!(env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION")));
-                let #scope = #builder.root(#root_key, #name_string, Self::__GW_DEFINITION)?;
-                let #interface = Self::__gw_declare(#builder, #scope, (#(#config_values,)*))?;
-                Self::__gw_bind(#builder, &#interface, (#(#binding_values,)*))?;
+                let #scope = #builder.root(#root_key, #name_string, <Self as #gw::ModuleDefinition>::DEFINITION)?;
+                let #interface = <Self as #gw::ModuleDefinition>::declare(#builder, #scope, (#(#config_values,)*))?;
+                <Self as #gw::ModuleDefinition>::bind(#builder, &#interface, (#(#binding_values,)*))?;
                 Ok(#interface)
             }
+        }
 
-            #[doc(hidden)]
-            pub const __GW_DEFINITION: &'static str = concat!(module_path!(), "::", #name_string);
+        impl #gw::ModuleDefinition for #name {
+            type Construction = (#(#config_types,)*);
+            type Bindings = (#(#binding_types,)*);
+            const DEFINITION: &'static str = concat!(module_path!(), "::", #root_key);
 
-            #[doc(hidden)]
             #[allow(unused_variables)]
-            pub fn __gw_declare(
+            fn declare(
                 #builder: &mut #gw::GraphBuilder,
                 #scope: #gw::graph::Module,
-                #defaults: (#(#config_types,)*),
+                #defaults: Self::Construction,
             ) -> #gw::Result<Self> {
                 #builder.__check_template(&#scope)?;
+                #builder.module_schema_version(&#scope, <Self as #gw::ModuleDefinition>::SCHEMA_VERSION)?;
                 let (#(#config_pattern,)*) = #defaults;
                 let #active = #scope.is_root();
                 #(#declare)*
@@ -506,11 +647,10 @@ fn expand(definition: Definition) -> Result<Tokens> {
                 })
             }
 
-            #[doc(hidden)]
-            pub fn __gw_bind(
+            fn bind(
                 #builder: &mut #gw::GraphBuilder,
                 #interface: &Self,
-                #incoming_args: (#(#binding_types,)*),
+                #incoming_args: Self::Bindings,
             ) -> #gw::Result<()> {
                 let (#(#binding_pattern,)*) = #incoming_args;
                 #(#bind_statements)*
@@ -544,7 +684,14 @@ impl Generator {
                     slot: self.phases.slot(),
                     inline,
                     exposed: !matches!(item.visibility, Visibility::Inherited),
-                    value: matches!(item.kind, Kind::Input { .. } | Kind::Node { .. }),
+                    value: matches!(
+                        item.kind,
+                        Kind::Input { .. }
+                            | Kind::Node { .. }
+                            | Kind::Conditional { .. }
+                            | Kind::Constant { .. }
+                            | Kind::Alias { .. }
+                    ),
                 },
             );
         }
@@ -602,7 +749,47 @@ impl Generator {
                 self.phases.declare.push(quote! {
                     let #slot = #builder.input::<#ty>(&#scope, #key, #name, #default, #options)?;
                 });
+                if let Some((_, range)) = item.options.iter().find(|(option, _)| option == "range")
+                {
+                    let bounds = self.phases.slot();
+                    self.phases.declare.push(quote! {
+                        let #bounds = #range;
+                        #builder.validate_input(#slot, stringify!(#range), move |value: &#ty| {
+                            #bounds.contains(value).then_some(()).ok_or("value is outside its declared range")
+                        })?;
+                    });
+                }
                 Ok(quote!(#gw::Input<#ty>))
+            }
+            Kind::Constant { ty, value } => {
+                let options = options(item, &gw, quote!("constant@1"), quote!(false), false)?;
+                self.phases.declare.push(quote! {
+                    let #slot = #builder.constant::<#ty>(&#scope, #key, #name, #value, #options)?;
+                });
+                Ok(quote!(#gw::Node<#ty>))
+            }
+            Kind::Alias { ty, target } => {
+                check_no_options(item)?;
+                let public = !matches!(item.visibility, Visibility::Inherited);
+                let target = target.render(names, &gw, &mut self.phases)?;
+                self.phases.declare.push(quote! {
+                    let #slot = #builder.alias::<#ty>(&#scope, #key, #name, #public)?;
+                });
+                self.phases
+                    .wire
+                    .push(quote!(#builder.bind(#slot, #target)?;));
+                Ok(quote!(#gw::Node<#ty>))
+            }
+            Kind::Validate { function, args } => {
+                check_no_options(item)?;
+                let args = args
+                    .iter()
+                    .map(|reference| reference.render(names, &gw, &mut self.phases))
+                    .collect::<Result<Vec<_>>>()?;
+                self.phases.wire.push(
+                    quote!(#builder.validate_candidate(&#scope, #name, (#(#args,)*), #function)?;),
+                );
+                Ok(quote!(()))
             }
             Kind::Node {
                 ty,
@@ -612,7 +799,7 @@ impl Generator {
             } => {
                 let args = args
                     .iter()
-                    .map(|reference| reference.render(names, &gw))
+                    .map(|reference| reference.render(names, &gw, &mut self.phases))
                     .collect::<Result<Vec<_>>>()?;
                 let output = if reachable {
                     quote!(#active)
@@ -627,11 +814,8 @@ impl Generator {
                     env!("CARGO_PKG_VERSION")
                 ));
                 let options = options(item, &gw, implementation, output, false)?;
-                let reserve = ty
-                    .as_ref()
-                    .map_or_else(|| quote!(reserve), |ty| quote!(reserve::<#ty>));
                 self.phases.declare.push(quote! {
-                    let #slot = #builder.#reserve(&#scope, #key, #name, #options)?;
+                    let #slot = #builder.reserve::<#ty>(&#scope, #key, #name, #options)?;
                 });
                 let define = if *fallible {
                     quote!(try_define)
@@ -641,6 +825,41 @@ impl Generator {
                 self.phases
                     .wire
                     .push(quote!(#builder.#define(#slot, (#(#args,)*), #function)?;));
+                Ok(quote!(#gw::Node<#ty>))
+            }
+            Kind::Conditional { ty, selector, arms } => {
+                let selector = selector.render(names, &gw, &mut self.phases)?;
+                let (patterns, alternatives): (Vec<_>, Vec<_>) = arms
+                    .iter()
+                    .map(|(pattern, value)| {
+                        Ok((pattern, value.render(names, &gw, &mut self.phases)?))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .unzip();
+                let indices = 0..patterns.len();
+                let output = if reachable {
+                    quote!(#active)
+                } else {
+                    quote!(false)
+                };
+                let implementation = quote!(concat!(
+                    module_path!(),
+                    "::match ",
+                    stringify!(#(#patterns),*)
+                ));
+                let options = options(item, &gw, implementation, output, false)?;
+                self.phases.declare.push(quote! {
+                    let #slot = #builder.reserve::<#ty>(&#scope, #key, #name, #options)?;
+                });
+                self.phases.wire.push(quote! {
+                    #builder.define_conditional(
+                        #slot,
+                        #selector,
+                        [#(::core::convert::Into::<#gw::Node<#ty>>::into(#alternatives)),*],
+                        |selector| match selector { #(#patterns => #indices,)* },
+                    )?;
+                });
                 Ok(quote!(#gw::Node<#ty>))
             }
             Kind::Inline(items) => {
@@ -678,14 +897,20 @@ impl Generator {
                 check_no_options(item)?;
                 let child = self.phases.slot();
                 let ty = &instance.ty;
-                let (config, bindings) = instance.partition(names, &BTreeSet::new())?;
+                let InstanceArgs {
+                    config,
+                    bindings,
+                    captures,
+                    ..
+                } = instance.partition(names, &BTreeSet::new(), &mut self.phases)?;
                 self.phases.declare.push(quote! {
-                    let #child = #builder.module(&#scope, #key, #name, #ty::__GW_DEFINITION)?;
-                    let #slot = #ty::__gw_declare(#builder, #child, (#(#config,)*))?;
+                    #(#captures)*
+                    let #child = #builder.module(&#scope, #key, #name, <#ty as #gw::ModuleDefinition>::DEFINITION)?;
+                    let #slot = <#ty as #gw::ModuleDefinition>::declare(#builder, #child, (#(#config,)*))?;
                 });
                 self.phases
                     .wire
-                    .push(quote!(#ty::__gw_bind(#builder, &#slot, (#(#bindings,)*))?;));
+                    .push(quote!(<#ty as #gw::ModuleDefinition>::bind(#builder, &#slot, (#(#bindings,)*))?;));
                 Ok(quote!(#ty))
             }
             Kind::Collection {
@@ -699,23 +924,49 @@ impl Generator {
                 let child = self.phases.slot();
                 let key_slot = self.phases.slot();
                 let member = self.phases.slot();
+                let declared = self.phases.slot();
                 let ty = &instance.ty;
                 let mut pattern_names = PatternNames::default();
                 pattern_names.visit_pat(pattern);
-                let (config, bindings) = instance.partition(names, &pattern_names.0)?;
+                let InstanceArgs {
+                    config,
+                    bindings,
+                    captures,
+                    keys,
+                } = instance.partition(names, &pattern_names.0, &mut self.phases)?;
+                let saved = self.phases.slot();
+                let (before_loop, within_loop, wire_pattern, wire_members) = if keys.is_empty() {
+                    (
+                        quote!(),
+                        quote!(),
+                        quote!((_, #member)),
+                        quote!(#slot.iter()),
+                    )
+                } else {
+                    (
+                        quote!(let mut #saved = ::std::vec::Vec::new();),
+                        quote!(#saved.push((#(#keys,)*));),
+                        quote!(((_, #member), (#(#keys,)*))),
+                        quote!(#slot.iter().zip(#saved)),
+                    )
+                };
                 self.phases.declare.push(quote! {
                     let #collection = #builder.collection(&#scope, #key, #name)?;
-                    let mut #slot = #gw::ModuleCollection::<#ty>::__new(&#collection);
+                    let mut #declared = ::std::vec::Vec::new();
+                    #before_loop
                     for #pattern in #values {
+                        #(#captures)*
+                        #within_loop
                         let #key_slot: #gw::graph::CollectionKey = ::core::convert::Into::into(#member_key);
-                        let #child = #builder.module(&#collection, &#key_slot.key, &#key_slot.name, #ty::__GW_DEFINITION)?;
-                        let #member = #ty::__gw_declare(#builder, #child, (#(#config,)*))?;
-                        #slot.__push(#key_slot.key, #member);
+                        let #child = #builder.module(&#collection, &#key_slot.key, &#key_slot.name, <#ty as #gw::ModuleDefinition>::DEFINITION)?;
+                        let #member = <#ty as #gw::ModuleDefinition>::declare(#builder, #child, (#(#config,)*))?;
+                        #declared.push(#member);
                     }
+                    let #slot = #builder.collection_interfaces(&#collection, #declared)?;
                 });
                 self.phases.wire.push(quote! {
-                    for (_, #member) in #slot.iter() {
-                        #ty::__gw_bind(#builder, #member, (#(#bindings,)*))?;
+                    for #wire_pattern in #wire_members {
+                        <#ty as #gw::ModuleDefinition>::bind(#builder, #member, (#(#bindings,)*))?;
                     }
                 });
                 Ok(quote!(#gw::ModuleCollection<#ty>))
@@ -748,7 +999,11 @@ fn options(
         ("policy", quote!(#gw::value::Policy::EXACT)),
         ("output", output),
     ]);
-    let mut fields = BTreeMap::from([("label", quote!(#name)), ("description", quote!(""))]);
+    let mut fields = BTreeMap::from([
+        ("label", quote!(#name)),
+        ("description", quote!("")),
+        ("unit", quote!(None)),
+    ]);
     let mut seen = BTreeSet::new();
     for (field, expr) in &item.options {
         let ident = field.to_string();
@@ -756,6 +1011,8 @@ fn options(
             return Err(Error::new(field.span(), "duplicate graph option"));
         }
         match ident.as_str() {
+            "range" if input => {}
+            "unit" if input => *fields.get_mut("unit").unwrap() = quote!(Some(#expr)),
             "output" if input => {
                 return Err(Error::new(field.span(), "inputs cannot be marked outputs"));
             }
@@ -770,9 +1027,9 @@ fn options(
         ["implementation", "policy", "output"].map(|key| &node[key]);
     let node = quote!(#gw::graph::NodeOptions { implementation: #implementation, policy: #policy, public: #public, output: #output });
     if input {
-        let [label, description] = ["label", "description"].map(|key| &fields[key]);
+        let [label, description, unit] = ["label", "description", "unit"].map(|key| &fields[key]);
         Ok(
-            quote!(#gw::graph::InputOptions { node: #node, label: #label, description: #description }),
+            quote!(#gw::graph::InputOptions { node: #node, label: #label, description: #description, unit: #unit }),
         )
     } else {
         Ok(node)
@@ -789,18 +1046,35 @@ impl<'ast> Visit<'ast> for PatternNames {
     }
 }
 
-fn handle_path(expression: &Expr, fields: &mut Vec<Ident>) -> Option<Ident> {
+fn handle_path(expression: &Expr) -> Option<Reference> {
     match expression {
-        Expr::Path(path) if path.qself.is_none() => path.path.get_ident().cloned(),
-        Expr::Paren(paren) => handle_path(&paren.expr, fields),
-        Expr::Group(group) => handle_path(&group.expr, fields),
+        Expr::Path(path) if path.qself.is_none() => Some(Reference {
+            base: path.path.get_ident()?.clone(),
+            fields: Vec::new(),
+            member: None,
+            keyed: false,
+        }),
+        Expr::Paren(paren) => handle_path(&paren.expr),
+        Expr::Group(group) => handle_path(&group.expr),
         Expr::Field(field) => {
             let Member::Named(name) = &field.member else {
                 return None;
             };
-            let base = handle_path(&field.base, fields)?;
+            let mut reference = handle_path(&field.base)?;
+            let fields = reference
+                .member
+                .as_mut()
+                .map_or(&mut reference.fields, |(_, fields)| fields);
             fields.push(name.clone());
-            Some(base)
+            Some(reference)
+        }
+        Expr::Index(index) => {
+            let mut reference = handle_path(&index.expr)?;
+            if reference.member.is_some() {
+                return None;
+            }
+            reference.member = Some((Selection::Key(index.index.clone()), Vec::new()));
+            Some(reference)
         }
         _ => None,
     }
@@ -822,35 +1096,63 @@ fn resolve_path(member: &MemberName, fields: &[Ident]) -> Result<Tokens> {
     Ok(quote!(#slot #(.#fields)*))
 }
 
+#[derive(Default)]
+struct InstanceArgs {
+    config: Vec<Tokens>,
+    bindings: Vec<Tokens>,
+    captures: Vec<Tokens>,
+    keys: Vec<Ident>,
+}
+
 impl Instance {
     fn partition(
         &self,
         names: &Names,
         shadowed: &BTreeSet<String>,
-    ) -> Result<(Vec<Tokens>, Vec<Tokens>)> {
-        let entries = self
-            .args
-            .iter()
-            .map(|arg| {
-                let mut fields = Vec::new();
-                if let Some(base) = handle_path(arg, &mut fields) {
-                    let name = readable(&base).value();
-                    if let Some(member) = names.get(&name).filter(|member| {
-                        !shadowed.contains(&name) && (member.value || !fields.is_empty())
-                    }) {
-                        let reference = resolve_path(member, &fields)?;
-                        return Ok((quote!(()), quote!(::core::convert::Into::into(#reference))));
+        phases: &mut Phases,
+    ) -> Result<InstanceArgs> {
+        let mut args = InstanceArgs::default();
+        for arg in &self.args {
+            let reference = handle_path(arg).filter(|reference| {
+                let name = readable(&reference.base).value();
+                names.get(&name).is_some_and(|member| {
+                    !shadowed.contains(&name)
+                        && (member.value
+                            || !reference.fields.is_empty()
+                            || reference.member.is_some())
+                })
+            });
+            if let Some(reference) = reference {
+                let base = &names[&readable(&reference.base).value()];
+                let path = resolve_path(base, &reference.fields)?;
+                let binding = if let Some((Selection::Key(expr), members)) = reference.member {
+                    if members.is_empty() {
+                        return Err(Error::new_spanned(
+                            expr,
+                            "expected a public member after the key",
+                        ));
                     }
-                }
-                Ok((quote!(#arg), quote!(())))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(entries.into_iter().unzip())
+                    let key = phases.slot();
+                    args.captures.push(capture_key(&key, &expr));
+                    args.keys.push(key.clone());
+                    quote!(#path.__build_member(&#key)? #(.#members)*)
+                } else {
+                    path
+                };
+                args.config.push(quote!(()));
+                args.bindings
+                    .push(quote!(::core::convert::Into::into(#binding)));
+            } else {
+                args.config.push(quote!(#arg));
+                args.bindings.push(quote!(()));
+            }
+        }
+        Ok(args)
     }
 }
 
 impl Reference {
-    fn render(&self, names: &Names, gw: &Tokens) -> Result<Tokens> {
+    fn render(&self, names: &Names, gw: &Tokens, phases: &mut Phases) -> Result<Tokens> {
         let base = names.get(&readable(&self.base).value()).ok_or_else(|| {
             Error::new(
                 self.base.span(),
@@ -858,7 +1160,12 @@ impl Reference {
             )
         })?;
         let path = resolve_path(base, &self.fields)?;
-        if let Some(members) = &self.projection {
+        if let Some((selection, members)) = &self.member {
+            if let Selection::Key(expr) = selection {
+                let key = phases.slot();
+                phases.declare.push(capture_key(&key, expr));
+                return Ok(quote!(#path.__build_member(&#key)? #(.#members)*));
+            }
             let item = internal("__gw_member");
             let projection = quote!(#path.project(|#item| ::core::convert::Into::<#gw::Node<_>>::into(#item #(.#members)*)));
             if self.keyed {
@@ -869,4 +1176,8 @@ impl Reference {
             Ok(path)
         }
     }
+}
+
+fn capture_key(key: &Ident, expr: &Expr) -> Tokens {
+    quote!(let #key = ::std::borrow::ToOwned::to_owned(::core::convert::AsRef::<str>::as_ref(&#expr));)
 }

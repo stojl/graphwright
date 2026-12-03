@@ -2,17 +2,13 @@ use super::{
     adapter::{Shape, Slots, domain_error},
     *,
 };
+use crate::identity::occurrence;
 use crate::{
     build,
     value::{Registry, ValueComparison, downcast},
 };
 use serde::de::DeserializeOwned;
-use std::{
-    any::type_name,
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+use std::any::type_name;
 
 fn child_id(parent: &str, kind: char, key: &str) -> String {
     format!("{parent}/{kind}{}:{key}", key.len())
@@ -37,11 +33,18 @@ struct PendingNode {
     id: NodeId,
     metadata: NodeDescription,
     default: Option<Erased>,
+    constant: Option<Erased>,
     validator: Option<Arc<Validator>>,
     arguments: Vec<Slots>,
-    operation: Option<Arc<Operation>>,
-    configuration_signature: Option<blake3::Hash>,
+    operation: Option<Computation>,
+    configuration_signature: Option<String>,
     callable_type: Option<TypeId>,
+}
+
+enum Source {
+    Computed,
+    Input(InputDescription, Option<Erased>),
+    Constant(Erased),
 }
 
 struct PendingPort {
@@ -50,6 +53,13 @@ struct PendingPort {
     module: ModuleId,
     name: String,
     binding: Option<usize>,
+    alias: bool,
+    public: bool,
+}
+
+struct PendingValidator {
+    arguments: Vec<Slots>,
+    operation: Arc<Operation>,
 }
 
 enum Pending {
@@ -73,7 +83,7 @@ impl TypedEntry {
 }
 
 pub struct GraphBuilder {
-    owner: u64,
+    owner: GraphRevisionId,
     root: Option<ModuleId>,
     modules: BTreeMap<ModuleId, ModuleDescription>,
     module_keys: BTreeMap<ModuleId, BTreeSet<String>>,
@@ -81,6 +91,7 @@ pub struct GraphBuilder {
     entries: Vec<TypedEntry>,
     registry: Registry,
     build_version: Option<String>,
+    validations: BTreeMap<String, PendingValidator>,
 }
 
 impl Default for GraphBuilder {
@@ -92,7 +103,7 @@ impl Default for GraphBuilder {
 impl GraphBuilder {
     pub fn new() -> Self {
         Self {
-            owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            owner: GraphRevisionId(occurrence()),
             root: None,
             modules: BTreeMap::new(),
             module_keys: BTreeMap::new(),
@@ -100,6 +111,7 @@ impl GraphBuilder {
             entries: Vec::new(),
             registry: Registry::default(),
             build_version: None,
+            validations: BTreeMap::new(),
         }
     }
 
@@ -152,6 +164,14 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// Register comparison independently of persistence support.
+    pub fn register_comparator<T: Value>(
+        &mut self,
+        compare: impl Fn(&T, &T, Policy) -> ValueComparison + Send + Sync + 'static,
+    ) {
+        self.registry.register_comparator(compare);
+    }
+
     fn check_schema<T: Value>(&self, schema: &str) -> Result<()> {
         if schema.is_empty() {
             return Err(build("schema identity must be nonempty"));
@@ -181,6 +201,7 @@ impl GraphBuilder {
                 name: name.into(),
                 local_key: key.into(),
                 definition: definition.into(),
+                schema_version: 1,
                 parent: None,
                 entries: BTreeMap::new(),
                 members: None,
@@ -191,6 +212,7 @@ impl GraphBuilder {
             owner: self.owner,
             id,
             root: true,
+            path: String::new(),
         })
     }
 
@@ -208,6 +230,35 @@ impl GraphBuilder {
         self.add_module(parent, key, name, "collection@1", true)
     }
 
+    /// Attach typed interfaces to a collection's declared member keys and order.
+    pub fn collection_interfaces<M>(
+        &self,
+        collection: &Module,
+        interfaces: impl IntoIterator<Item = M>,
+    ) -> Result<ModuleCollection<M>> {
+        let metadata = self.check_module(collection)?;
+        let members = metadata
+            .members
+            .as_ref()
+            .ok_or_else(|| build(format!("{} is not a collection", metadata.path)))?;
+        let count_error = || {
+            build(format!(
+                "interface count differs from membership at {}",
+                metadata.path
+            ))
+        };
+        let mut interfaces = interfaces.into_iter();
+        let mut typed = ModuleCollection::new(collection);
+        for id in members {
+            let interface = interfaces.next().ok_or_else(count_error)?;
+            typed.push(self.modules[id].local_key.clone(), interface);
+        }
+        if interfaces.next().is_some() {
+            return Err(count_error());
+        }
+        Ok(typed)
+    }
+
     fn add_module(
         &mut self,
         parent: &Module,
@@ -219,6 +270,18 @@ impl GraphBuilder {
         if definition.is_empty() {
             return Err(build("module definition identity must be nonempty"));
         }
+        if let Some(first) = self
+            .check_module(parent)?
+            .members
+            .as_ref()
+            .and_then(|members| members.first())
+            && self.modules[first].definition != definition
+        {
+            return Err(build(format!(
+                "collection {} requires one module definition",
+                self.modules[&parent.id].path
+            )));
+        }
         let path = self.check_child(parent, key, name)?;
         let id = ModuleId(child_id(parent.id.as_str(), 'm', key));
         let owner = self.modules.get_mut(&parent.id).unwrap();
@@ -229,10 +292,11 @@ impl GraphBuilder {
         self.modules.insert(
             id.clone(),
             ModuleDescription {
-                path,
+                path: path.clone(),
                 name: name.into(),
                 local_key: key.into(),
                 definition: definition.into(),
+                schema_version: 1,
                 parent: Some(parent.id.clone()),
                 entries: BTreeMap::new(),
                 members: collection.then(Vec::new),
@@ -242,6 +306,7 @@ impl GraphBuilder {
             owner: self.owner,
             id,
             root: false,
+            path,
         })
     }
 
@@ -250,6 +315,16 @@ impl GraphBuilder {
             .get(&module.id)
             .filter(|_| module.owner == self.owner)
             .ok_or_else(|| build("module belongs to another builder"))
+    }
+
+    /// Record the semantic state schema of a module template instance.
+    pub fn module_schema_version(&mut self, module: &Module, version: u32) -> Result<()> {
+        self.check_module(module)?;
+        if version == 0 {
+            return Err(build("module schema version must be positive"));
+        }
+        self.modules.get_mut(&module.id).unwrap().schema_version = version;
+        Ok(())
     }
 
     fn check_child(&mut self, module: &Module, key: &str, name: &str) -> Result<String> {
@@ -264,7 +339,10 @@ impl GraphBuilder {
         if keys.contains(key) {
             return Err(build(format!("duplicate key {key:?} at {path}")));
         }
-        if self.modules[&module.id].entries.contains_key(name) || port_exists {
+        if self.modules[&module.id].entries.contains_key(name)
+            || port_exists
+            || self.validations.contains_key(&path)
+        {
             return Err(build(format!("duplicate name at {path}")));
         }
         keys.insert(key.into());
@@ -303,6 +381,34 @@ impl GraphBuilder {
             module: module.id.clone(),
             name: name.into(),
             binding: None,
+            alias: false,
+            public: false,
+        })))
+    }
+
+    /// Reserve a read-only alias. Bind it to a typed handle before compiling.
+    pub fn alias<T: Value>(
+        &mut self,
+        module: &Module,
+        key: &str,
+        name: &str,
+        public: bool,
+    ) -> Result<Node<T>> {
+        let path = self.check_child(module, key, name)?;
+        let id = PortId(child_id(module.id.as_str(), 'a', key));
+        self.modules
+            .get_mut(&module.id)
+            .unwrap()
+            .entries
+            .insert(name.into(), Entry::Alias(id.clone()));
+        Ok(self.push(Pending::Port(PendingPort {
+            id,
+            path,
+            module: module.id.clone(),
+            name: name.into(),
+            binding: None,
+            alias: true,
+            public,
         })))
     }
 
@@ -318,7 +424,7 @@ impl GraphBuilder {
         let index = self.slot(port.raw)?;
         let target = self.slot(target.into().raw)?;
         let Pending::Port(port) = &mut self.entries[index].entry else {
-            return Err(build("only incoming dependencies can be bound"));
+            return Err(build("only incoming dependencies and aliases can be bound"));
         };
         if port.binding.is_some() {
             return Err(build(format!(
@@ -337,7 +443,7 @@ impl GraphBuilder {
         name: &str,
         options: NodeOptions<'_>,
     ) -> Result<Node<T>> {
-        self.add_node(module, key, name, options, None, None)
+        self.add_node(module, key, name, options, Source::Computed)
     }
 
     pub fn input<T: Value>(
@@ -355,6 +461,7 @@ impl GraphBuilder {
                 options.label.into()
             },
             description: options.description.into(),
+            unit: options.unit.map(str::to_owned),
             has_default: default.is_some(),
             default: None,
             validation: None,
@@ -364,9 +471,26 @@ impl GraphBuilder {
             key,
             name,
             options.node,
-            Some(metadata),
-            default.map(|value| Arc::new(value) as Erased),
+            Source::Input(metadata, default.map(|value| Arc::new(value) as Erased)),
         )?))
+    }
+
+    /// Record immutable construction-time data as a graph-owned source.
+    pub fn constant<T: Value>(
+        &mut self,
+        module: &Module,
+        key: &str,
+        name: &str,
+        value: T,
+        options: NodeOptions<'_>,
+    ) -> Result<Node<T>> {
+        self.add_node(
+            module,
+            key,
+            name,
+            options,
+            Source::Constant(Arc::new(value)),
+        )
     }
 
     fn add_node<T: Value>(
@@ -375,15 +499,14 @@ impl GraphBuilder {
         key: &str,
         name: &str,
         options: NodeOptions<'_>,
-        input: Option<InputDescription>,
-        default: Option<Erased>,
+        source: Source,
     ) -> Result<Node<T>> {
         if options.implementation.is_empty() || !options.policy.valid() {
             return Err(build(format!(
                 "invalid implementation identity or comparison policy for {name}"
             )));
         }
-        if input.is_some() && options.output {
+        if matches!(source, Source::Input(..)) && options.output {
             return Err(build(format!("input {name} cannot be marked an output")));
         }
         self.check_module(module)?;
@@ -392,10 +515,10 @@ impl GraphBuilder {
         }
         let path = self.check_child(module, key, name)?;
         let id = NodeId(child_id(module.id.as_str(), 'n', key));
-        let entry = if input.is_some() {
-            Entry::Input(id.clone())
-        } else {
-            Entry::Computation(id.clone())
+        let (entry, input, default, constant) = match source {
+            Source::Computed => (Entry::Computation(id.clone()), None, None, None),
+            Source::Input(input, default) => (Entry::Input(id.clone()), Some(input), default, None),
+            Source::Constant(value) => (Entry::Constant(id.clone()), None, None, Some(value)),
         };
         self.modules
             .get_mut(&module.id)
@@ -417,13 +540,17 @@ impl GraphBuilder {
                 public: options.public,
                 output: options.output,
                 input,
+                constant: constant.is_some(),
+                constant_value: None,
                 dependencies: Vec::new(),
                 arguments: Vec::new(),
                 incoming: Vec::new(),
                 configuration: None,
                 fallible: false,
+                conditional: false,
             },
             default,
+            constant,
             validator: None,
             arguments: Vec::new(),
             operation: None,
@@ -442,9 +569,9 @@ impl GraphBuilder {
         configuration: impl Serialize,
     ) -> Result<()> {
         let data = serde_json::to_value(configuration)?;
-        let signature = blake3::hash(&serde_json::to_vec(&data)?);
+        let signature = serde_json::to_string(&data)?;
         let pending = self.pending_node(node.raw)?;
-        if pending.metadata.input.is_some() {
+        if pending.metadata.input.is_some() || pending.metadata.constant {
             return Err(build(
                 "operation configuration requires a computational node",
             ));
@@ -464,10 +591,44 @@ impl GraphBuilder {
             return Err(build("validator identity must be nonempty"));
         }
         let node = self.pending_node(input.0.raw)?;
+        if node.validator.is_some() {
+            return Err(build(format!(
+                "multiple validators for {}",
+                node.metadata.path
+            )));
+        }
         node.metadata.input.as_mut().unwrap().validation = Some(version.into());
         node.validator = Some(Arc::new(move |value| {
             validate(downcast(value)?).map_err(|error| crate::state(error.to_string()))
         }));
+        Ok(())
+    }
+
+    /// Validate a candidate using borrowed inputs. Missing dependencies leave
+    /// the constraint pending. Computed dependencies are rejected at compile time.
+    pub fn validate_candidate<F: 'static, E: fmt::Display + 'static>(
+        &mut self,
+        module: &Module,
+        rule: &str,
+        args: impl Arguments<F, (), std::result::Result<(), E>>,
+        function: F,
+    ) -> Result<()> {
+        let arguments = args.slots();
+        for &slot in arguments.iter().flat_map(|argument| &argument.slots) {
+            self.slot(slot)?;
+        }
+        let path = self.check_child(module, rule, rule)?;
+        self.validations.insert(
+            path,
+            PendingValidator {
+                arguments,
+                operation: args.operation(function, |value| {
+                    value
+                        .map(Computed::new)
+                        .map_err(|error| error.to_string().into())
+                }),
+            },
+        );
         Ok(())
     }
 
@@ -480,7 +641,7 @@ impl GraphBuilder {
         self.define_operation::<F>(
             output.raw,
             args.slots(),
-            args.operation(function, Ok),
+            Computation::Apply(args.operation(function, |value| Ok(Computed::new(value)))),
             false,
         )
     }
@@ -494,7 +655,9 @@ impl GraphBuilder {
         self.define_operation::<F>(
             output.raw,
             args.slots(),
-            args.operation(function, |value| value.map_err(domain_error)),
+            Computation::Apply(args.operation(function, |value| {
+                value.map(Computed::new).map_err(domain_error)
+            })),
             true,
         )
     }
@@ -512,6 +675,70 @@ impl GraphBuilder {
         Ok(output)
     }
 
+    /// Publish structured diagnostics alongside a successful computed value.
+    pub fn define_report<T: Value, F: 'static>(
+        &mut self,
+        output: Node<T>,
+        args: impl Arguments<F, T, Computed<T>>,
+        function: F,
+    ) -> Result<()> {
+        self.define_operation::<F>(
+            output.raw,
+            args.slots(),
+            Computation::Apply(args.operation(function, Ok)),
+            false,
+        )
+    }
+
+    /// Publish a successful value with diagnostics or preserve a domain failure.
+    pub fn try_define_report<T: Value, F: 'static, E: Value + fmt::Display>(
+        &mut self,
+        output: Node<T>,
+        args: impl Arguments<F, T, std::result::Result<Computed<T>, E>>,
+        function: F,
+    ) -> Result<()> {
+        self.define_operation::<F>(
+            output.raw,
+            args.slots(),
+            Computation::Apply(args.operation(function, |value| value.map_err(domain_error))),
+            true,
+        )
+    }
+
+    /// Validate all possible predecessors, then demand only the selected branch
+    /// during evaluation. The selector returns an index into `alternatives`.
+    pub fn define_conditional<S: Value, T: Value, F, const N: usize>(
+        &mut self,
+        output: Node<T>,
+        selector: impl Into<Node<S>>,
+        alternatives: [Node<T>; N],
+        select: F,
+    ) -> Result<()>
+    where
+        F: Fn(&S) -> usize + Send + Sync + 'static,
+    {
+        if N == 0 {
+            return Err(build("a conditional requires at least one branch"));
+        }
+        let arguments = std::iter::once(selector.into().slots())
+            .chain(alternatives.iter().map(Dependency::slots))
+            .collect();
+        self.define_operation::<F>(
+            output.raw,
+            arguments,
+            Computation::Conditional(Arc::new(move |value| {
+                let index = select(downcast(value)?);
+                if index >= N {
+                    return Err(crate::state(format!(
+                        "conditional selected unknown branch {index}"
+                    )));
+                }
+                Ok(index)
+            })),
+            false,
+        )
+    }
+
     fn pending_node(&mut self, raw: Slot) -> Result<&mut PendingNode> {
         let index = self.slot(raw)?;
         match &mut self.entries[index].entry {
@@ -524,7 +751,7 @@ impl GraphBuilder {
         &mut self,
         raw: Slot,
         arguments: Vec<Slots>,
-        operation: Arc<Operation>,
+        operation: Computation,
         fallible: bool,
     ) -> Result<()> {
         for arg in &arguments {
@@ -533,13 +760,14 @@ impl GraphBuilder {
             }
         }
         let node = self.pending_node(raw)?;
-        if node.metadata.input.is_some() || node.operation.is_some() {
+        if node.metadata.input.is_some() || node.metadata.constant || node.operation.is_some() {
             return Err(build(format!(
                 "multiple definitions for {}",
                 node.metadata.path
             )));
         }
         node.metadata.fallible = fallible;
+        node.metadata.conditional = matches!(operation, Computation::Conditional(_));
         node.metadata.callable = Some(type_name::<F>().into());
         node.callable_type = Some(TypeId::of::<F>());
         node.arguments = arguments;
@@ -552,18 +780,46 @@ impl GraphBuilder {
             .root
             .clone()
             .ok_or_else(|| build("graph has no root module"))?;
+        for collection in self.modules.values() {
+            let Some(first) = collection
+                .members
+                .as_ref()
+                .and_then(|members| members.first())
+            else {
+                continue;
+            };
+            let members = collection
+                .members
+                .as_ref()
+                .expect("collection contains member");
+            let expected = self.modules[first].schema_version;
+            if members
+                .iter()
+                .any(|id| self.modules[id].schema_version != expected)
+            {
+                return Err(build(format!(
+                    "collection {} requires one module schema version",
+                    collection.path
+                )));
+            }
+        }
+        let build_version = self
+            .build_version
+            .unwrap_or_else(|| concat!("graphwright@", env!("CARGO_PKG_VERSION")).into());
         let resolved = resolve_ports(&self.entries)?;
         let mut descriptions = BTreeMap::new();
         let mut ports = BTreeMap::new();
         let mut nodes = BTreeMap::new();
-        let mut by_slot = Vec::with_capacity(self.entries.len());
+        let by_slot: Vec<_> = resolved
+            .iter()
+            .map(|&index| resolved_id(&self.entries, index).clone())
+            .collect();
         let mut by_id = BTreeMap::new();
 
         for (index, typed) in self.entries.iter().enumerate() {
             let codec = self.registry.codecs.get(&typed.type_id).cloned();
             let schema = codec.as_ref().map(|codec| codec.schema.clone());
-            let id = resolved_id(&self.entries, resolved[index]);
-            by_slot.push(id.clone());
+            let id = &by_slot[index];
             match &typed.entry {
                 Pending::Port(port) => {
                     let binding = match &self.entries[port.binding.unwrap()].entry {
@@ -580,6 +836,8 @@ impl GraphBuilder {
                             rust_type: typed.rust_type.into(),
                             binding,
                             resolved: id.clone(),
+                            alias: port.alias,
+                            public: port.public,
                         },
                     );
                 }
@@ -587,34 +845,48 @@ impl GraphBuilder {
                     let mut metadata = node.metadata.clone();
                     metadata.schema = schema;
                     if let Some(input) = &mut metadata.input {
-                        if let Some(default) = &node.default {
-                            validate_input(&metadata.path, node.validator.as_deref(), default)?;
-                            if let Some(codec) = &codec {
-                                input.default = Some(codec.encode(default)?);
-                            }
+                        if let Some(default) = &node.default
+                            && let Some(codec) = &codec
+                        {
+                            input.default = Some(codec.encode(default)?);
                         }
+                    } else if let Some(value) = &node.constant {
+                        metadata.constant_value = codec
+                            .as_ref()
+                            .map(|codec| codec.encode(value))
+                            .transpose()?;
                     } else if node.operation.is_none() {
                         return Err(build(format!("undefined node {}", metadata.path)));
                     }
 
+                    let mut argument_nodes = Vec::new();
                     for argument in &node.arguments {
-                        let mut inputs = Vec::with_capacity(argument.slots.len());
                         for slot in &argument.slots {
-                            inputs.push(resolved_id(&self.entries, resolved[slot.index]).clone());
                             if let Pending::Port(port) = &self.entries[slot.index].entry {
                                 metadata.incoming.push(port.id.clone());
                             }
                         }
-                        metadata.dependencies.extend(inputs.iter().cloned());
-                        metadata.arguments.push(match &argument.shape {
-                            Shape::Scalar => Argument::Scalar(inputs.pop().unwrap()),
-                            Shape::Ordered => Argument::Ordered(inputs),
-                            Shape::Keyed(keys) => {
-                                Argument::Keyed(keys.iter().cloned().zip(inputs).collect())
-                            }
-                        });
+                        let (inputs, descriptor) = resolve_argument(argument, &by_slot);
+                        argument_nodes.extend(inputs.iter().cloned());
+                        metadata.arguments.push(descriptor);
                     }
+                    metadata.dependencies = argument_nodes
+                        .iter()
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
 
+                    let signature = node.operation.as_ref().map(|_| {
+                        Arc::new(OperationSignature::new(
+                            &build_version,
+                            &self.modules[&metadata.module],
+                            &metadata,
+                            node.callable_type,
+                            typed.type_id,
+                            node.configuration_signature.clone(),
+                        ))
+                    });
                     descriptions.insert(id.clone(), metadata);
                     by_id.insert(id.clone(), index);
                     nodes.insert(
@@ -623,26 +895,52 @@ impl GraphBuilder {
                             type_id: typed.type_id,
                             codec,
                             default: node.default.clone(),
+                            constant: node.constant.clone().map(|value| (value, occurrence())),
                             validator: node.validator.clone(),
                             operation: node.operation.clone(),
-                            configuration_signature: node.configuration_signature,
-                            callable_type: node.callable_type,
+                            signature,
+                            argument_nodes,
                         },
                     );
                 }
             }
         }
 
+        let mut validations = Vec::new();
+        let mut validation_descriptions = BTreeMap::new();
+        for (path, pending) in self.validations {
+            let (inputs, descriptors): (Vec<_>, Vec<_>) = pending
+                .arguments
+                .iter()
+                .map(|argument| resolve_argument(argument, &by_slot))
+                .unzip();
+            let dependencies: Vec<_> = inputs.into_iter().flatten().collect();
+            if let Some(node) = dependencies
+                .iter()
+                .map(|id| &descriptions[id])
+                .find(|node| node.input.is_none() && !node.constant)
+            {
+                return Err(build(format!(
+                    "validator {path} cannot use computed node {}",
+                    node.path
+                )));
+            }
+            validation_descriptions.insert(path.clone(), descriptors);
+            validations.push(CandidateValidator {
+                path,
+                dependencies,
+                operation: pending.operation,
+            });
+        }
         let (order, consumers) = topological(&descriptions)?;
         let mut description = Description {
             revision: GraphRevision(String::new()),
-            build: self
-                .build_version
-                .unwrap_or_else(|| concat!("graphwright@", env!("CARGO_PKG_VERSION")).into()),
+            build: build_version,
             root,
             modules: self.modules,
             nodes: descriptions,
             ports,
+            validations: validation_descriptions,
         };
         let digest = blake3::hash(&serde_json::to_vec(&description)?);
         description.revision = GraphRevision(digest.to_hex().to_string());
@@ -655,8 +953,27 @@ impl GraphBuilder {
             nodes,
             consumers,
             registry: self.registry,
+            validations,
         })))
     }
+}
+
+fn resolve_argument(argument: &Slots, slots: &[NodeId]) -> (Vec<NodeId>, Argument) {
+    let members: Vec<_> = argument
+        .slots
+        .iter()
+        .map(|slot| slots[slot.index].clone())
+        .collect();
+    let descriptor = match &argument.shape {
+        Shape::Scalar => Argument::Scalar(members[0].clone()),
+        Shape::Ordered(keys) => {
+            Argument::Ordered(keys.iter().cloned().zip(members.iter().cloned()).collect())
+        }
+        Shape::Keyed(keys) => {
+            Argument::Keyed(keys.iter().cloned().zip(members.iter().cloned()).collect())
+        }
+    };
+    (members, descriptor)
 }
 
 fn check_names(key: &str, name: &str) -> Result<()> {
@@ -710,7 +1027,12 @@ fn resolve_ports(entries: &[TypedEntry]) -> Result<Vec<usize>> {
                 Pending::Node(_) => break current,
                 Pending::Port(port) => {
                     let target = port.binding.ok_or_else(|| {
-                        build(format!("unbound incoming dependency {}", port.path))
+                        let kind = if port.alias {
+                            "alias"
+                        } else {
+                            "incoming dependency"
+                        };
+                        build(format!("unbound {kind} {}", port.path))
                     })?;
                     if entries[current].type_id != entries[target].type_id {
                         return Err(build(format!(

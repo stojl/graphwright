@@ -1,10 +1,16 @@
-use super::{Scenario, scenario::InputValue};
+use super::{
+    ExecutionId, ExternalArtifact, InputState, ModelLineageId, ScenarioId, scenario::InputValue,
+};
+use crate::identity::occurrence;
 use crate::{
     Graph, ModuleId, Node, NodeId, Result, Value,
-    audit::{self, Report},
-    graph::{Description, GraphRevision},
-    query, state,
-    value::{Erased, downcast},
+    audit::{self, Alignment, Report},
+    graph::{
+        Computation, ComputedValue, Description, Diagnostic, GraphRevision, GraphRevisionId,
+        OperationSignature,
+    },
+    query,
+    value::{Erased, Policy, downcast},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -38,6 +44,8 @@ pub struct ExecutionSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Input,
+    Constant,
+    MissingInput,
     Evaluated,
     Reused,
     Failed,
@@ -45,20 +53,53 @@ pub enum Outcome {
     Skipped,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Content retention for the completed execution. All demanded nodes keep their
+/// outcome and provenance regardless of this policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Retention {
+    #[default]
+    Targets,
+    All,
+    Evidence,
+}
+
+/// State of a typed result in a completed execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultState {
+    NotRequested,
+    MissingInput,
+    Ready,
+    Failed,
+    Blocked,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DependencyRevision {
     pub node: NodeId,
     pub value_revision: Uuid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    pub node: NodeId,
+    pub value_revision: Uuid,
+    pub producer: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     pub execution: Uuid,
     pub graph: GraphRevision,
+    #[serde(default)]
+    pub graph_revision_id: GraphRevisionId,
     pub structure: Option<Uuid>,
     pub scenario: Uuid,
     pub value_revision: Uuid,
     pub dependencies: Vec<DependencyRevision>,
+    /// Origin executions corresponding to the dependency versions above.
+    #[serde(default)]
+    pub dependency_producers: Vec<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,6 +116,15 @@ pub struct NodeRecord {
     )]
     pub error_details: Option<Json>,
     pub blocked_by: Vec<NodeId>,
+    #[serde(default)]
+    pub actual_dependencies: Vec<NodeId>,
+    /// Available dependency versions, including for unsuccessful operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<Observation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_branch: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<Diagnostic>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -87,8 +137,14 @@ pub struct NodeRecord {
 /// A serializable record of a run, including skipped and private nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub format_version: u32,
     pub id: Uuid,
     pub graph: Arc<Description>,
+    #[serde(default)]
+    pub graph_revision_id: GraphRevisionId,
+    #[serde(default)]
+    pub lineage: Option<ModelLineageId>,
     pub structure: Option<Uuid>,
     pub scenario: Uuid,
     pub started_at: SystemTime,
@@ -97,14 +153,54 @@ pub struct Snapshot {
     /// Whether a live run published when it completed. Standalone runs have no publication.
     pub published: Option<bool>,
     pub settings: ExecutionSettings,
+    #[serde(default)]
+    pub requested: Vec<NodeId>,
+    #[serde(default)]
+    pub pending_validations: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_sources: BTreeMap<NodeId, ExternalArtifact>,
     pub records: BTreeMap<NodeId, NodeRecord>,
 }
 
 impl Snapshot {
-    pub fn has_failures(&self) -> bool {
+    pub fn check_format(&self) -> Result<()> {
+        if self.format_version > 1 {
+            return Err(query(format!(
+                "unsupported execution evidence format {}",
+                self.format_version
+            )));
+        }
+        Ok(())
+    }
+
+    /// Origin executions referenced by this artifact whose records are external.
+    pub fn external_producer_ids(&self) -> BTreeSet<Uuid> {
         self.records
             .values()
-            .any(|record| matches!(record.outcome, Outcome::Failed | Outcome::Blocked))
+            .filter_map(|record| record.provenance.as_ref())
+            .flat_map(|origin| {
+                std::iter::once(origin.execution).chain(origin.dependency_producers.iter().copied())
+            })
+            .filter(|id| *id != self.id)
+            .collect()
+    }
+
+    /// Omit encoded values while preserving outcomes and provenance.
+    pub fn evidence_only(&self) -> Self {
+        let mut snapshot = self.clone();
+        for record in snapshot.records.values_mut() {
+            record.value = None;
+        }
+        snapshot
+    }
+
+    pub fn has_failures(&self) -> bool {
+        self.records.values().any(|record| {
+            matches!(
+                record.outcome,
+                Outcome::Failed | Outcome::Blocked | Outcome::MissingInput
+            )
+        })
     }
 
     pub fn count(&self, outcome: Outcome) -> usize {
@@ -115,11 +211,21 @@ impl Snapshot {
     }
 
     pub fn compare(&self, candidate: &Self) -> Result<Report> {
-        audit::compare(self, candidate, None, |_, _, _| None)
+        self.compare_with(candidate, None, Alignment::Lineage, None)
     }
 
     pub fn compare_module(&self, candidate: &Self, module: &ModuleId) -> Result<Report> {
-        audit::compare(self, candidate, Some(module), |_, _, _| None)
+        self.compare_with(candidate, Some(module), Alignment::Lineage, None)
+    }
+
+    pub fn compare_with(
+        &self,
+        candidate: &Self,
+        module: Option<&ModuleId>,
+        alignment: Alignment,
+        policy: Option<Policy>,
+    ) -> Result<Report> {
+        audit::compare(self, candidate, module, alignment, policy, |_, _, _| None)
     }
 
     /// Compare saved results using codecs and comparators from a compatible graph.
@@ -129,31 +235,47 @@ impl Snapshot {
         graph: &Graph,
         module: Option<&ModuleId>,
     ) -> Result<Report> {
-        audit::compare(self, candidate, module, |id, policy, opaque| {
-            if opaque
-                || graph.description().nodes.get(id)?.schema
-                    != candidate.graph.nodes.get(id)?.schema
-            {
-                return None;
-            }
-            let codec = graph.compiled(id).codec.as_ref()?;
-            let a = self.records.get(id)?.value.as_ref()?;
-            let b = candidate.records.get(id)?.value.as_ref()?;
-            Some((|| {
-                (codec.compare)(&codec.decode(a)?, &codec.decode(b)?, policy)
-            })())
-        })
+        audit::compare(
+            self,
+            candidate,
+            module,
+            Alignment::Lineage,
+            None,
+            |id, policy, opaque| {
+                if opaque
+                    || graph.description().nodes.get(id)?.schema
+                        != candidate.graph.nodes.get(id)?.schema
+                {
+                    return None;
+                }
+                let codec = graph.compiled(id).codec.as_ref()?;
+                let compare = graph.comparator(graph.compiled(id).type_id)?;
+                let a = self.records.get(id)?.value.as_ref()?;
+                let b = candidate.records.get(id)?.value.as_ref()?;
+                Some((|| compare(&codec.decode(a)?, &codec.decode(b)?, policy))())
+            },
+        )
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct Cached {
-    pub value: Erased,
+pub(super) struct Cached {
+    value: Erased,
     provenance: Provenance,
-    context: blake3::Hash,
+    diagnostics: Vec<Diagnostic>,
 }
 
-pub(crate) type Cache = BTreeMap<NodeId, Cached>;
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
+pub(super) struct CacheKey {
+    node: NodeId,
+    operation: Arc<OperationSignature>,
+    dependencies: Vec<DependencyRevision>,
+    context: Arc<str>,
+    selected_branch: Option<usize>,
+}
+
+/// One cache per model lineage. Every entry is validated by its complete key.
+pub(super) type Cache = BTreeMap<CacheKey, Cached>;
 
 /// Values and audit records from one immutable graph/scenario pair.
 #[derive(Clone)]
@@ -165,11 +287,44 @@ pub struct Execution {
 }
 
 impl Execution {
+    pub fn id(&self) -> ExecutionId {
+        ExecutionId(self.snapshot.id)
+    }
+
+    pub fn scenario_id(&self) -> ScenarioId {
+        ScenarioId(self.snapshot.scenario)
+    }
+
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    pub fn record<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&NodeRecord> {
+        Ok(&self.snapshot.records[self.graph.node_id(node)?])
+    }
+
+    pub fn outcome<T: Value>(&self, node: impl Into<Node<T>>) -> Result<ResultState> {
+        let id = self.graph.node_id(node)?;
+        Ok(self.result_state(id))
+    }
+
+    fn result_state(&self, id: &NodeId) -> ResultState {
+        match self.snapshot.records[id].outcome {
+            Outcome::Skipped => ResultState::NotRequested,
+            Outcome::MissingInput => ResultState::MissingInput,
+            Outcome::Failed => ResultState::Failed,
+            Outcome::Blocked => ResultState::Blocked,
+            _ if self.values.contains_key(id) => ResultState::Ready,
+            _ => ResultState::Unavailable,
+        }
+    }
+
+    pub fn is_for<M: super::ModelDefinition>(&self, scenario: &super::Scenario<M>) -> bool {
+        self.scenario_id() == scenario.id()
+            && self.snapshot.graph_revision_id == scenario.graph().revision_id()
     }
     pub(crate) fn snapshot_arc(&self) -> Arc<Snapshot> {
         self.snapshot.clone()
@@ -180,14 +335,13 @@ impl Execution {
 
     pub fn get<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&T> {
         let id = self.graph.node_id(node)?;
-        let value = self.values.get(id).ok_or_else(|| {
-            let path = &self.graph.description().nodes[id].path;
-            let record = &self.snapshot.records[id];
-            match &record.error {
-                Some(error) => query(format!("{path}: {error}")),
-                None => query(format!("{path} has no result ({:?})", record.outcome)),
-            }
-        })?;
+        let value = self
+            .values
+            .get(id)
+            .ok_or_else(|| crate::Error::ResultUnavailable {
+                path: self.graph.description().nodes[id].path.clone(),
+                state: self.result_state(id),
+            })?;
         downcast(value)
     }
 
@@ -203,29 +357,39 @@ impl Execution {
     }
 
     pub fn compare(&self, candidate: &Self) -> Result<Report> {
-        self.compare_inner(candidate, None)
+        self.compare_with(candidate, None, Alignment::Lineage, None)
     }
 
     pub fn compare_module(&self, candidate: &Self, module: &ModuleId) -> Result<Report> {
-        self.compare_inner(candidate, Some(module))
+        self.compare_with(candidate, Some(module), Alignment::Lineage, None)
     }
 
-    fn compare_inner(&self, candidate: &Self, module: Option<&ModuleId>) -> Result<Report> {
+    pub fn compare_with(
+        &self,
+        candidate: &Self,
+        module: Option<&ModuleId>,
+        alignment: Alignment,
+        policy: Option<Policy>,
+    ) -> Result<Report> {
         audit::compare(
             &self.snapshot,
             &candidate.snapshot,
             module,
+            alignment,
+            policy,
             |id, policy, opaque| {
                 let (a, b) = (self.values.get(id)?, candidate.values.get(id)?);
+                let before_type = self.graph.compiled(id).type_id;
+                let after_type = candidate.graph.compiled(id).type_id;
+                if before_type == after_type
+                    && let Some(compare) = candidate.graph.comparator(after_type)
+                {
+                    return Some(compare(a, b, policy));
+                }
                 if opaque {
                     return Arc::ptr_eq(a, b).then_some(Ok(crate::value::ValueComparison::Equal));
                 }
-                if self.graph.compiled(id).type_id == candidate.graph.compiled(id).type_id {
-                    let codec = candidate.graph.compiled(id).codec.as_ref()?;
-                    Some((codec.compare)(a, b, policy))
-                } else {
-                    None
-                }
+                None
             },
         )
     }
@@ -233,52 +397,52 @@ impl Execution {
 
 pub(crate) struct Prepared {
     graph: Graph,
-    scenario: Scenario,
-    required: BTreeSet<NodeId>,
+    scenario: InputState,
+    targets: Vec<NodeId>,
     settings: ExecutionSettings,
-    context: blake3::Hash,
+    context: Arc<str>,
     pub(super) structure: Option<Uuid>,
+    pub(super) lineage: Option<ModelLineageId>,
+    pub(super) retention: Retention,
+    pub(super) external_artifacts: Arc<BTreeMap<NodeId, ExternalArtifact>>,
     cache: Option<Arc<Cache>>,
 }
 
 impl Prepared {
     pub fn new(
         graph: Graph,
-        scenario: Scenario,
+        scenario: InputState,
         request: RunRequest,
         settings: ExecutionSettings,
         cache: Option<Arc<Cache>>,
     ) -> Result<Self> {
         let desc = graph.description();
-        let required = match request {
-            RunRequest::All => desc.nodes.keys().cloned().collect(),
-            RunRequest::Outputs => graph.required(
-                desc.nodes
-                    .iter()
-                    .filter(|(_, node)| node.output)
-                    .map(|(id, _)| id.clone()),
-            )?,
-            RunRequest::Nodes(nodes) => graph.required(nodes)?,
+        let targets = match request {
+            RunRequest::All => graph.order().to_vec(),
+            RunRequest::Outputs => graph
+                .order()
+                .iter()
+                .filter(|id| desc.nodes[*id].output)
+                .cloned()
+                .collect(),
+            RunRequest::Nodes(nodes) => {
+                if let Some(id) = nodes.iter().find(|id| !desc.nodes.contains_key(*id)) {
+                    return Err(query(format!("unknown node {id}")));
+                }
+                nodes
+            }
         };
-        let missing: Vec<_> = required
-            .iter()
-            .filter(|id| desc.nodes[*id].input.is_some() && !scenario.values().contains_key(*id))
-            .map(|id| desc.nodes[id].path.as_str())
-            .collect();
-        if !missing.is_empty() {
-            return Err(state(format!(
-                "missing required input {}",
-                missing.join(", ")
-            )));
-        }
-        let context = blake3::hash(&serde_json::to_vec(&settings)?);
+        let context = Arc::from(serde_json::to_string(&settings)?);
         Ok(Self {
             graph,
             scenario,
-            required,
+            targets,
             settings,
             context,
             structure: None,
+            lineage: None,
+            retention: Retention::All,
+            external_artifacts: Arc::default(),
             cache,
         })
     }
@@ -287,8 +451,11 @@ impl Prepared {
         let instant = Instant::now();
         let mut run = Run {
             snapshot: Snapshot {
-                id: Uuid::new_v4(),
+                format_version: 1,
+                id: occurrence(),
                 graph: self.graph.description_arc(),
+                graph_revision_id: self.graph.revision_id(),
+                lineage: self.lineage,
                 structure: self.structure,
                 scenario: self.scenario.revision(),
                 started_at: SystemTime::now(),
@@ -296,6 +463,9 @@ impl Prepared {
                 engine_version: env!("CARGO_PKG_VERSION").into(),
                 published: None,
                 settings: self.settings,
+                requested: self.targets.clone(),
+                pending_validations: self.scenario.pending_validations().to_vec(),
+                input_sources: BTreeMap::new(),
                 records: BTreeMap::new(),
             },
             values: BTreeMap::new(),
@@ -304,25 +474,41 @@ impl Prepared {
             context: self.context,
         };
 
-        for id in self.graph.order() {
-            let record = if !self.required.contains(id) {
-                record(Outcome::Skipped)
-            } else if let Some(input) = self.scenario.values().get(id) {
-                run.input(id, input)
-            } else {
-                let dependencies = &self.graph.description().nodes[id].dependencies;
-                run.compute(id, dependencies, &self.graph, self.cache.as_deref())
-            };
-            let mut record = record;
-            if let Some(value) = run.values.get(id)
-                && let Some(codec) = &self.graph.compiled(id).codec
-            {
+        for target in &self.targets {
+            run.demand(target, &self.graph, &self.scenario, self.cache.as_deref());
+        }
+        run.snapshot.input_sources = self
+            .external_artifacts
+            .iter()
+            .filter(|(id, _)| run.snapshot.records.contains_key(*id))
+            .map(|(id, source)| (id.clone(), source.clone()))
+            .collect();
+        match self.retention {
+            Retention::Targets => {
+                let targets: BTreeSet<_> = self.targets.iter().collect();
+                run.values.retain(|id, _| targets.contains(id));
+            }
+            Retention::All => {}
+            Retention::Evidence => run.values.clear(),
+        }
+        for (id, value) in &run.values {
+            if let Some(codec) = &self.graph.compiled(id).codec {
+                let record = run
+                    .snapshot
+                    .records
+                    .get_mut(id)
+                    .expect("retained value has record");
                 match codec.encode(value) {
                     Ok(value) => record.value = Some(value),
                     Err(error) => record.encoding_error = Some(error.to_string()),
                 }
             }
-            run.snapshot.records.insert(id.clone(), record);
+        }
+        for id in self.graph.order() {
+            run.snapshot
+                .records
+                .entry(id.clone())
+                .or_insert_with(|| record(Outcome::Skipped));
         }
         run.snapshot.duration = instant.elapsed();
         let execution = Execution {
@@ -340,10 +526,114 @@ struct Run {
     values: BTreeMap<NodeId, Erased>,
     errors: BTreeMap<NodeId, Erased>,
     computed: Cache,
-    context: blake3::Hash,
+    context: Arc<str>,
+}
+
+enum Work<'a> {
+    Demand(&'a NodeId),
+    Select(&'a NodeId),
+    Apply(&'a NodeId, Option<usize>),
 }
 
 impl Run {
+    fn demand(
+        &mut self,
+        target: &NodeId,
+        graph: &Graph,
+        scenario: &InputState,
+        cache: Option<&Cache>,
+    ) {
+        let mut stack = vec![Work::Demand(target)];
+        while let Some(work) = stack.pop() {
+            let (id, mut record) = match work {
+                Work::Demand(id) => {
+                    if self.snapshot.records.contains_key(id) {
+                        continue;
+                    }
+                    let compiled = graph.compiled(id);
+                    let record = if let Some(input) = scenario.values().get(id) {
+                        self.input(id, input)
+                    } else if let Some((value, version)) = &compiled.constant {
+                        self.values.insert(id.clone(), value.clone());
+                        NodeRecord {
+                            provenance: Some(self.provenance(*version, Vec::new())),
+                            ..record(Outcome::Constant)
+                        }
+                    } else if let Some(operation) = &compiled.operation {
+                        let nodes = &compiled.argument_nodes;
+                        match operation {
+                            Computation::Apply(_) => {
+                                stack.push(Work::Apply(id, None));
+                                stack.extend(nodes.iter().rev().map(Work::Demand));
+                            }
+                            Computation::Conditional(_) => {
+                                stack.push(Work::Select(id));
+                                stack.push(Work::Demand(&nodes[0]));
+                            }
+                        }
+                        continue;
+                    } else {
+                        record(Outcome::MissingInput)
+                    };
+                    (id, record)
+                }
+                Work::Select(id) => {
+                    let compiled = graph.compiled(id);
+                    let selector = &compiled.argument_nodes[0];
+                    let dependencies = std::slice::from_ref(selector);
+                    if let Some(blocked) = self.blocked(dependencies) {
+                        (id, blocked)
+                    } else {
+                        let Some(Computation::Conditional(select)) = &compiled.operation else {
+                            unreachable!("only conditionals select branches");
+                        };
+                        match select(&self.values[selector]) {
+                            Ok(index) => {
+                                stack.push(Work::Apply(id, Some(index)));
+                                stack.push(Work::Demand(&compiled.argument_nodes[index + 1]));
+                                continue;
+                            }
+                            Err(error) => (
+                                id,
+                                NodeRecord {
+                                    error: Some(error.to_string()),
+                                    actual_dependencies: dependencies.to_vec(),
+                                    ..record(Outcome::Failed)
+                                },
+                            ),
+                        }
+                    }
+                }
+                Work::Apply(id, branch) => {
+                    let nodes = &graph.compiled(id).argument_nodes;
+                    let active;
+                    let dependencies = if let Some(index) = branch {
+                        active = [nodes[0].clone(), nodes[index + 1].clone()];
+                        &active[..]
+                    } else {
+                        nodes
+                    };
+                    (id, self.compute(id, dependencies, branch, graph, cache))
+                }
+            };
+            if record.provenance.is_none() {
+                record.observations = record
+                    .actual_dependencies
+                    .iter()
+                    .filter_map(|dependency| {
+                        let origin = self.snapshot.records.get(dependency)?.provenance.as_ref()?;
+                        Some(Observation {
+                            node: dependency.clone(),
+                            value_revision: origin.value_revision,
+                            producer: origin.execution,
+                        })
+                    })
+                    .collect();
+            }
+            self.snapshot.records.insert(id.clone(), record);
+        }
+    }
+
     fn provenance(
         &self,
         value_revision: Uuid,
@@ -352,9 +642,20 @@ impl Run {
         Provenance {
             execution: self.snapshot.id,
             graph: self.snapshot.graph.revision.clone(),
+            graph_revision_id: self.snapshot.graph_revision_id,
             structure: self.snapshot.structure,
             scenario: self.snapshot.scenario,
             value_revision,
+            dependency_producers: dependencies
+                .iter()
+                .map(|dependency| {
+                    self.snapshot.records[&dependency.node]
+                        .provenance
+                        .as_ref()
+                        .expect("ready dependency has provenance")
+                        .execution
+                })
+                .collect(),
             dependencies,
         }
     }
@@ -367,26 +668,39 @@ impl Run {
         }
     }
 
+    fn blocked(&self, dependencies: &[NodeId]) -> Option<NodeRecord> {
+        let mut blocked_by = BTreeSet::new();
+        for dependency in dependencies {
+            let record = &self.snapshot.records[dependency];
+            match record.outcome {
+                Outcome::Failed | Outcome::MissingInput => {
+                    blocked_by.insert(dependency.clone());
+                }
+                Outcome::Blocked => blocked_by.extend(record.blocked_by.iter().cloned()),
+                _ => {}
+            }
+        }
+        (!blocked_by.is_empty()).then(|| NodeRecord {
+            blocked_by: blocked_by.into_iter().collect(),
+            actual_dependencies: dependencies.to_vec(),
+            ..record(Outcome::Blocked)
+        })
+    }
+
     fn compute(
         &mut self,
         id: &NodeId,
         dependencies: &[NodeId],
+        selected_branch: Option<usize>,
         graph: &Graph,
         cache: Option<&Cache>,
     ) -> NodeRecord {
-        let blocked_by: BTreeSet<_> = dependencies
-            .iter()
-            .filter(|id| !self.values.contains_key(*id))
-            .cloned()
-            .collect();
-        if !blocked_by.is_empty() {
-            return NodeRecord {
-                blocked_by: blocked_by.into_iter().collect(),
-                ..record(Outcome::Blocked)
-            };
+        if let Some(mut blocked) = self.blocked(dependencies) {
+            blocked.selected_branch = selected_branch;
+            return blocked;
         }
 
-        let dependencies_at = dependencies
+        let dependencies_at: Vec<_> = dependencies
             .iter()
             .map(|dependency| DependencyRevision {
                 node: dependency.clone(),
@@ -398,13 +712,25 @@ impl Run {
             })
             .collect();
 
-        if let Some(cached) = cache.and_then(|cache| cache.get(id))
-            && cached.context == self.context
-            && cached.provenance.dependencies == dependencies_at
-        {
+        let key = CacheKey {
+            node: id.clone(),
+            operation: graph
+                .compiled(id)
+                .signature
+                .as_ref()
+                .expect("computed node has an operation signature")
+                .clone(),
+            dependencies: dependencies_at,
+            context: self.context.clone(),
+            selected_branch,
+        };
+        if let Some(cached) = cache.and_then(|cache| cache.get(&key)) {
             self.values.insert(id.clone(), cached.value.clone());
             return NodeRecord {
                 provenance: Some(cached.provenance.clone()),
+                actual_dependencies: dependencies.to_vec(),
+                selected_branch,
+                diagnostics: cached.diagnostics.clone(),
                 ..record(Outcome::Reused)
             };
         }
@@ -413,25 +739,33 @@ impl Run {
             .iter()
             .map(|dependency| &self.values[dependency])
             .collect();
-        let operation = graph.compiled(id).operation.as_ref().unwrap();
         let instant = Instant::now();
-        let result = operation(&args);
+        let result = match graph.compiled(id).operation.as_ref().unwrap() {
+            Computation::Apply(operation) => operation(&args),
+            Computation::Conditional(_) => Ok(ComputedValue {
+                value: args[1].clone(),
+                diagnostics: Vec::new(),
+            }),
+        };
         let duration = instant.elapsed();
         match result {
-            Ok(value) => {
-                let provenance = self.provenance(Uuid::new_v4(), dependencies_at);
+            Ok(ComputedValue { value, diagnostics }) => {
+                let provenance = self.provenance(occurrence(), key.dependencies.clone());
                 self.values.insert(id.clone(), value.clone());
                 self.computed.insert(
-                    id.clone(),
+                    key,
                     Cached {
                         value,
                         provenance: provenance.clone(),
-                        context: self.context,
+                        diagnostics: diagnostics.clone(),
                     },
                 );
                 NodeRecord {
                     duration,
                     provenance: Some(provenance),
+                    actual_dependencies: dependencies.to_vec(),
+                    selected_branch,
+                    diagnostics,
                     ..record(Outcome::Evaluated)
                 }
             }
@@ -448,7 +782,8 @@ impl Run {
                     error: Some(error.message),
                     error_type: error.rust_type.map(str::to_owned),
                     error_details: details,
-                    provenance: Some(self.provenance(Uuid::new_v4(), dependencies_at)),
+                    actual_dependencies: dependencies.to_vec(),
+                    selected_branch,
                     ..record(Outcome::Failed)
                 }
             }
@@ -465,47 +800,11 @@ fn record(outcome: Outcome) -> NodeRecord {
         error_type: None,
         error_details: None,
         blocked_by: Vec::new(),
+        actual_dependencies: Vec::new(),
+        observations: Vec::new(),
+        selected_branch: None,
+        diagnostics: Vec::new(),
         value: None,
         encoding_error: None,
-    }
-}
-
-impl Graph {
-    pub fn scenario(&self) -> Scenario {
-        Scenario::new(self.clone())
-    }
-
-    pub fn restore_scenario(&self, scenario: Scenario) -> Result<Scenario> {
-        scenario.attach(self)
-    }
-
-    pub fn run<T: Value>(
-        &self,
-        scenario: &Scenario,
-        target: impl Into<Node<T>>,
-    ) -> Result<Execution> {
-        self.execute(
-            scenario,
-            RunRequest::node(self, target)?,
-            ExecutionSettings::default(),
-        )
-    }
-
-    pub fn run_all(&self, scenario: &Scenario) -> Result<Execution> {
-        self.execute(scenario, RunRequest::All, ExecutionSettings::default())
-    }
-
-    pub fn execute(
-        &self,
-        scenario: &Scenario,
-        request: RunRequest,
-        settings: ExecutionSettings,
-    ) -> Result<Execution> {
-        let scenario = scenario.clone().attach(self)?;
-        Ok(
-            Prepared::new(self.clone(), scenario, request, settings, None)?
-                .execute()
-                .0,
-        )
     }
 }

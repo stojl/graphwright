@@ -3,7 +3,16 @@
 
 use crate::Result;
 use serde::{Serialize, de::DeserializeOwned};
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    path::Path,
+};
+
+pub use crate::engine::{
+    ExternalArtifact, InputRecord, InputRecordState, MigrationDraft, MigrationRegistry,
+    ModelManifest, ModuleMigration, ModuleRecord, ModuleUpgrade, ScenarioArtifact, Upgrade,
+    UpgradeReport,
+};
 
 /// Write a portable artifact as JSON.
 pub fn write_json(value: &impl Serialize, mut writer: impl Write) -> Result<()> {
@@ -15,6 +24,28 @@ pub fn write_json(value: &impl Serialize, mut writer: impl Write) -> Result<()> 
 /// Read a portable JSON artifact.
 pub fn read_json<T: DeserializeOwned>(reader: impl Read) -> Result<T> {
     Ok(serde_json::from_reader(reader)?)
+}
+
+/// Write a JSON artifact through a sibling temporary file and atomically
+/// replace the destination after the file has been flushed.
+pub fn write_json_atomic(value: &impl Serialize, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    let temporary = path.with_file_name(format!(".graphwright-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let result = (|| {
+        write_json(value, &mut file)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
 }
 
 pub(crate) mod optional_json {
@@ -36,7 +67,7 @@ pub(crate) mod optional_json {
 }
 
 use crate::{
-    Scenario,
+    InputState,
     engine::{Commit, Snapshot},
     graph::Description,
 };
@@ -52,7 +83,7 @@ pub struct Revision<C> {
     pub structure: Uuid,
     pub topology: Arc<Description>,
     pub configuration: Arc<C>,
-    pub scenario: Scenario,
+    pub scenario: InputState,
 }
 
 impl<C> Clone for Revision<C> {

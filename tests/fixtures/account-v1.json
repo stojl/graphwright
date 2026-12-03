@@ -1,0 +1,17 @@
+{
+  "format_version": 1,
+  "model_definition": "account",
+  "model_schema_version": 1,
+  "configuration_schema": "configuration@1",
+  "lineage": "baa42c50-7a41-42f2-9937-87a2f9f23dbc",
+  "saved_scenario": "1112a447-45cf-4756-abae-96db5bc7b417",
+  "implementation": "accounts@1",
+  "configuration": null,
+  "modules": [
+    {"id": "/m7:account", "definition": "account", "schema_version": 1, "members": null}
+  ],
+  "inputs": [
+    {"id": "/m7:account/n7:balance", "schema": "i64@1", "state": {"state": "present", "value": 17}},
+    {"id": "/m7:account/n4:note", "schema": "string@1", "state": {"state": "present", "value": "legacy entry"}}
+  ]
+}

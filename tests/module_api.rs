@@ -1,5 +1,5 @@
 use graphwright::{
-    Engine, Graph, Result, Scenario,
+    Engine, Graph, InputState, LiveHistory, Result,
     audit::Status,
     engine::{ExecutionSettings, Outcome, RunRequest},
     graph::NodeOptions,
@@ -80,15 +80,17 @@ fn mutual_module_references_follow_node_topology_and_preserve_unaffected_cache()
     assert_eq!(graph.description().ports.len(), 2);
     assert_eq!(graph.order().len(), 6);
 
-    let engine = Engine::new(graph.clone())?;
-    let error = engine
-        .begin_run(RunRequest::All, ExecutionSettings::default(), false)
-        .err()
-        .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("missing required input economy.population")
+    let engine = LiveHistory::new(graph.clone())?;
+    let incomplete = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    let missing = graph.node_id(model.economy.population)?;
+    let report = graph.node_id(model.outputs.report)?;
+    assert_eq!(
+        incomplete.snapshot.records[missing].outcome,
+        Outcome::MissingInput
+    );
+    assert_eq!(
+        incomplete.snapshot.records[report].blocked_by,
+        std::slice::from_ref(missing)
     );
     engine.transaction(|tx| tx.set(model.economy.population, 10))?;
     let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
@@ -126,7 +128,7 @@ fn mutual_module_references_follow_node_topology_and_preserve_unaffected_cache()
     assert!(
         candidate
             .execution
-            .compare(&graph.run_all(&engine.view().scenario)?)?
+            .compare(&run_all(&graph, &engine.view().scenario)?)?
             .matches()
     );
     Ok(())
@@ -174,7 +176,7 @@ module! {
         pub input people: f64 = population;
         pub node allocation: f64 = multiply(demand, fraction);
         pub node label: String = label(demand);
-        node raw = identity(people);
+        node raw: f64 = identity(people);
         pub node demand: f64 = multiply(raw, shared);
     }
 }
@@ -191,9 +193,9 @@ module! {
             item.id => DemandGroup(fraction, shared, item.population)
         };
 
-        node fraction = proportion(capacity, total_demand);
+        node fraction: f64 = proportion(capacity, total_demand);
         pub node total_demand: f64 = sum(groups[*].demand);
-        node shared = expensive(multiplier);
+        node shared: f64 = expensive(multiplier);
         pub input multiplier: f64 = 2.0;
         pub input capacity: f64 = 60.0;
     }
@@ -227,7 +229,7 @@ fn ordered_wildcards_share_work_and_redistribute_across_the_same_instances() -> 
         .unwrap();
     assert_eq!(members, &[b.module_id().clone(), a.module_id().clone()]);
 
-    let engine = Engine::new(graph.clone())?;
+    let engine = LiveHistory::new(graph.clone())?;
     let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
     assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(
@@ -280,7 +282,12 @@ fn ordered_wildcards_share_work_and_redistribute_across_the_same_instances() -> 
 
     let (empty, no_groups) = Graph::build(|g| Allocation::build(g, Vec::new()))?;
     assert!(no_groups.groups.is_empty());
-    let empty_run = empty.run(&empty.scenario(), no_groups.outputs.nested.total_allocated)?;
+    let empty_run = Engine::new().evaluate_inputs(
+        &empty,
+        &InputState::with_defaults(&empty)?,
+        RunRequest::node(&empty, no_groups.outputs.nested.total_allocated)?,
+        ExecutionSettings::default(),
+    )?;
     assert_eq!(
         *empty_run.get(no_groups.outputs.nested.total_allocated)?,
         0.0
@@ -300,7 +307,7 @@ fn ordered_wildcards_share_work_and_redistribute_across_the_same_instances() -> 
 module! {
     First @ "ordered"() {
         pub node output: f64 = multiply(intermediate, factor);
-        node intermediate = identity(value);
+        node intermediate: f64 = identity(value);
         pub input value: f64 = 3.0;
         input factor: f64 = 2.0;
     }
@@ -310,7 +317,7 @@ module! {
     Reordered @ "ordered"() {
         input factor: f64 = 2.0;
         pub input value: f64 = 3.0;
-        node intermediate = identity(value);
+        node intermediate: f64 = identity(value);
         pub node output: f64 = multiply(intermediate, factor);
     }
 }
@@ -325,12 +332,11 @@ fn declarations_can_reorder_without_changing_node_order_or_identity() -> Result<
         first.dependencies(original.output)?,
         second.dependencies(next.output)?
     );
-    let mut scenario = first.scenario();
+    let mut scenario = InputState::with_defaults(&first)?;
     assert!(scenario.set(next.value, 2.0).is_err());
-    assert!(first.run(&scenario, next.output).is_err());
+    assert!(RunRequest::node(&first, next.output).is_err());
     assert!(
-        second
-            .run_all(&second.scenario())?
+        run_all(&second, &InputState::with_defaults(&second)?)?
             .get(original.output)
             .is_err()
     );
@@ -338,17 +344,15 @@ fn declarations_can_reorder_without_changing_node_order_or_identity() -> Result<
     assert_eq!(identical.revision(), first.revision());
     assert!(scenario.set(other_interface.value, 4.0).is_err());
     scenario.set(original.value, 4.0)?;
-    let saved: Scenario = serde_json::from_slice(&serde_json::to_vec(&scenario)?)?;
+    let saved: InputState = serde_json::from_slice(&serde_json::to_vec(&scenario)?)?;
     assert_eq!(
-        *identical
-            .run(&saved, other_interface.output)?
-            .get(other_interface.output)?,
+        *run_all(&identical, &saved)?.get(other_interface.output)?,
         8.0
     );
-    let mut restored = identical.restore_scenario(saved)?;
+    let mut restored = saved.restore(&identical)?;
     restored.set(other_interface.value, 5.0)?;
     assert_eq!(
-        *identical.run_all(&restored)?.get(other_interface.output)?,
+        *run_all(&identical, &restored)?.get(other_interface.output)?,
         10.0
     );
     Ok(())
@@ -366,7 +370,7 @@ module! {
 
 module! {
     SelfLoop() {
-        node a = identity(a);
+        node a: f64 = identity(a);
     }
 }
 
@@ -425,8 +429,12 @@ module! {
 #[test]
 fn result_is_a_value_without_try() -> Result<()> {
     let (graph, model) = Graph::build(ResultAsValue::build)?;
-    let execution = graph.run_all(&graph.scenario())?;
+    let execution = run_all(&graph, &InputState::with_defaults(&graph)?)?;
     assert_eq!(execution.get(model.result)?, &Err("domain value".into()));
     assert!(!execution.snapshot().has_failures());
     Ok(())
+}
+
+fn run_all(graph: &Graph, inputs: &InputState) -> Result<graphwright::Execution> {
+    Engine::new().evaluate_inputs(graph, inputs, RunRequest::All, ExecutionSettings::default())
 }
