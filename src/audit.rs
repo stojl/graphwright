@@ -292,6 +292,7 @@ pub(crate) fn compare(
                 diagnostics_changed: old_record.zip(new_record).is_some_and(|(a, b)| {
                     a.diagnostics != b.diagnostics
                         || a.error != b.error
+                        || a.error_sources != b.error_sources
                         || a.error_details != b.error_details
                         || a.error_encoding_error != b.error_encoding_error
                         || a.blocked_by != b.blocked_by

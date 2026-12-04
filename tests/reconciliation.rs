@@ -523,7 +523,7 @@ fn operation_version_edge_and_configuration_invalidate_the_same_node_id() -> Res
 #[test]
 fn compatible_scenario_persistence_keeps_missing_params_and_checks_schema() -> Result<()> {
     let (old, value) = Graph::build(|g| {
-        let root = g.root("model", "model", "model@1")?;
+        let root = g.root("model", "model", "model")?;
         g.param::<f64>(&root, "value", "value", None, ParamOptions::default())
     })?;
     assert!(
@@ -534,7 +534,7 @@ fn compatible_scenario_persistence_keeps_missing_params_and_checks_schema() -> R
     let bytes = serde_json::to_vec(&ParamState::with_defaults(&old)?)?;
 
     let (new, value) = Graph::build(|g| {
-        let root = g.root("model", "model", "model@2")?;
+        let root = g.root("model", "model", "model")?;
         g.param(
             &root,
             "value",
@@ -549,7 +549,7 @@ fn compatible_scenario_persistence_keeps_missing_params_and_checks_schema() -> R
     assert!(migrated.get(value).is_err());
 
     let (incompatible, _) = Graph::build(|g| {
-        let root = g.root("model", "model", "model@2")?;
+        let root = g.root("model", "model", "model")?;
         g.param(
             &root,
             "value",

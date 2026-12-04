@@ -275,6 +275,11 @@ impl<C, M> LiveHistory<C, M> {
         self.lock().view.clone()
     }
 
+    /// Sample the cache and active requests for this live engine.
+    pub fn memory_usage(&self) -> Result<super::EngineMemoryUsage> {
+        self.engine.memory_usage()
+    }
+
     /// Subscribe atomically with observing the current view. An observer that
     /// fills its backlog is disconnected and can subscribe again for a new view.
     pub fn subscribe(&self) -> (View<C, M>, Receiver<Event>) {
@@ -507,12 +512,14 @@ impl<C, M> LiveHistory<C, M> {
         let scenario_revision = scenario.revision();
         let mut prepared = Prepared::new(graph, scenario, request, settings, cache)?;
         prepared.structure = Some(structure);
+        self.engine.track_request(&prepared)?;
         Ok(PendingRun {
             engine: self.clone(),
             structure,
             scenario: scenario_revision,
             serial,
             prepared,
+            archive: true,
         })
     }
 
@@ -548,7 +555,7 @@ impl<C, M> LiveHistory<C, M> {
             &graph,
             retired,
             migrate,
-            |_| Ok(()),
+            |_| Ok(BTreeSet::new()),
         )?;
         let structure = occurrence();
         let invalidated = Arc::new(plan.invalidated);
@@ -670,6 +677,7 @@ pub struct PendingRun<C = (), M = ()> {
     scenario: Uuid,
     serial: u64,
     prepared: Prepared,
+    archive: bool,
 }
 
 #[derive(Clone)]
@@ -681,24 +689,35 @@ pub struct CompletedRun {
 }
 
 impl<C, M> PendingRun<C, M> {
+    /// Choose whether live history stores an encoded archive. The default live
+    /// policy archives retained values. Evidence-only history can still return
+    /// typed results through `CompletedRun::execution`.
+    pub fn retain_archive(mut self, archive: bool) -> Self {
+        self.archive = archive;
+        self
+    }
+
     pub fn execute(self) -> CompletedRun {
         let (mut execution, computed) = self.prepared.execute();
         self.engine
             .engine
             .store_cache(
                 execution
-                    .snapshot()
+                    .evidence()
                     .lineage
                     .expect("current executions carry a lineage"),
                 computed,
             )
             .expect("engine cache lock poisoned");
+        if self.archive {
+            execution.archive();
+        }
         let mut live = self.engine.lock();
         let current =
             live.view.structure == self.structure && live.view.scenario.revision() == self.scenario;
         let published = current && self.serial > live.published_run;
         execution.set_publication(published);
-        let snapshot = execution.snapshot_arc();
+        let snapshot = execution.snapshot_arc(self.archive);
         live.snapshots.push_back(snapshot.clone());
         let pruned = if live.snapshots.len() > live.retention.executions {
             live.snapshots.pop_front()

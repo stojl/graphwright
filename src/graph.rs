@@ -401,6 +401,21 @@ pub struct ModuleDescription {
     pub members: Option<Vec<ModuleId>>,
 }
 
+impl ModuleDescription {
+    pub(crate) fn matches_contract(
+        &self,
+        definition: &str,
+        schema_version: u32,
+        parent: Option<&ModuleId>,
+        collection: bool,
+    ) -> bool {
+        self.definition == definition
+            && self.schema_version == schema_version
+            && self.parent.as_ref() == parent
+            && self.members.is_some() == collection
+    }
+}
+
 fn initial_schema_version() -> u32 {
     1
 }
@@ -502,24 +517,36 @@ impl Description {
         {
             return false;
         }
-        let mut current = Some(&new.module);
+        self.owner_ancestry_matches(&new.module, |id, new| {
+            previous.modules.get(id).is_some_and(|old| {
+                new.matches_contract(
+                    &old.definition,
+                    old.schema_version,
+                    old.parent.as_ref(),
+                    old.members.is_some(),
+                )
+            })
+        })
+    }
+
+    pub(crate) fn owner_ancestry_matches(
+        &self,
+        owner: &ModuleId,
+        mut matches: impl FnMut(&ModuleId, &ModuleDescription) -> bool,
+    ) -> bool {
+        let mut current = Some(owner);
         let mut seen = BTreeSet::new();
-        while let Some(module) = current {
-            if !seen.insert(module) {
+        while let Some(id) = current {
+            if !seen.insert(id) {
                 return false;
             }
-            let Some((old, new)) = previous.modules.get(module).zip(self.modules.get(module))
-            else {
+            let Some(module) = self.modules.get(id) else {
                 return false;
             };
-            if old.definition != new.definition
-                || old.schema_version != new.schema_version
-                || old.parent != new.parent
-                || old.members.is_some() != new.members.is_some()
-            {
+            if !matches(id, module) {
                 return false;
             }
-            current = new.parent.as_ref();
+            current = module.parent.as_ref();
         }
         true
     }
@@ -601,6 +628,7 @@ impl Description {
 #[doc(hidden)]
 pub struct OperationFailure {
     pub(crate) message: String,
+    pub(crate) sources: Vec<String>,
     pub(crate) diagnostic: Option<Erased>,
     pub(crate) rust_type: Option<&'static str>,
 }
@@ -609,6 +637,7 @@ impl From<String> for OperationFailure {
     fn from(message: String) -> Self {
         Self {
             message,
+            sources: Vec::new(),
             diagnostic: None,
             rust_type: None,
         }
@@ -931,6 +960,10 @@ impl Graph {
     }
     pub(crate) fn codec(&self, id: TypeId) -> Option<&Codec> {
         self.0.registry.codecs.get(&id)
+    }
+
+    pub(crate) fn estimated_value_bytes(&self, value: &Erased) -> usize {
+        self.0.registry.estimated_value_bytes(value)
     }
 
     pub(crate) fn comparator(&self, id: TypeId) -> Option<&Compare> {

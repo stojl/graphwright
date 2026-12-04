@@ -439,7 +439,9 @@ fn failed_error_and_source_codecs_remain_explicit_evidence() -> Result<()> {
     let run = engine.run_all(&state)?;
     let target = state.model().0;
     assert_eq!(
-        run.record(target)?.error_encoding_error.as_deref(),
+        run.archive().records[run.graph().node_id(target)?]
+            .error_encoding_error
+            .as_deref(),
         Some("codec refused")
     );
     let _ = run.error::<Unencodable, _>(target)?;

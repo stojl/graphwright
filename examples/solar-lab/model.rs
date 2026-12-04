@@ -207,8 +207,8 @@ impl Lab {
         reference: bool,
     ) -> Result<Vec<u8>> {
         let report = baseline.compare(current)?;
-        let baseline = baseline.snapshot();
-        let current = current.snapshot();
+        let baseline = baseline.archive();
+        let current = current.archive();
         let nodes = self
             .graph
             .order()

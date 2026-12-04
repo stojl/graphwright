@@ -3,7 +3,10 @@ use crate::engine::reconcile::IdChanges;
 use crate::identity::occurrence;
 use crate::{
     Graph, ModuleId, NodeId, ParamState, Result,
-    engine::{SourceKind, scenario::ParamValue},
+    engine::{
+        ParamMigrationKind, ParamMigrationOrigin, SourceKind,
+        scenario::{ParamMigrationHistory, ParamValue},
+    },
     graph::{BuildCompatibility, Description},
     state,
 };
@@ -63,6 +66,9 @@ pub struct ScenarioArtifact {
     pub module_migrations: Vec<ModuleUpgrade>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub identity_migrations: Vec<IdentityMigration>,
+    /// An absent inventory means the writer did not record per-parameter history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_migration_history: Option<BTreeMap<NodeId, Vec<ParamMigrationOrigin>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +279,7 @@ impl ScenarioArtifact {
             migrations: legacy.migrations,
             module_migrations: legacy.module_migrations,
             identity_migrations: legacy.identity_migrations,
+            param_migration_history: None,
         };
         imported.check_header()?;
         imported.entry_index()?;
@@ -363,7 +370,31 @@ impl ScenarioArtifact {
                 return Err(state(format!("duplicate saved param {}", record.id)));
             }
         }
+        if let Some(history) = &self.param_migration_history
+            && let Some(id) = history.keys().find(|id| !params.contains_key(*id))
+        {
+            return Err(state(format!(
+                "migration history references unknown saved param {id}"
+            )));
+        }
         Ok(params)
+    }
+
+    fn parameter_history(&self) -> ParamMigrationHistory {
+        self.param_migration_history.clone().unwrap_or_else(|| {
+            self.params
+                .iter()
+                .map(|record| {
+                    (
+                        record.id.clone(),
+                        vec![ParamMigrationOrigin {
+                            source: record.id.clone(),
+                            kind: ParamMigrationKind::Unavailable,
+                        }],
+                    )
+                })
+                .collect()
+        })
     }
 
     fn module_index(&self) -> Result<BTreeMap<&ModuleId, &ModuleRecord>> {
@@ -429,6 +460,7 @@ impl Engine {
             migrations: scenario.migrations.to_vec(),
             module_migrations: scenario.module_migrations.to_vec(),
             identity_migrations: scenario.identity_migrations.to_vec(),
+            param_migration_history: Some((*scenario.param_migration_history).clone()),
         };
         artifact.check_header()?;
         artifact.entry_index()?;
@@ -485,6 +517,7 @@ impl Engine {
             migrations: Arc::from(artifact.migrations.clone()),
             module_migrations: Arc::from(artifact.module_migrations.clone()),
             identity_migrations: Arc::from(artifact.identity_migrations.clone()),
+            param_migration_history: Arc::new(artifact.parameter_history()),
             restored_implementation: Some(implementation),
         })
     }
@@ -522,6 +555,8 @@ impl Engine {
         let mut draft = MigrationDraft {
             configuration: saved.configuration.clone(),
             params: original.clone(),
+            param_history: saved.parameter_history(),
+            changed: BTreeSet::new(),
             defaults: BTreeSet::new(),
             mappings: BTreeMap::new(),
             origins: original
@@ -543,6 +578,7 @@ impl Engine {
         scenario.configuration = draft.configuration.clone();
         scenario.migrations.extend(path.iter().copied());
         let (graph, _, _) = self.compile_artifact::<M>(&scenario)?;
+        saved.check_entry_kinds(&graph)?;
         let saved_modules = saved.module_index()?;
         scenario.modules = module_records(&graph);
         let mut local_steps = Vec::new();
@@ -579,6 +615,17 @@ impl Engine {
         scenario
             .module_migrations
             .extend(local_steps.iter().cloned());
+        if let Some(node) = original
+            .keys()
+            .filter(|id| draft.params.contains_key(*id))
+            .filter_map(|id| graph.description().nodes.get(id))
+            .find(|node| node.param.is_none())
+        {
+            return Err(state(format!(
+                "{} changes kind at a saved param identity; use a new key or explicitly migrate or remove the saved param",
+                node.path
+            )));
+        }
         for id in &draft.defaults {
             let node = graph
                 .description()
@@ -615,6 +662,14 @@ impl Engine {
         }
         let approved_compatible =
             registry.apply_approvals(&saved.model_definition, &graph, &mut draft.params);
+        for id in &approved_compatible {
+            note_param_migration(
+                &mut draft.param_history,
+                id,
+                id,
+                ParamMigrationKind::ApprovedCompatible,
+            );
+        }
         let missing_records: Vec<_> = graph
             .description()
             .nodes
@@ -662,6 +717,24 @@ impl Engine {
         scenario.implementation = graph.description().build.clone();
         scenario.build_identity = graph.description().build_identity.clone();
         scenario.params = draft.params.values().cloned().collect();
+        for (id, record) in &draft.params {
+            if original.get(id) == Some(record)
+                && !draft.changed.contains(id)
+                && draft
+                    .param_history
+                    .get(id)
+                    .and_then(|history| history.last())
+                    .is_none_or(|last| last.kind != ParamMigrationKind::Retained)
+            {
+                note_param_migration(
+                    &mut draft.param_history,
+                    id,
+                    id,
+                    ParamMigrationKind::Retained,
+                );
+            }
+        }
+        scenario.param_migration_history = Some(draft.param_history);
         scenario.retired = saved.retired_after(&graph);
         scenario
             .retired
@@ -1006,12 +1079,29 @@ pub struct ModuleUpgrade {
 pub struct MigrationDraft {
     pub configuration: Json,
     params: BTreeMap<NodeId, ParamRecord>,
+    param_history: ParamMigrationHistory,
+    changed: BTreeSet<NodeId>,
     defaults: BTreeSet<NodeId>,
     mappings: BTreeMap<NodeId, NodeId>,
     origins: BTreeMap<NodeId, BTreeSet<NodeId>>,
     module_mappings: BTreeMap<ModuleId, BTreeSet<ModuleId>>,
     restore_nodes: BTreeSet<NodeId>,
     restore_modules: BTreeSet<ModuleId>,
+}
+
+fn note_param_migration(
+    history: &mut ParamMigrationHistory,
+    destination: &NodeId,
+    source: &NodeId,
+    kind: ParamMigrationKind,
+) {
+    history
+        .entry(destination.clone())
+        .or_default()
+        .push(ParamMigrationOrigin {
+            source: source.clone(),
+            kind,
+        });
 }
 
 impl MigrationDraft {
@@ -1050,6 +1140,13 @@ impl MigrationDraft {
 
     pub fn add(&mut self, param: ParamRecord) -> Result<()> {
         self.require_vacant(&param.id)?;
+        note_param_migration(
+            &mut self.param_history,
+            &param.id,
+            &param.id,
+            ParamMigrationKind::Added,
+        );
+        self.changed.insert(param.id.clone());
         self.params.insert(param.id.clone(), param);
         Ok(())
     }
@@ -1059,6 +1156,13 @@ impl MigrationDraft {
             .params
             .get_mut(&param.id)
             .ok_or_else(|| state(format!("unknown migration param {}", param.id)))?;
+        note_param_migration(
+            &mut self.param_history,
+            &param.id,
+            &param.id,
+            ParamMigrationKind::Transformed,
+        );
+        self.changed.insert(param.id.clone());
         *current = param;
         Ok(())
     }
@@ -1069,6 +1173,8 @@ impl MigrationDraft {
             .remove(id)
             .ok_or_else(|| state(format!("unknown migration param {id}")))?;
         self.origins.remove(id);
+        self.param_history.remove(id);
+        self.changed.remove(id);
         Ok(removed)
     }
 
@@ -1078,12 +1184,23 @@ impl MigrationDraft {
             return Err(state("conflicting migration identity mapping"));
         }
         let origins = self.origins.get(from).cloned();
+        let history = self.param_history.get(from).cloned();
         let mut param = self.remove(from)?;
         param.id = to.clone();
         self.params.insert(to.clone(), param);
         if let Some(origins) = origins {
             self.origins.insert(to.clone(), origins);
         }
+        if let Some(history) = history {
+            self.param_history.insert(to.clone(), history);
+        }
+        note_param_migration(
+            &mut self.param_history,
+            &to,
+            from,
+            ParamMigrationKind::Moved,
+        );
+        self.changed.insert(to.clone());
         self.mappings.insert(from.clone(), to);
         Ok(())
     }
@@ -1116,10 +1233,27 @@ impl MigrationDraft {
             .flatten()
             .cloned()
             .collect();
+        let history: Vec<_> = from
+            .iter()
+            .filter_map(|id| self.param_history.get(id))
+            .flatten()
+            .cloned()
+            .collect();
         for id in from {
             self.remove(id)?;
         }
         for record in to {
+            self.param_history
+                .insert(record.id.clone(), history.clone());
+            for source in from {
+                note_param_migration(
+                    &mut self.param_history,
+                    &record.id,
+                    source,
+                    ParamMigrationKind::Transformed,
+                );
+            }
+            self.changed.insert(record.id.clone());
             self.origins.insert(record.id.clone(), origins.clone());
             self.params.insert(record.id.clone(), record);
         }
@@ -1162,6 +1296,13 @@ impl MigrationDraft {
 
     pub fn initialize_default(&mut self, id: NodeId) -> Result<()> {
         self.require_vacant(&id)?;
+        note_param_migration(
+            &mut self.param_history,
+            &id,
+            &id,
+            ParamMigrationKind::Defaulted,
+        );
+        self.changed.insert(id.clone());
         self.defaults.insert(id);
         Ok(())
     }

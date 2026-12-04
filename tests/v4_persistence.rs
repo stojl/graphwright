@@ -87,6 +87,7 @@ fn format_one_import_extracts_state_and_identities_from_a_full_inventory() -> Re
     let fields = legacy.as_object_mut().unwrap();
     let params = fields.remove("params").unwrap();
     fields.remove("entries");
+    fields.remove("param_migration_history");
     fields.insert("inputs".into(), params);
     fields.insert("format_version".into(), 1.into());
     fields.insert(
@@ -109,10 +110,12 @@ fn format_one_import_extracts_state_and_identities_from_a_full_inventory() -> Re
     }
     fields.insert("topology".into(), topology);
     let imported = ScenarioArtifact::import_v1(serde_json::to_vec(&legacy)?.as_slice())?;
-    assert_eq!(
-        serde_json::to_value(&imported)?,
-        serde_json::to_value(&saved)?
-    );
+    let mut expected = serde_json::to_value(&saved)?;
+    expected
+        .as_object_mut()
+        .unwrap()
+        .remove("param_migration_history");
+    assert_eq!(serde_json::to_value(&imported)?, expected);
     let restored = engine.restore::<Account>(&imported)?;
     assert_eq!(restored.get(restored.model().balance)?, &500);
     assert!(restored.get(restored.model().unused).is_err());
@@ -468,7 +471,7 @@ fn encoding_limits_do_not_prevent_typed_execution_or_cache_reuse() -> Result<()>
     assert_eq!(scenario.get(model.param)?, &RuntimeValue(5));
     let execution = engine.evaluate(&scenario, model.output)?;
     assert_eq!(execution.get(model.output)?, &RuntimeValue(6));
-    let record = execution.record(model.output)?;
+    let record = &execution.archive().records[scenario.graph().node_id(model.output)?];
     assert_eq!(
         record.encoding_error.as_deref(),
         Some("value has no portable payload")
@@ -755,7 +758,22 @@ fn explicit_cross_parent_split_and_merge_record_structure_and_original_sources()
     assert_eq!(run.snapshot().identity_migrations.len(), 2);
     assert_eq!(run.snapshot().migrations, [(1, 2), (2, 3)]);
     let provenance = &run.record(param)?.source_history;
-    assert_eq!(provenance.len(), 1);
+    let transformed_sources: std::collections::BTreeSet<_> = provenance
+        .iter()
+        .filter(|origin| {
+            origin.kind
+                == SourceKind::OfflineMigration(
+                    graphwright::engine::ParamMigrationKind::Transformed,
+                )
+                && origin.value_revision.is_none()
+        })
+        .map(|origin| &origin.node)
+        .collect();
+    assert_eq!(transformed_sources, [&old, &first, &second].into());
+    assert_eq!(
+        direct.scenario.param_migration_history.as_ref().unwrap()[&merged],
+        combined.scenario.param_migration_history.as_ref().unwrap()[&merged]
+    );
     assert_eq!(run.snapshot().identity_migrations[0].params[&old].len(), 2);
     assert_eq!(provenance.last().unwrap().kind, SourceKind::Restore);
     assert_eq!(engine.save(&original)?.params, saved.params);

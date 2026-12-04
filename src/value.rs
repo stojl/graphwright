@@ -65,6 +65,7 @@ pub enum ValueComparison {
 type Encode = dyn Fn(&Erased) -> Result<Json> + Send + Sync;
 type Decode = dyn Fn(&Json) -> Result<Erased> + Send + Sync;
 pub(crate) type Compare = dyn Fn(&Erased, &Erased) -> Result<ValueComparison> + Send + Sync;
+type EstimateHeap = dyn Fn(&Erased) -> usize + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct Codec {
@@ -94,6 +95,7 @@ pub(crate) struct Registry {
     pub schemas: HashMap<TypeId, String>,
     pub codecs: HashMap<TypeId, Codec>,
     pub comparators: HashMap<TypeId, Arc<Compare>>,
+    heap_estimators: HashMap<TypeId, Arc<EstimateHeap>>,
 }
 
 static BUILTINS: LazyLock<Registry> = LazyLock::new(Registry::primitives);
@@ -110,6 +112,7 @@ impl Registry {
             schemas: HashMap::new(),
             codecs: HashMap::new(),
             comparators: HashMap::new(),
+            heap_estimators: HashMap::new(),
         };
         macro_rules! ordinary {
             ($($ty:ty => $schema:literal),+ $(,)?) => {$(
@@ -166,6 +169,7 @@ impl Registry {
         }
         float!(f32, u32, "f32@1");
         float!(f64, u64, "f64@1");
+        registry.register_size_estimator::<String>(String::capacity);
         registry
     }
 
@@ -219,6 +223,31 @@ impl Registry {
             TypeId::of::<T>(),
             Arc::new(move |a, b| Ok(compare(downcast(a)?, downcast(b)?))),
         );
+    }
+
+    pub fn register_size_estimator<T: Value>(
+        &mut self,
+        estimate: impl Fn(&T) -> usize + Send + Sync + 'static,
+    ) {
+        self.heap_estimators.insert(
+            TypeId::of::<T>(),
+            Arc::new(move |value| {
+                estimate(
+                    value
+                        .downcast_ref::<T>()
+                        .expect("estimator type is registered"),
+                )
+            }),
+        );
+    }
+
+    pub fn estimated_value_bytes(&self, value: &Erased) -> usize {
+        let inline = std::mem::size_of_val(value.as_ref());
+        let heap = self
+            .heap_estimators
+            .get(&value.as_ref().type_id())
+            .map_or(0, |estimate| estimate(value));
+        inline.saturating_add(heap)
     }
 
     pub(crate) fn builtin_comparison(schema: &str) -> Option<(&'static Codec, &'static Compare)> {

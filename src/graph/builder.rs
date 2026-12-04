@@ -1,5 +1,5 @@
 use super::{
-    adapter::{Shape, Slots, domain_error},
+    adapter::{Shape, Slots, domain_error, foreign_error},
     *,
 };
 use crate::identity::occurrence;
@@ -273,6 +273,15 @@ impl GraphBuilder {
         compare: impl Fn(&T, &T) -> ValueComparison + Send + Sync + 'static,
     ) {
         self.registry.register_comparator(compare);
+    }
+
+    /// Estimate heap storage owned by a value, in bytes. Graphwright adds the
+    /// inline size of `T`. Keep the estimator cheap, deterministic and pure.
+    pub fn register_size_estimator<T: Value>(
+        &mut self,
+        estimate: impl Fn(&T) -> usize + Send + Sync + 'static,
+    ) {
+        self.registry.register_size_estimator(estimate);
     }
 
     fn check_schema<T: Value>(&self, schema: &str) -> Result<()> {
@@ -963,6 +972,24 @@ impl GraphBuilder {
         )
     }
 
+    /// Wire an ordinary Rust error, such as `std::io::Error`, by recording its
+    /// type, message and source chain. Use `try_define` to retain a typed error.
+    pub fn try_define_error<T: Value, F: 'static, E: std::error::Error + 'static>(
+        &mut self,
+        output: Node<T>,
+        args: impl Arguments<F, T, std::result::Result<T, E>>,
+        function: F,
+    ) -> Result<()> {
+        self.define_operation::<F>(
+            output.raw,
+            args.slots(),
+            Computation::Apply(args.operation(function, |value| {
+                value.map(Computed::new).map_err(foreign_error)
+            })),
+            true,
+        )
+    }
+
     pub fn compute<T: Value, F: 'static>(
         &mut self,
         module: &Module,
@@ -1002,6 +1029,21 @@ impl GraphBuilder {
             output.raw,
             args.slots(),
             Computation::Apply(args.operation(function, |value| value.map_err(domain_error))),
+            true,
+        )
+    }
+
+    /// Publish structured success diagnostics or record an ordinary Rust error.
+    pub fn try_define_error_report<T: Value, F: 'static, E: std::error::Error + 'static>(
+        &mut self,
+        output: Node<T>,
+        args: impl Arguments<F, T, std::result::Result<Computed<T>, E>>,
+        function: F,
+    ) -> Result<()> {
+        self.define_operation::<F>(
+            output.raw,
+            args.slots(),
+            Computation::Apply(args.operation(function, |value| value.map_err(foreign_error))),
             true,
         )
     }

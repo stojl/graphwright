@@ -1,7 +1,7 @@
 use graphwright::{
-    Engine, Error, ExecutionContext, GraphBuilder, ModuleDefinition, Node, NodeId, Param, Result,
-    Targets, Value,
-    engine::{ExecutionSettings, Outcome, ResultState, Retention, Snapshot},
+    Engine, Error, ExecutionContext, Graph, GraphBuilder, LiveHistory, ModuleDefinition, Node,
+    NodeId, Param, Result, Targets, Value,
+    engine::{ExecutionSettings, Outcome, ResultState, Retention, RunRequest, Snapshot},
     graph::{Module, NodeOptions, ParamOptions},
     module,
     persistence::{ScenarioArtifact, read_json, write_json},
@@ -16,6 +16,8 @@ struct Backend {
     rows: BTreeMap<(u32, u32), i64>,
     reads: Vec<(u32, u32)>,
     index_reads: usize,
+    forecasts: usize,
+    liabilities: usize,
 }
 
 #[derive(Clone, Default)]
@@ -38,6 +40,11 @@ impl Reader {
 
     fn index_reads(&self) -> usize {
         self.0.lock().unwrap().index_reads
+    }
+
+    fn computations(&self) -> (usize, usize) {
+        let backend = self.0.lock().unwrap();
+        (backend.forecasts, backend.liabilities)
     }
 
     fn employees(&self, company: &u32, date: &u32) -> std::result::Result<Employees, &'static str> {
@@ -122,6 +129,8 @@ impl ModuleDefinition for EmployeeGroup {
         builder.bind(group.discount, discount)?;
         let reader = builder.context().resource::<Reader>()?;
         let index_reader = reader.clone();
+        let forecast_reader = reader.clone();
+        let discount_reader = reader.clone();
 
         // The only captures come from the recorded construction context.
         builder.operation_binding(group.employees, "Reader::employees")?;
@@ -132,11 +141,19 @@ impl ModuleDefinition for EmployeeGroup {
         )?;
         builder.operation_binding(group.index, "Reader::index")?;
         builder.define(group.index, (), move || index_reader.index())?;
-        builder.define(group.cashflows, (group.employees,), forecast)?;
+        builder.operation_binding(group.cashflows, "forecast")?;
+        builder.define(group.cashflows, (group.employees,), move |employees| {
+            forecast_reader.0.lock().unwrap().forecasts += 1;
+            forecast(employees)
+        })?;
+        builder.operation_binding(group.liability, "discounted")?;
         builder.define(
             group.liability,
             (group.cashflows, group.discount),
-            discounted,
+            move |cashflows, discount| {
+                discount_reader.0.lock().unwrap().liabilities += 1;
+                discounted(cashflows, discount)
+            },
         )?;
         Ok(())
     }
@@ -192,6 +209,303 @@ fn scenario(engine: &Engine) -> Result<graphwright::Scenario<Pension>> {
         tx.set(company_b, 2)?;
         tx.set(date_b, 2026)
     })
+}
+
+module! {
+    NestedPension(config companies: Vec<(String, Vec<String>)>) {
+        pub module companies = for (key, groups) in companies {
+            key => Pension(groups)
+        };
+        pub node total: i64 = sum(companies[*].selected);
+    }
+}
+
+#[test]
+fn nested_model_roundtrip_refresh_and_eviction_preserve_recorded_observations() -> Result<()> {
+    let reader = Reader::default();
+    for (company, date, value) in [(1, 2026, 50), (2, 2026, 100), (1, 2027, 75), (3, 2026, 200)] {
+        reader.insert(company, date, value);
+    }
+    let original_engine = reader.engine()?;
+    let initial = original_engine
+        .create::<NestedPension>(vec![("north".into(), vec!["a".into(), "b".into()])])?;
+    let original = original_engine.edit(&initial, |tx| {
+        let north = tx.model().companies.get("north")?;
+        let a = north.groups.get("a")?;
+        let b = north.groups.get("b")?;
+        let (enabled, discount) = (north.enabled, north.assumptions.discount);
+        let (company_a, date_a, company_b, date_b) = (a.company, a.date, b.company, b.date);
+        tx.set(enabled, true)?;
+        tx.set(discount, 20)?;
+        tx.set(company_a, 1)?;
+        tx.set(date_a, 2026)?;
+        tx.set(company_b, 2)?;
+        tx.set(date_b, 2026)
+    })?;
+    assert!(reader.reads().is_empty());
+    let archived_origin = original_engine.evaluate(&original, original.model().total)?;
+    assert_eq!(*archived_origin.get(original.model().total)?, 260);
+    assert_eq!(reader.computations(), (2, 2));
+    let mut bytes = Vec::new();
+    write_json(&original_engine.save(&original)?, &mut bytes)?;
+    let wire: serde_json::Value = read_json(bytes.as_slice())?;
+    let north = original.model().companies.get("north")?;
+    let graph = original.graph();
+    let discount_id = graph.node_id(north.assumptions.discount)?;
+    let mut expected = BTreeMap::new();
+    for key in ["a", "b"] {
+        let group = north.groups.get(key)?;
+        expected.insert(
+            graph.node_id(group.company)?.to_string(),
+            Some(serde_json::json!(if key == "a" { 1 } else { 2 })),
+        );
+        expected.insert(
+            graph.node_id(group.date)?.to_string(),
+            Some(serde_json::json!(2026)),
+        );
+    }
+    expected.insert(discount_id.to_string(), Some(serde_json::json!(20)));
+    expected.insert(
+        graph.node_id(north.enabled)?.to_string(),
+        Some(serde_json::json!(true)),
+    );
+    expected.insert(graph.node_id(north.assumptions.memo)?.to_string(), None);
+    let params = wire["params"].as_array().unwrap();
+    assert_eq!(params.len(), expected.len());
+    for record in params {
+        let id = record["id"].as_str().unwrap();
+        let payload = expected
+            .remove(id)
+            .expect("one record for each owning declaration");
+        let state = match payload {
+            Some(value) => serde_json::json!({"state": "present", "value": value}),
+            None => serde_json::json!({"state": "missing"}),
+        };
+        assert_eq!(record["state"], state);
+    }
+    assert!(expected.is_empty());
+    for entry in wire["entries"].as_array().unwrap() {
+        assert!(
+            entry
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| ["id", "kind", "schema"].contains(&key.as_str()))
+        );
+    }
+    assert!(wire.as_object().unwrap().keys().all(|key| {
+        [
+            "format_version",
+            "model_definition",
+            "model_schema_version",
+            "configuration_schema",
+            "lineage",
+            "implementation",
+            "build_identity",
+            "configuration",
+            "modules",
+            "params",
+            "entries",
+            "retired",
+            "migrations",
+            "module_migrations",
+            "identity_migrations",
+            "param_migration_history",
+        ]
+        .contains(&key.as_str())
+    }));
+
+    let engine = Engine::with_context_and_cache_capacity(
+        ExecutionContext::new().with_resource(reader.clone(), "reader@1")?,
+        32,
+    );
+    let saved: ScenarioArtifact = read_json(bytes.as_slice())?;
+    let restored = engine.restore::<NestedPension>(&saved)?;
+    assert_eq!(restored.lineage(), original.lineage());
+    assert_eq!(reader.reads(), [(1, 2026), (2, 2026)]);
+    let north = restored.model().companies.get("north")?;
+    let a = north.groups.get("a")?;
+    assert_eq!(restored.graph().node_id(north.discount_view)?, discount_id);
+    assert_eq!(
+        *engine
+            .evaluate(&restored, restored.model().total)?
+            .get(restored.model().total)?,
+        260
+    );
+    assert_eq!(reader.computations(), (4, 4));
+    let memo = engine.edit(&restored, |tx| {
+        tx.set(north.assumptions.memo, "reviewed".into())
+    })?;
+    assert_eq!(
+        *engine
+            .evaluate(&memo, memo.model().total)?
+            .get(memo.model().total)?,
+        260
+    );
+    assert_eq!(reader.computations(), (4, 4));
+    assert_eq!(reader.reads().len(), 4);
+    let dated = engine.edit(&memo, |tx| tx.set(a.date, 2027))?;
+    assert_eq!(
+        *engine
+            .evaluate(&dated, dated.model().total)?
+            .get(dated.model().total)?,
+        310
+    );
+    assert_eq!(reader.reads().last(), Some(&(1, 2027)));
+    assert_eq!(reader.reads().len(), 5);
+    assert_eq!(reader.computations(), (5, 5));
+
+    let rebuilt = engine.reconfigure(
+        &dated,
+        |config| {
+            config[0].1.retain(|key| key != "b");
+            config[0].1.push("c".into());
+            Ok(())
+        },
+        |tx| {
+            let group = tx.model().companies.get("north")?.groups.get("c")?;
+            let (company, date) = (group.company, group.date);
+            tx.set(company, 3)?;
+            tx.set(date, 2026)
+        },
+    )?;
+    assert_eq!(reader.reads().len(), 5);
+    assert!(matches!(
+        engine.edit(&rebuilt, |tx| tx.invalidate(a.employees)),
+        Err(Error::ForeignHandle { .. })
+    ));
+    let north = rebuilt.model().companies.get("north")?;
+    assert!(north.groups.get("b").is_err());
+    let (a_new, c) = (north.groups.get("a")?, north.groups.get("c")?);
+    assert_eq!(
+        rebuilt.param_version(a_new.date)?,
+        dated.param_version(a.date)?
+    );
+    assert_eq!(*rebuilt.get(north.assumptions.memo)?, "reviewed");
+    let total = rebuilt.model().total;
+    let targets = Targets::new()
+        .with(total)
+        .with(a_new.employees)
+        .with(c.employees);
+    let before = engine.evaluate_targets(&rebuilt, targets.clone())?;
+    assert_eq!(*before.get(total)?, 510);
+    assert_eq!(reader.reads().last(), Some(&(3, 2026)));
+    assert_eq!(reader.reads().len(), 6);
+    assert_eq!(reader.computations(), (6, 6));
+    reader.insert(1, 2027, 90);
+    assert_eq!(*engine.evaluate(&rebuilt, total)?.get(total)?, 510);
+    assert_eq!(reader.reads().len(), 6);
+    assert_eq!(reader.computations(), (6, 6));
+
+    let source = rebuilt.graph().node_id(a_new.employees)?;
+    let inactive = engine.edit(&rebuilt, |tx| {
+        tx.invalidate_id(source)?;
+        tx.set(north.enabled, false)
+    })?;
+    assert_eq!(*engine.evaluate(&inactive, total)?.get(total)?, 918273);
+    assert_eq!(reader.reads().len(), 6);
+    assert_eq!(reader.computations(), (6, 6));
+    let refreshed = engine.edit(&inactive, |tx| tx.set(north.enabled, true))?;
+    let after = engine.evaluate_targets(&refreshed, targets.clone())?;
+    let after_record = after.record(a_new.employees)?.clone();
+    assert_eq!(*after.get(total)?, 540);
+    assert_eq!(after.get(c.employees)?.0, 200);
+    assert_eq!(reader.reads().len(), 7);
+    assert_eq!(reader.computations(), (7, 7));
+    assert_eq!(
+        before.compare(&after)?.nodes[rebuilt.graph().node_id(total)?].status,
+        graphwright::audit::Status::Changed
+    );
+    assert!(before.compare(&after)?.nodes[source].invalidation_changed);
+    assert_eq!(*before.get(total)?, 510);
+
+    reader.insert(1, 2027, 95);
+    let sibling = engine.edit(&rebuilt, |tx| tx.invalidate(a_new.employees))?;
+    assert_eq!(*engine.evaluate(&sibling, total)?.get(total)?, 550);
+    assert_eq!(*engine.evaluate(&refreshed, total)?.get(total)?, 540);
+    assert_eq!(*engine.evaluate(&rebuilt, total)?.get(total)?, 510);
+    let repeated = engine.edit(&refreshed, |tx| tx.invalidate_id(source))?;
+    assert_eq!(*engine.evaluate(&repeated, total)?.get(total)?, 550);
+    assert_eq!(reader.reads().len(), 9);
+    assert_eq!(reader.computations(), (9, 9));
+
+    let unavailable = engine.edit(&refreshed, |tx| tx.set(a_new.date, 2028))?;
+    let failed = engine.evaluate_targets(&unavailable, targets.clone())?;
+    assert_eq!(failed.record(a_new.employees)?.outcome, Outcome::Failed);
+    assert_eq!(
+        failed.record(total)?.blocked_by,
+        std::slice::from_ref(source)
+    );
+    assert_eq!(failed.get(c.employees)?.0, 200);
+    assert_eq!(reader.computations(), (9, 9));
+    reader.insert(1, 2028, 110);
+    assert_eq!(*engine.evaluate(&unavailable, total)?.get(total)?, 580);
+    assert_eq!(reader.computations(), (10, 10));
+    assert_eq!(reader.reads().len(), 11);
+
+    // Fill the bounded cache with independent generations, then rerun the same scenario.
+    for _ in 0..32 {
+        let branch = engine.edit(&rebuilt, |tx| tx.invalidate(north.fallback))?;
+        engine.evaluate(&branch, north.fallback)?;
+    }
+    assert_eq!(reader.reads().len(), 11);
+    reader.insert(1, 2027, 110);
+    let post_eviction = engine.evaluate_targets(&refreshed, targets)?;
+    assert_eq!(*post_eviction.get(total)?, 580);
+    assert_eq!(reader.reads().len(), 13);
+    assert_eq!(reader.computations(), (12, 12));
+    let new_record = post_eviction.record(a_new.employees)?;
+    assert_eq!(
+        new_record.invalidation_generation,
+        after_record.invalidation_generation
+    );
+    assert_ne!(new_record.provenance, after_record.provenance);
+    assert_eq!(*after.get(total)?, 540);
+    assert_eq!(after.get(a_new.employees)?.0, 90);
+    assert_eq!(after.record(a_new.employees)?, &after_record);
+    assert_eq!(*archived_origin.get(original.model().total)?, 260);
+    assert_eq!(failed.record(a_new.employees)?.outcome, Outcome::Failed);
+    assert_eq!(reader.reads().len(), 13);
+    Ok(())
+}
+
+#[test]
+fn live_cache_bypass_and_late_publication_respect_explicit_invalidation() -> Result<()> {
+    let reader = Reader::default();
+    reader.insert(1, 2026, 50);
+    let context = ExecutionContext::new().with_resource(reader.clone(), "reader@1")?;
+    let (graph, model) =
+        Graph::build_with_context(context, |builder| Pension::build(builder, vec!["a".into()]))?;
+    let a = model.groups.get("a")?;
+    let request = RunRequest::node(&graph, a.liability)?;
+    let live = LiveHistory::new(graph)?;
+    live.transaction(|tx| {
+        tx.set(a.company, 1)?;
+        tx.set(a.date, 2026)
+    })?;
+    let settings = ExecutionSettings::default();
+    let original = live.run(request.clone(), settings.clone(), false)?;
+    assert_eq!(*original.execution.get(a.liability)?, 90);
+    let old_pending = live.begin_run(request.clone(), settings.clone(), false)?;
+
+    reader.insert(1, 2026, 80);
+    live.transaction(|tx| tx.invalidate(a.employees))?;
+    assert_eq!(reader.reads().len(), 1);
+    let fresh = live.run(request.clone(), settings.clone(), true)?;
+    assert!(fresh.published);
+    assert_eq!(*fresh.execution.get(a.liability)?, 150);
+    let stale = old_pending.execute();
+    assert!(!stale.published);
+    assert_eq!(*stale.execution.get(a.liability)?, 90);
+    assert_eq!(live.view().latest.unwrap().id, fresh.snapshot.id);
+
+    reader.insert(1, 2026, 100);
+    let warm = live.run(request, settings, false)?;
+    assert_eq!(*warm.execution.get(a.liability)?, 150);
+    assert_eq!(reader.reads(), [(1, 2026), (1, 2026)]);
+    assert_eq!(reader.computations(), (2, 2));
+    assert_eq!(*original.execution.get(a.liability)?, 90);
+    Ok(())
 }
 
 #[test]
@@ -609,7 +923,7 @@ fn ordinary_failures_retry_and_historical_observations_survive_eviction() -> Res
     assert_eq!(*original.get(a.liability)?, 90);
     assert_eq!(original.record(model.fallback)?.outcome, Outcome::Reused);
     assert_eq!(reader.reads().len(), 2);
-    let record = original.record(a.liability)?.clone();
+    let record = original.archive().records[id].clone();
     let mut bytes = Vec::new();
     write_json(original.snapshot(), &mut bytes)?;
     let archive: Snapshot = read_json(bytes.as_slice())?;
@@ -641,7 +955,7 @@ fn ordinary_failures_retry_and_historical_observations_survive_eviction() -> Res
     assert_ne!(new.record(a.liability)?.provenance, record.provenance);
     assert_eq!(*original.get(a.liability)?, 90);
     assert_eq!(original.get(a.employees)?.0, 50);
-    assert_eq!(original.record(a.liability)?, &record);
+    assert_eq!(&original.archive().records[id], &record);
     assert_eq!(
         archive.archived_value(id, "i64@1")?,
         Some(&serde_json::json!(90))

@@ -126,10 +126,8 @@ fn wire_reader(
 ) -> Result<()> {
     let reader = builder.context().resource::<Reader>()?;
     builder.operation_binding(dataset, "Reader::read@1")?;
-    builder.try_define(dataset, (name,), move |name: &String| {
-        std::fs::read_to_string(reader.0.join(name))
-            .map(Dataset)
-            .map_err(|error| error.to_string())
+    builder.try_define_error(dataset, (name,), move |name: &String| {
+        std::fs::read_to_string(reader.0.join(name)).map(Dataset)
     })
 }
 
@@ -147,16 +145,51 @@ node again and consumers use its new value version. Previous scenarios and
 retained executions keep their own history. A new execution after cache
 eviction may observe changed external data.
 
+`try_define_error` and `try_define_error_report` record ordinary Rust error
+messages and their source chains. `try_define` and `try_define_report` retain
+the original typed error for `Execution::error` when it implements `Value`.
+
 ## Inspect and save
 
 - `Graph::description`, `upstream`, and `downstream` expose potential dependencies. `Execution::record` exposes actual dependencies, provenance, outcomes, and diagnostics. Evaluations retain target values by default. `run_all` retains all values, and `Retention::Evidence` keeps outcome records without value contents.
 - `Execution::compare` aligns canonical nodes within a lineage. `compare_with` can explicitly align stable keys across lineages of the same model definition. The report includes source changes, per-execution divergence frontiers, and missing evidence. Evidence without a recorded lineage requires explicit alignment. Register a typed comparator for a domain value with `GraphBuilder::register_comparator`. For saved domain values, use `Snapshot::compare_using` with a graph that has the matching codecs and comparators. Standalone snapshot and CLI comparisons use the built-in comparators and show unavailable results for custom types.
 - `Engine::save` writes format 2 model state with structural configuration, owned parameters, and persistent identities and schemas. Use `persistence::write_json_atomic` for file replacement and `Engine::restore` for cold, strict restoration. `ScenarioArtifact::import_v1` extracts state and identities from historical format 1 model saves. Use `MigrationRegistry` with `Engine::upgrade` for explicit schema changes. The default configuration codec rejects non-finite floats and present options encoded as JSON null. Use paired `ModelDefinition` configuration codecs with a versioned schema for additional representations.
 - `Scenario::manifest` records schemas, defaults, rule identities and topology for review. `Scenario::readiness` reports known and possible missing parameters without running computations. `Scenario::check_complete` checks all parameter slots and pending rules for workflows that require finalized state.
-- Serialize `Execution::snapshot` separately to archive provenance and encoded retained results. `Snapshot::archived_value` checks the value fingerprint and schema, and returns absence when the archive lacks verified contents. `Execution::get` reads pinned values independently of the cache. Use `Snapshot::evidence_only` to omit the encoded payloads while retaining recorded outcomes and their evidence.
+- Use `Execution::archive` to encode pinned results and typed error details for export. `Execution::snapshot` also materializes the archive. `Execution::evidence` and `Execution::record` expose outcomes and provenance without encoding, and `Execution::get` reads pinned values independently of the cache. `Snapshot::archived_value` checks the value fingerprint and schema. Live history archives by default, and `PendingRun::retain_archive(false)` records evidence without encoding the retained values.
 - Domain value types implement `Value` to opt in to semantic immutability. Common primitives and containers implement it already. Use `GraphBuilder::register_schema` for a stable schema without a codec, `register` for a Serde codec, or `register_codec` for a custom encoding. Decode domain values through their validated constructors. Computed values and reconstructible constants can participate without serialization support.
 - Declare model-controlled operation settings as dependencies or recorded operation configuration. Version an operation through `#[graph(implementation = "operation@2")]` or builder options. Function pointers and captured callables default to reuse within their compiled graph. Use `operation_binding` to identify a callable across compilations and `operation_configuration` for any captured settings outside the recorded resource context.
 - `GraphBuilder::build_version` sets a release label. Supply a transitive build identity through `GraphBuilder::build_identity` or the compile-time `GRAPHWRIGHT_BUILD_IDENTITY` variable for macro roots. The release process is responsible for covering the model, dependencies, toolchain, target, features, and options relevant to analysis. Strict restore reports build compatibility separately from recoverable state. `RestorePolicy::HistoricalImplementation` requires matching build identities. A rerun can make a new observation. Historical retrieval uses the recorded execution and the values it retained.
+
+### Stable keys across branches
+
+Allocate a dynamic key once per logical entity in the authoritative application
+configuration. Use that key in every branch that models the same entity.
+Independent writers must coordinate allocation across the entire lineage, for
+example through a shared registry or disjoint writer namespaces. Comparison
+aligns equal persistent IDs within a lineage. A tombstone records removal in a
+scenario and its descendants. Siblings forked before the removal have their own
+history. Use `Migration::restore_module` or `MigrationDraft::restore_module` for
+a deliberate restoration on a branch that carries the tombstone.
+
+### Payload memory estimates
+
+`Engine::memory_usage` and `LiveHistory::memory_usage` report the current cache
+and pending or running requests. `Execution::memory_usage` reports pinned
+results, typed errors, and graph constants and defaults. `Snapshot::memory_usage`
+reports inline archived value and error payloads in compact JSON bytes. A new
+observation of one cache key can coexist with older values pinned by an active
+request or a retained execution.
+
+Typed estimates sum the inline size and any heap estimate registered with
+`GraphBuilder::register_size_estimator`. Shared outer value allocations count
+once within each report, while the reference count reflects each owner or
+request's captured slots. The cache, active request, and retained execution
+reports can count the same allocation independently. Heap shared inside
+distinct values can also overlap. Estimates exclude graph and record metadata,
+container and allocator overhead, resource closures, and heap without an estimator.
+Measurements taken during concurrent work can reflect different instants.
+
+### CLI
 
 The CLI reads saved topology, execution, and session checkpoint JSON.
 

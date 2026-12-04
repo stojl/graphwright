@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .values()
             .map(|node| node.dependencies.len())
             .sum::<usize>(),
-        run.snapshot().count(Outcome::Reused),
+        run.evidence().count(Outcome::Reused),
     );
     overlapping_large_values()?;
     Ok(())
@@ -98,6 +98,8 @@ impl ModelDefinition for LargeValues {
     type Config = ();
 
     fn build(builder: &mut GraphBuilder, (): ()) -> GraphResult<Self> {
+        builder
+            .register_size_estimator::<Arc<[f64]>>(|series| std::mem::size_of_val(series.as_ref()));
         let root = builder.root("series", "Series", "series")?;
         let mut nodes = Vec::new();
         for offset in 0..SERIES_COUNT {
@@ -165,16 +167,22 @@ fn overlapping_large_values() -> GraphResult<()> {
         assert_eq!(value, b.get(*node)?);
     }
     let warm = engine.evaluate_targets(&scenario, targets)?;
-    assert_eq!(warm.snapshot().count(Outcome::Reused), SERIES_COUNT);
+    assert_eq!(warm.evidence().count(Outcome::Reused), SERIES_COUNT);
     assert_eq!(INVOCATIONS.load(Ordering::Relaxed), cold_invocations);
     assert_eq!(engine.cached_entry_count()?, SERIES_COUNT);
     println!(
         "{} nodes and {SERIES_COUNT} series of {} MiB each, overlapping cold runs {overlap:?}, {cold_invocations} calls, {} warm hits, process peak RSS {:?} before and {:?} after",
         scenario.graph().order().len(),
         SERIES_LEN * std::mem::size_of::<f64>() / (1024 * 1024),
-        warm.snapshot().count(Outcome::Reused),
+        warm.evidence().count(Outcome::Reused),
         peak_before,
         peak_rss(),
+    );
+    println!(
+        "Estimated payload bytes: cache {}, first retained execution {}, second retained execution {}",
+        engine.memory_usage()?.cache.estimated_payload_bytes,
+        a.memory_usage().estimated_payload_bytes,
+        b.memory_usage().estimated_payload_bytes,
     );
     Ok(())
 }

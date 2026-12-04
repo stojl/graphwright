@@ -1,6 +1,8 @@
+use super::memory::{ActiveRequest, MemoryUsage, Payloads, encoded_payload_bytes};
 use super::{
     ExecutionId, IdentityMigration, InvalidationGeneration, ModelLineageId, ModuleUpgrade,
-    ParamState, ScenarioId, SourceKind, SourceOrigin, scenario::ParamValue,
+    ParamState, ScenarioId, SourceKind, SourceOrigin,
+    scenario::{ParamMigrationHistory, ParamValue},
 };
 use crate::identity::occurrence;
 use crate::{
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
@@ -115,6 +117,8 @@ pub struct NodeRecord {
     pub duration: Duration,
     pub error: Option<String>,
     pub error_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_sources: Vec<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -184,6 +188,14 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Measure inline archived payloads without decoding them.
+    pub fn memory_usage(&self) -> MemoryUsage {
+        MemoryUsage {
+            encoded_payload_bytes: encoded_payload_bytes(self),
+            ..MemoryUsage::default()
+        }
+    }
+
     pub fn check_format(&self) -> Result<()> {
         if self.format_version > SNAPSHOT_FORMAT {
             return Err(query(format!(
@@ -427,7 +439,8 @@ fn compatible_comparison<'a>(
 
 #[derive(Clone)]
 pub(super) struct Cached {
-    value: Erased,
+    pub(super) value: Erased,
+    pub(super) estimated_bytes: usize,
     provenance: Provenance,
     diagnostics: Vec<Diagnostic>,
 }
@@ -450,29 +463,108 @@ pub(super) type Cache = BTreeMap<CacheKey, Cached>;
 #[derive(Clone)]
 pub struct Execution {
     graph: Graph,
-    snapshot: Arc<Snapshot>,
+    evidence: Arc<Snapshot>,
+    archive: Arc<OnceLock<Arc<Snapshot>>>,
     values: Arc<BTreeMap<NodeId, Erased>>,
     errors: Arc<BTreeMap<NodeId, Erased>>,
 }
 
 impl Execution {
+    /// Estimate payloads pinned by this execution, including graph constants and
+    /// defaults. Sharing is counted once per outer allocation in this report.
+    pub fn memory_usage(&self) -> MemoryUsage {
+        let mut payloads = Payloads::default();
+        payloads.add_graph_sources(&self.graph);
+        for value in self.values.values().chain(self.errors.values()) {
+            payloads.add_value(&self.graph, value);
+        }
+        let mut usage = payloads.usage();
+        if let Some(archive) = self.archive.get() {
+            usage.encoded_payload_bytes = encoded_payload_bytes(archive);
+        }
+        usage
+    }
+
     pub fn id(&self) -> ExecutionId {
-        ExecutionId(self.snapshot.id)
+        ExecutionId(self.evidence.id)
     }
 
     pub fn scenario_id(&self) -> ScenarioId {
-        ScenarioId(self.snapshot.scenario)
+        ScenarioId(self.evidence.scenario)
     }
 
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
+    /// Recorded outcomes and provenance, without encoding retained contents.
+    pub fn evidence(&self) -> &Snapshot {
+        &self.evidence
+    }
+
+    /// Materialize a portable snapshot from pinned values and errors. The result
+    /// is shared by clones of this execution. Export never demands a node.
+    pub fn archive(&self) -> &Snapshot {
+        self.archive_snapshot()
+    }
+
+    /// Materialize the portable execution archive. See [`Self::evidence`] for
+    /// inspection without encoding.
     pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
+        self.archive()
+    }
+
+    fn archive_snapshot(&self) -> &Arc<Snapshot> {
+        self.archive.get_or_init(|| {
+            let mut snapshot = (*self.evidence).clone();
+            for (id, value) in self.values.iter() {
+                let Some(codec) = &self.graph.compiled(id).codec else {
+                    continue;
+                };
+                let record = snapshot
+                    .records
+                    .get_mut(id)
+                    .expect("retained value has record");
+                let encoded = codec.encode(value).and_then(|value| {
+                    let origin = record
+                        .provenance
+                        .as_ref()
+                        .expect("retained value has provenance");
+                    let fingerprint =
+                        value_fingerprint(snapshot.id, id, origin, &codec.schema, &value)?;
+                    Ok((value, fingerprint))
+                });
+                match encoded {
+                    Ok((value, fingerprint)) => {
+                        record.value = Some(value);
+                        record.value_fingerprint = Some(fingerprint);
+                    }
+                    Err(error) => record.encoding_error = Some(error.to_string()),
+                }
+            }
+            self.encode_errors(&mut snapshot);
+            Arc::new(snapshot)
+        })
+    }
+
+    fn encode_errors(&self, snapshot: &mut Snapshot) {
+        for (id, error) in self.errors.iter() {
+            let record = snapshot
+                .records
+                .get_mut(id)
+                .expect("retained error has record");
+            if let Some(codec) = self.graph.codec(error.as_ref().type_id()) {
+                match codec.encode(error) {
+                    Ok(details) => record.error_details = Some(details),
+                    Err(error) => record.error_encoding_error = Some(error.to_string()),
+                }
+            } else {
+                record.error_encoding_error = Some("no registered codec for typed error".into());
+            }
+        }
     }
 
     pub fn record<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&NodeRecord> {
-        Ok(&self.snapshot.records[self.graph.node_id(node)?])
+        Ok(&self.evidence.records[self.graph.node_id(node)?])
     }
 
     pub fn outcome<T: Value>(&self, node: impl Into<Node<T>>) -> Result<ResultState> {
@@ -481,7 +573,7 @@ impl Execution {
     }
 
     fn result_state(&self, id: &NodeId) -> ResultState {
-        match self.snapshot.records[id].outcome {
+        match self.evidence.records[id].outcome {
             Outcome::Skipped => ResultState::NotRequested,
             Outcome::MissingParam => ResultState::MissingParam,
             Outcome::Failed => ResultState::Failed,
@@ -493,13 +585,23 @@ impl Execution {
 
     pub fn is_for<M: super::ModelDefinition>(&self, scenario: &super::Scenario<M>) -> bool {
         self.scenario_id() == scenario.id()
-            && self.snapshot.graph_revision_id == scenario.graph().revision_id()
+            && self.evidence.graph_revision_id == scenario.graph().revision_id()
     }
-    pub(crate) fn snapshot_arc(&self) -> Arc<Snapshot> {
-        self.snapshot.clone()
+    pub(super) fn snapshot_arc(&self, archive: bool) -> Arc<Snapshot> {
+        if archive {
+            self.archive_snapshot().clone()
+        } else {
+            self.evidence.clone()
+        }
     }
     pub(super) fn set_publication(&mut self, published: bool) {
-        Arc::make_mut(&mut self.snapshot).published = Some(published);
+        Arc::make_mut(&mut self.evidence).published = Some(published);
+        if let Some(archive) = Arc::get_mut(&mut self.archive)
+            .expect("publication precedes sharing the execution")
+            .get_mut()
+        {
+            Arc::make_mut(archive).published = Some(published);
+        }
     }
 
     pub fn get<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&T> {
@@ -539,33 +641,53 @@ impl Execution {
         module: Option<&ModuleId>,
         alignment: Alignment,
     ) -> Result<Report> {
-        audit::compare(
-            &self.snapshot,
-            &candidate.snapshot,
-            module,
-            alignment,
-            |id| {
-                let before_type = self.graph.compiled(id).type_id;
-                let after_type = candidate.graph.compiled(id).type_id;
-                if before_type == after_type
-                    && let Some(compare) = candidate.graph.comparator(after_type)
-                    && let Some((a, b)) = self.values.get(id).zip(candidate.values.get(id))
-                {
-                    return compare(a, b).map(Some);
-                }
-                self.snapshot.compare_encoded(
-                    &candidate.snapshot,
-                    id,
-                    compatible_comparison(&candidate.graph, &candidate.snapshot, id),
-                )
-            },
-        )
+        let baseline = self.comparison_evidence();
+        let next = candidate.comparison_evidence();
+        audit::compare(&baseline, &next, module, alignment, |id| {
+            let before_type = self.graph.compiled(id).type_id;
+            let after_type = candidate.graph.compiled(id).type_id;
+            if before_type == after_type
+                && let Some(compare) = candidate.graph.comparator(after_type)
+                && let Some((a, b)) = self.values.get(id).zip(candidate.values.get(id))
+            {
+                return compare(a, b).map(Some);
+            }
+            let Some((codec, compare)) = compatible_comparison(&candidate.graph, &next, id) else {
+                return Ok(None);
+            };
+            let Some((before, after)) = self.values.get(id).zip(candidate.values.get(id)) else {
+                return Ok(None);
+            };
+            let Some(before_codec) = &self.graph.compiled(id).codec else {
+                return Ok(None);
+            };
+            if before_codec.schema != codec.schema {
+                return Ok(None);
+            }
+            let Ok((before, after)) = before_codec
+                .encode(before)
+                .and_then(|before| codec.encode(after).map(|after| (before, after)))
+            else {
+                return Ok(None);
+            };
+            compare(&codec.decode(&before)?, &codec.decode(&after)?).map(Some)
+        })
+    }
+
+    fn comparison_evidence(&self) -> Arc<Snapshot> {
+        if let Some(archive) = self.archive.get() {
+            return archive.clone();
+        }
+        let mut snapshot = self.evidence.clone();
+        if !self.errors.is_empty() {
+            self.encode_errors(Arc::make_mut(&mut snapshot));
+        }
+        snapshot
     }
 }
 
 pub(crate) struct Prepared {
-    graph: Graph,
-    scenario: ParamState,
+    pub(super) request: Arc<ActiveRequest>,
     targets: Vec<NodeId>,
     settings: ExecutionSettings,
     context: Arc<str>,
@@ -574,7 +696,7 @@ pub(crate) struct Prepared {
     pub(super) migrations: Arc<[(u32, u32)]>,
     pub(super) module_migrations: Arc<[ModuleUpgrade]>,
     pub(super) identity_migrations: Arc<[IdentityMigration]>,
-    cache: Option<Arc<Cache>>,
+    pub(super) param_migration_history: Arc<ParamMigrationHistory>,
 }
 
 impl Prepared {
@@ -603,8 +725,7 @@ impl Prepared {
         };
         let context = Arc::from(serde_json::to_string(&settings)?);
         Ok(Self {
-            graph,
-            scenario,
+            request: Arc::new(ActiveRequest::new(graph, scenario, cache)),
             targets,
             settings,
             context,
@@ -613,21 +734,23 @@ impl Prepared {
             migrations: Arc::default(),
             module_migrations: Arc::default(),
             identity_migrations: Arc::default(),
-            cache,
+            param_migration_history: Arc::default(),
         })
     }
 
     pub fn execute(self) -> (Execution, Cache) {
+        let graph = &self.request.graph;
+        let scenario = &self.request.params;
         let instant = Instant::now();
         let mut run = Run {
             snapshot: Snapshot {
                 format_version: SNAPSHOT_FORMAT,
                 id: occurrence(),
-                graph: self.graph.description_arc(),
-                graph_revision_id: self.graph.revision_id(),
-                lineage: Some(self.scenario.lineage()),
+                graph: graph.description_arc(),
+                graph_revision_id: graph.revision_id(),
+                lineage: Some(scenario.lineage()),
                 structure: self.structure,
-                scenario: self.scenario.revision(),
+                scenario: scenario.revision(),
                 started_at: SystemTime::now(),
                 duration: Duration::ZERO,
                 engine_version: env!("CARGO_PKG_VERSION").into(),
@@ -645,17 +768,31 @@ impl Prepared {
             errors: BTreeMap::new(),
             computed: BTreeMap::new(),
             context: self.context,
+            request: &self.request,
         };
 
         for target in &self.targets {
-            run.demand(target, &self.graph, &self.scenario, self.cache.as_deref());
+            run.demand(target, graph, scenario, self.request.cache.as_deref());
+        }
+        for (id, history) in self.param_migration_history.iter() {
+            if let Some(record) = run.snapshot.records.get_mut(id) {
+                record.source_history = history
+                    .iter()
+                    .map(|origin| SourceOrigin {
+                        node: origin.source.clone(),
+                        scenario: None,
+                        value_revision: None,
+                        kind: SourceKind::OfflineMigration(origin.kind),
+                    })
+                    .chain(record.source_history.iter().cloned())
+                    .collect();
+            }
         }
         run.snapshot.unavailable_producers = run.snapshot.external_producer_ids();
-        let pending = self.scenario.pending_validations();
+        let pending = scenario.pending_validations();
         if !pending.is_empty() {
             let pending: BTreeSet<_> = pending.iter().collect();
-            run.snapshot.pending_validations = self
-                .graph
+            run.snapshot.pending_validations = graph
                 .validations()
                 .iter()
                 .filter(|rule| {
@@ -676,32 +813,7 @@ impl Prepared {
             Retention::All => {}
             Retention::Evidence => run.values.clear(),
         }
-        for (id, value) in &run.values {
-            if let Some(codec) = &self.graph.compiled(id).codec {
-                let record = run
-                    .snapshot
-                    .records
-                    .get_mut(id)
-                    .expect("retained value has record");
-                let encoded = codec.encode(value).and_then(|value| {
-                    let origin = record
-                        .provenance
-                        .as_ref()
-                        .expect("retained value has provenance");
-                    let fingerprint =
-                        value_fingerprint(run.snapshot.id, id, origin, &codec.schema, &value)?;
-                    Ok((value, fingerprint))
-                });
-                match encoded {
-                    Ok((value, fingerprint)) => {
-                        record.value = Some(value);
-                        record.value_fingerprint = Some(fingerprint);
-                    }
-                    Err(error) => record.encoding_error = Some(error.to_string()),
-                }
-            }
-        }
-        for id in self.graph.order() {
+        for id in graph.order() {
             run.snapshot
                 .records
                 .entry(id.clone())
@@ -709,8 +821,9 @@ impl Prepared {
         }
         run.snapshot.duration = instant.elapsed();
         let execution = Execution {
-            graph: self.graph,
-            snapshot: Arc::new(run.snapshot),
+            graph: graph.clone(),
+            evidence: Arc::new(run.snapshot),
+            archive: Arc::default(),
             values: Arc::new(run.values),
             errors: Arc::new(run.errors),
         };
@@ -718,12 +831,13 @@ impl Prepared {
     }
 }
 
-struct Run {
+struct Run<'a> {
     snapshot: Snapshot,
     values: BTreeMap<NodeId, Erased>,
     errors: BTreeMap<NodeId, Erased>,
     computed: Cache,
     context: Arc<str>,
+    request: &'a ActiveRequest,
 }
 
 enum Work<'a> {
@@ -732,7 +846,7 @@ enum Work<'a> {
     Apply(&'a NodeId, Option<usize>),
 }
 
-impl Run {
+impl Run<'_> {
     fn demand(
         &mut self,
         target: &NodeId,
@@ -971,12 +1085,15 @@ impl Run {
         let duration = instant.elapsed();
         match result {
             Ok(ComputedValue { value, diagnostics }) => {
+                let estimated_bytes = graph.estimated_value_bytes(&value);
+                self.request.record(&value, estimated_bytes);
                 let provenance = self.provenance(occurrence(), key.dependencies.clone());
                 self.values.insert(id.clone(), value.clone());
                 self.computed.insert(
                     key,
                     Cached {
                         value,
+                        estimated_bytes,
                         provenance: provenance.clone(),
                         diagnostics: diagnostics.clone(),
                     },
@@ -991,25 +1108,16 @@ impl Run {
                 }
             }
             Err(error) => {
-                let mut details = None;
-                let mut encoding_error = None;
                 if let Some(diagnostic) = error.diagnostic {
-                    if let Some(codec) = graph.codec(diagnostic.as_ref().type_id()) {
-                        match codec.encode(&diagnostic) {
-                            Ok(encoded) => details = Some(encoded),
-                            Err(error) => encoding_error = Some(error.to_string()),
-                        }
-                    } else {
-                        encoding_error = Some("no registered codec for typed error".into());
-                    }
+                    self.request
+                        .record(&diagnostic, graph.estimated_value_bytes(&diagnostic));
                     self.errors.insert(id.clone(), diagnostic);
                 }
                 NodeRecord {
                     duration,
                     error: Some(error.message),
                     error_type: error.rust_type.map(str::to_owned),
-                    error_details: details,
-                    error_encoding_error: encoding_error,
+                    error_sources: error.sources,
                     actual_dependencies: dependencies.to_vec(),
                     selected_branch,
                     ..record(Outcome::Failed)
@@ -1027,6 +1135,7 @@ fn record(outcome: Outcome) -> NodeRecord {
         duration: Duration::ZERO,
         error: None,
         error_type: None,
+        error_sources: Vec::new(),
         error_details: None,
         error_encoding_error: None,
         source_history: Arc::default(),

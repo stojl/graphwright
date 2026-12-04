@@ -1,7 +1,7 @@
 use super::{InvalidationGeneration, ModelLineageId};
 use crate::identity::occurrence;
 use crate::{
-    Error, Graph, NodeId, Param, Result, Value,
+    Error, Graph, ModuleId, NodeId, Param, Result, Value,
     graph::{
         CandidateSources, GraphRevision, GraphRevisionId, ValidationRuleId, ValidatorOperation,
     },
@@ -17,6 +17,8 @@ const FORMAT: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredParam {
+    #[serde(default)]
+    owner: Option<ModuleId>,
     schema: Option<String>,
     rust_type: String,
     state: Option<StoredValue>,
@@ -31,6 +33,14 @@ struct StoredValue {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredModule {
+    definition: String,
+    schema_version: u32,
+    parent: Option<ModuleId>,
+    collection: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredScenario {
     format: u32,
     graph: GraphRevision,
@@ -39,6 +49,8 @@ struct StoredScenario {
     lineage: Option<ModelLineageId>,
     #[serde(default)]
     definition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modules: Option<BTreeMap<ModuleId, StoredModule>>,
     params: BTreeMap<NodeId, StoredParam>,
 }
 
@@ -67,10 +79,33 @@ pub enum SourceKind {
     /// Origin marker in older execution evidence.
     Import,
     Migration,
+    OfflineMigration(ParamMigrationKind),
     Restore,
     Historical,
     Constant(GraphRevisionId),
 }
+
+/// How an offline upgrade obtained or carried forward a parameter record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParamMigrationKind {
+    Retained,
+    Defaulted,
+    Added,
+    Transformed,
+    Moved,
+    ApprovedCompatible,
+    /// An older artifact has no per-parameter migration history.
+    Unavailable,
+}
+
+/// Persistent migration evidence. The destination is the slot storing this history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamMigrationOrigin {
+    pub source: NodeId,
+    pub kind: ParamMigrationKind,
+}
+
+pub(super) type ParamMigrationHistory = BTreeMap<NodeId, Vec<ParamMigrationOrigin>>;
 
 impl ParamValue {
     pub(super) fn new(
@@ -442,7 +477,8 @@ impl ParamState {
     }
 
     /// Restore a portable scenario into an explicitly chosen compatible graph.
-    /// Saved params are matched by persistent identity and registered schema.
+    /// Saved params must match the candidate's identity, schema and owner ancestry.
+    /// Saves without owner contracts require the original graph fingerprint.
     /// New params receive this graph's defaults. Unknown saved IDs are rejected.
     pub fn migrate_saved(self, graph: &Graph) -> Result<Self> {
         let saved = self.stored()?;
@@ -450,6 +486,34 @@ impl ParamState {
             let mut restored = decode(graph, &saved)?;
             restored.validate(graph)?;
             return Ok(restored);
+        }
+        let modules = saved.modules.as_ref().ok_or_else(|| {
+            state("saved scenario lacks owner contracts; restore against its original graph or use an explicit migration")
+        })?;
+        let description = graph.description();
+        for (id, stored) in &saved.params {
+            let node = description
+                .nodes
+                .get(id)
+                .filter(|node| node.param.is_some())
+                .ok_or_else(|| state(format!("unknown saved param {id}")))?;
+            if stored.owner.as_ref() != Some(&node.module)
+                || !description.owner_ancestry_matches(&node.module, |id, new| {
+                    modules.get(id).is_some_and(|old| {
+                        new.matches_contract(
+                            &old.definition,
+                            old.schema_version,
+                            old.parent.as_ref(),
+                            old.collection,
+                        )
+                    })
+                })
+            {
+                return Err(state(format!(
+                    "incompatible saved owner contract for {}; an explicit migration is required",
+                    node.path
+                )));
+            }
         }
         let decoded = decode(graph, &saved)?;
         let mut next = Self::new(graph.clone());
@@ -495,6 +559,7 @@ impl ParamState {
                 Ok((
                     id.clone(),
                     StoredParam {
+                        owner: Some(metadata.module.clone()),
                         schema: metadata.schema.clone(),
                         rust_type: metadata.rust_type.clone(),
                         state,
@@ -511,6 +576,24 @@ impl ParamState {
                 graph.description().modules[&graph.description().root]
                     .definition
                     .clone(),
+            ),
+            modules: Some(
+                graph
+                    .description()
+                    .modules
+                    .iter()
+                    .map(|(id, module)| {
+                        (
+                            id.clone(),
+                            StoredModule {
+                                definition: module.definition.clone(),
+                                schema_version: module.schema_version,
+                                parent: module.parent.clone(),
+                                collection: module.members.is_some(),
+                            },
+                        )
+                    })
+                    .collect(),
             ),
             params,
         })

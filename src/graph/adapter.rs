@@ -206,7 +206,24 @@ arguments! {
 pub(super) fn domain_error<E: Value + fmt::Display>(error: E) -> OperationFailure {
     OperationFailure {
         message: error.to_string(),
+        sources: Vec::new(),
         diagnostic: Some(Arc::new(error)),
+        rust_type: Some(type_name::<E>()),
+    }
+}
+
+pub(super) fn foreign_error<E: std::error::Error + 'static>(error: E) -> OperationFailure {
+    let mut causes: Vec<&dyn std::error::Error> = vec![&error];
+    while let Some(cause) = causes.last().and_then(|current| current.source()) {
+        if causes.iter().any(|prior| std::ptr::eq(*prior, cause)) {
+            break;
+        }
+        causes.push(cause);
+    }
+    OperationFailure {
+        message: error.to_string(),
+        sources: causes[1..].iter().map(ToString::to_string).collect(),
+        diagnostic: None,
         rust_type: Some(type_name::<E>()),
     }
 }

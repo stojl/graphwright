@@ -320,7 +320,7 @@ pub(super) fn prepare(
     next: &Graph,
     mut retired: Retired,
     migrate: impl FnOnce(&mut Migration<'_>) -> Result<()>,
-    initialize: impl FnOnce(&mut ParamState) -> Result<()>,
+    initialize: impl FnOnce(&mut ParamState) -> Result<BTreeSet<NodeId>>,
 ) -> Result<Plan> {
     let old = previous.description();
     let new = next.description();
@@ -425,11 +425,8 @@ pub(super) fn prepare(
     let mut next_scenario =
         ParamState::attached(next.clone(), values, revision, scenario.lineage());
     next_scenario.inherit_generations(scenario, previous, next, &restored_nodes);
-    initialize(&mut next_scenario)?;
-    if let Some(id) = unresolved
-        .iter()
-        .find(|id| !next_scenario.values().contains_key(*id))
-    {
+    let initialized = initialize(&mut next_scenario)?;
+    if let Some(id) = unresolved.difference(&initialized).next() {
         return Err(state(format!(
             "incompatible param {} requires explicit migration or replacement",
             new.nodes[id].path

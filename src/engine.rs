@@ -2,6 +2,7 @@
 
 mod context;
 mod execution;
+mod memory;
 mod reconcile;
 mod scenario;
 mod session;
@@ -13,9 +14,13 @@ pub use execution::{
     DependencyRevision, Execution, ExecutionSettings, NodeRecord, Observation, Outcome, Provenance,
     ResultState, Retention, RunRequest, Snapshot,
 };
+pub use memory::{EngineMemoryUsage, MemoryUsage};
 pub(crate) use reconcile::Retired;
 pub use reconcile::{IdChanges, Migration, StructureChange};
-pub use scenario::{ParamState, SourceKind, SourceOrigin, ValidationViolation};
+pub use scenario::{
+    ParamMigrationKind, ParamMigrationOrigin, ParamState, SourceKind, SourceOrigin,
+    ValidationViolation,
+};
 pub use snapshots::{
     Engine, ExecutionId, InvalidationGeneration, ModelDefinition, ModelLineageId, ParamDifference,
     Readiness, Scenario, ScenarioComparison, ScenarioId, Session, Targets, Transaction,

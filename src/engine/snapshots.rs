@@ -2,8 +2,9 @@ use super::{
     Execution, ExecutionContext, ExecutionSettings, Migration, ParamState, Retention, RunRequest,
     StructureChange,
     execution::{Cache, CacheKey, Cached, Prepared},
+    memory::{ActiveRequests, EngineMemoryUsage, Payloads},
     reconcile::{self, Retired},
-    scenario::ParamEdit,
+    scenario::{ParamEdit, ParamMigrationHistory},
 };
 use crate::{
     Graph, GraphBuilder, Node, NodeId, Param, Result, Value,
@@ -116,6 +117,8 @@ pub enum ParamDifference {
 }
 
 /// An immutable graph, interface, configuration, and committed param snapshot.
+/// Tombstones follow this snapshot's ancestry. Applications allocate dynamic
+/// stable keys across the entire lineage and reuse a key only for the same entity.
 pub struct Scenario<M: ModelDefinition> {
     graph: Graph,
     model: Arc<M>,
@@ -126,6 +129,7 @@ pub struct Scenario<M: ModelDefinition> {
     migrations: Arc<[(u32, u32)]>,
     module_migrations: Arc<[ModuleUpgrade]>,
     identity_migrations: Arc<[IdentityMigration]>,
+    param_migration_history: Arc<ParamMigrationHistory>,
     restored_implementation: Option<BuildCompatibility>,
 }
 
@@ -141,6 +145,7 @@ impl<M: ModelDefinition> Clone for Scenario<M> {
             migrations: self.migrations.clone(),
             module_migrations: self.module_migrations.clone(),
             identity_migrations: self.identity_migrations.clone(),
+            param_migration_history: self.param_migration_history.clone(),
             restored_implementation: self.restored_implementation,
         }
     }
@@ -333,6 +338,7 @@ impl<M: ModelDefinition> Scenario<M> {
 /// Staged edits to a candidate scenario.
 pub struct Transaction<M: ModelDefinition> {
     candidate: Scenario<M>,
+    edited_params: BTreeSet<NodeId>,
     invalidated: BTreeSet<NodeId>,
 }
 
@@ -374,7 +380,8 @@ impl<M: ModelDefinition> Transaction<M> {
 
     fn stage<T: Value>(&mut self, param: Param<T>, edit: ParamEdit<T>) -> Result<()> {
         let revision = self.candidate.params.revision();
-        self.candidate.params.stage(param, edit, revision)?;
+        let id = self.candidate.params.stage(param, edit, revision)?;
+        self.edited_params.insert(id);
         Ok(())
     }
 
@@ -505,6 +512,7 @@ impl RuntimeCache {
 #[derive(Clone)]
 pub struct Engine {
     cache: Arc<Mutex<RuntimeCache>>,
+    active_requests: Arc<ActiveRequests>,
     context: ExecutionContext,
 }
 
@@ -534,6 +542,7 @@ impl Engine {
     pub fn with_context_and_cache_capacity(context: ExecutionContext, entries: usize) -> Self {
         Self {
             cache: Arc::new(Mutex::new(RuntimeCache::new(entries))),
+            active_requests: Arc::default(),
             context,
         }
     }
@@ -547,6 +556,33 @@ impl Engine {
             .lock()
             .map(|cache| cache.insertion_order.len())
             .map_err(|_| state("cache lock poisoned"))
+    }
+
+    /// Sample cache and active request payloads. Each category deduplicates
+    /// shared outer allocations. The sample omits metadata, allocator overhead,
+    /// and heap sizes unavailable to Graphwright.
+    pub fn memory_usage(&self) -> Result<EngineMemoryUsage> {
+        let (cache_entries, cache) = {
+            let cache = self
+                .cache
+                .lock()
+                .map_err(|_| state("cache lock poisoned"))?;
+            let mut payloads = Payloads::default();
+            payloads.add_cached(
+                cache
+                    .partitions
+                    .values()
+                    .flat_map(|partition| partition.values()),
+            );
+            (cache.insertion_order.len(), payloads.usage())
+        };
+        let (active_requests, active) = self.active_requests.measure()?;
+        Ok(EngineMemoryUsage {
+            cache_entries,
+            active_requests,
+            cache,
+            active,
+        })
     }
 
     pub fn create<M: ModelDefinition>(&self, config: M::Config) -> Result<Scenario<M>>
@@ -565,6 +601,7 @@ impl Engine {
             migrations: Arc::default(),
             module_migrations: Arc::default(),
             identity_migrations: Arc::default(),
+            param_migration_history: Arc::default(),
             restored_implementation: None,
         })
     }
@@ -576,6 +613,7 @@ impl Engine {
     ) -> Result<Scenario<M>> {
         let mut tx = Transaction {
             candidate: base.clone(),
+            edited_params: BTreeSet::new(),
             invalidated: BTreeSet::new(),
         };
         tx.candidate
@@ -623,6 +661,7 @@ impl Engine {
             migrate,
             |params| {
                 let mut tx = Transaction {
+                    edited_params: BTreeSet::new(),
                     invalidated: BTreeSet::new(),
                     candidate: Scenario {
                         graph: graph.clone(),
@@ -634,12 +673,13 @@ impl Engine {
                         migrations: base.migrations.clone(),
                         module_migrations: base.module_migrations.clone(),
                         identity_migrations: base.identity_migrations.clone(),
+                        param_migration_history: base.param_migration_history.clone(),
                         restored_implementation: base.restored_implementation,
                     },
                 };
                 initialize(&mut tx)?;
                 *params = tx.candidate.params;
-                Ok(())
+                Ok(tx.edited_params)
             },
         )?;
         let mut identity_migrations = base.identity_migrations.to_vec();
@@ -657,6 +697,19 @@ impl Engine {
         if identities != IdentityMigration::default() {
             identity_migrations.push(identities);
         }
+        let mut param_migration_history = (*base.param_migration_history).clone();
+        param_migration_history.retain(|id, _| {
+            graph
+                .description()
+                .nodes
+                .get(id)
+                .is_some_and(|node| node.param.is_some())
+        });
+        for (from, to) in &plan.change.remapped_params {
+            if let Some(history) = base.param_migration_history.get(from) {
+                param_migration_history.insert(to.clone(), history.clone());
+            }
+        }
         Ok(Scenario {
             graph,
             model,
@@ -667,6 +720,7 @@ impl Engine {
             migrations: base.migrations.clone(),
             module_migrations: base.module_migrations.clone(),
             identity_migrations: identity_migrations.into(),
+            param_migration_history: Arc::new(param_migration_history),
             restored_implementation: base.restored_implementation,
         })
     }
@@ -726,11 +780,9 @@ impl Engine {
         settings: ExecutionSettings,
     ) -> Result<Execution> {
         let params = params.clone().restore(graph)?;
-        Ok(
-            Prepared::new(graph.clone(), params, request, settings, None)?
-                .execute()
-                .0,
-        )
+        let prepared = Prepared::new(graph.clone(), params, request, settings, None)?;
+        self.track_request(&prepared)?;
+        Ok(prepared.execute().0)
     }
 
     /// Drop engine-owned cache references. Retained executions own their values.
@@ -764,10 +816,16 @@ impl Engine {
         prepared.migrations = scenario.migrations.clone();
         prepared.module_migrations = scenario.module_migrations.clone();
         prepared.identity_migrations = scenario.identity_migrations.clone();
+        prepared.param_migration_history = scenario.param_migration_history.clone();
         prepared.retention = retention;
+        self.track_request(&prepared)?;
         let (execution, computed) = prepared.execute();
         self.store_cache(scenario.lineage(), computed)?;
         Ok(execution)
+    }
+
+    pub(super) fn track_request(&self, prepared: &Prepared) -> Result<()> {
+        self.active_requests.track(&prepared.request)
     }
 
     pub(super) fn capture_cache(&self, lineage: ModelLineageId) -> Result<Option<Arc<Cache>>> {
