@@ -104,7 +104,7 @@ impl eframe::App for WorkforceApp {
         let mut frame = self.bindings.frame(&view);
         let mut action = None;
         egui::Panel::left("plan_sidebar")
-            .exact_size(282.0)
+            .exact_size(296.0)
             .resizable(false)
             .frame(egui::Frame::new().fill(SURFACE).inner_margin(20))
             .show_inside(ui, |ui| {
@@ -144,14 +144,24 @@ impl eframe::App for WorkforceApp {
                         action = Some(Action::Save);
                     }
                 });
-                if let Some((notice, error)) = &self.notice {
-                    let color = if *error {
-                        ui.visuals().error_fg_color
-                    } else {
-                        ACCENT
-                    };
-                    ui.colored_label(color, notice);
-                }
+                let (notice, error) = self
+                    .notice
+                    .as_ref()
+                    .map_or(("", false), |(notice, error)| (notice.as_str(), *error));
+                let color = if error {
+                    ui.visuals().error_fg_color
+                } else {
+                    ACCENT
+                };
+                ui.add_sized(
+                    [
+                        ui.available_width(),
+                        ui.text_style_height(&egui::TextStyle::Body),
+                    ],
+                    egui::Label::new(RichText::new(notice).color(color))
+                        .halign(egui::Align::Min)
+                        .truncate(),
+                );
 
                 ui.add_space(20.0);
                 ui.separator();

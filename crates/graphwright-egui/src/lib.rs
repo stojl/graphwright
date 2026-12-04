@@ -2,7 +2,7 @@
 
 pub use graphwright_session as session;
 
-use egui::{Id, Ui};
+use egui::{Id, Label, RichText, Ui};
 use session::{
     Generation, ResultView, Session, Status, View,
     core::{
@@ -10,12 +10,7 @@ use session::{
         engine::ResultState,
     },
 };
-use std::{
-    collections::HashMap,
-    fmt::{Display, Write},
-    hash::Hash,
-    str::FromStr,
-};
+use std::{collections::HashMap, fmt::Display, hash::Hash, str::FromStr};
 
 /// Transient presentation state for typed controls.
 #[derive(Default)]
@@ -77,64 +72,71 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
         let id = self.control_id(ui, placement, param);
         let control = self.bindings.controls.get_mut(&id).expect("bound control");
         let mut text = control.draft.clone().unwrap_or_else(|| committed.clone());
-        let (apply, discard) = ui
-            .horizontal_wrapped(|ui| {
-                ui.label(label);
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut text)
-                        .id(id.with("text"))
-                        .desired_width(78.0)
-                        .hint_text(label),
-                );
-                if input.changed() {
-                    control.draft = (text != committed).then(|| text.clone());
-                    control.error = None;
-                }
-                let dirty = control.draft.is_some();
-                let enter =
-                    input.lost_focus() && ui.input(|events| events.key_pressed(egui::Key::Enter));
-                let apply = ui
-                    .push_id(id, |ui| {
-                        ui.add_enabled(
-                            dirty,
-                            egui::Button::new("Apply").wrap_mode(egui::TextWrapMode::Extend),
-                        )
-                    })
-                    .inner
-                    .clicked()
-                    || (dirty && enter);
-                let discard = dirty
-                    && ui
-                        .push_id(id.with("discard"), |ui| {
-                            ui.add(
-                                egui::Button::new("Discard")
-                                    .small()
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                        })
-                        .inner
-                        .clicked();
-                (apply, discard)
-            })
-            .inner;
-        if discard {
-            control.draft = None;
-            control.error = None;
-            ui.ctx().request_repaint();
-        } else if apply {
-            match text.parse::<T>() {
-                Ok(value) => self
-                    .edits
-                    .push((id, Box::new(move |tx| tx.set(param, value)))),
-                Err(error) => control.error = Some(format!("Invalid {label}: {error}")),
+        let inline_feedback = ui.available_width() >= 400.0;
+        let editor = |ui: &mut Ui| {
+            ui.label(label);
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .id(id.with("text"))
+                    .desired_width(78.0)
+                    .hint_text(label),
+            );
+            if input.changed() {
+                control.draft = (text != committed).then(|| text.clone());
+                control.error = None;
             }
-        }
-        let control = &self.bindings.controls[&id];
-        if control.draft.is_some() {
-            ui.small(format!("Committed: {committed}"));
-        }
-        if let Some(error) = &control.error {
-            error_label(ui, error);
+            let dirty = control.draft.is_some();
+            let enter =
+                input.lost_focus() && ui.input(|events| events.key_pressed(egui::Key::Enter));
+            let apply = ui
+                .push_id(id, |ui| {
+                    ui.add_enabled(
+                        dirty,
+                        egui::Button::new("Apply").wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                })
+                .inner
+                .clicked()
+                || (dirty && enter);
+            let discard = ui
+                .push_id(id.with("discard"), |ui| {
+                    ui.add_visible(
+                        dirty,
+                        egui::Button::new("Discard")
+                            .small()
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                })
+                .inner
+                .clicked();
+            if discard {
+                control.draft = None;
+                control.error = None;
+                ui.ctx().request_repaint();
+            } else if apply {
+                match text.parse::<T>() {
+                    Ok(value) => self
+                        .edits
+                        .push((id, Box::new(move |tx| tx.set(param, value)))),
+                    Err(error) => control.error = Some(format!("Invalid {label}: {error}")),
+                }
+            }
+            if inline_feedback {
+                ui.add(text_feedback(ui, control, &committed));
+            }
+        };
+        if inline_feedback {
+            ui.horizontal(editor);
+        } else {
+            ui.horizontal_wrapped(editor);
+            // Reserve a feedback line beside narrow controls, even when clean.
+            ui.add_sized(
+                [
+                    ui.available_width(),
+                    ui.text_style_height(&egui::TextStyle::Small),
+                ],
+                text_feedback(ui, control, &committed),
+            );
         }
     }
 
@@ -152,21 +154,31 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
         node: Node<T>,
         format: impl Fn(&T) -> String,
     ) {
-        match self.observe(node) {
+        let text = match self.observe(node) {
+            Ok(ResultView {
+                status: Status::Ready(value),
+                ..
+            }) => RichText::new(format!("{label}: {}", format(value))),
             Ok(result) => {
-                if let Status::Ready(value) = result.status {
-                    ui.label(format!("{label}: {}", format(value)));
+                let status = status_text(&result.status);
+                let text = match result.outdated {
+                    Some(old) => RichText::new(format!(
+                        "{label}: {} (outdated · {status})",
+                        format(old.value),
+                    )),
+                    None => RichText::new(format!("{label}: {status}")),
+                };
+                if matches!(result.status, Status::Failed { .. }) {
+                    text.color(ui.visuals().error_fg_color)
                 } else {
-                    show_status(ui, label, &result.status);
-                    if let Some(old) = result.outdated {
-                        ui.weak(format!("{label} (outdated): {}", format(old.value)));
-                    }
+                    text.weak()
                 }
             }
             Err(error) => {
-                error_label(ui, &error.to_string());
+                RichText::new(format!("{label}: {error}")).color(ui.visuals().error_fg_color)
             }
-        }
+        };
+        ui.add(Label::new(text).truncate());
     }
 
     /// Keep a stored selection visible while its computed choices are pending.
@@ -187,52 +199,68 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
             }
         };
         let id = self.control_id(ui, placement, param);
-        match self.observe(choices) {
+        let (choices, feedback) = match self.observe(choices) {
             Ok(result) => match result.status {
                 Status::Ready(choices) => {
-                    let available = choices.contains(current);
-                    let mut selected = current.to_string();
-                    if !available {
-                        selected.push_str(" (unavailable)");
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        egui::ComboBox::from_id_salt(id)
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                for choice in choices {
-                                    if ui
-                                        .selectable_label(choice == current, choice.to_string())
-                                        .clicked()
-                                        && choice != current
-                                    {
-                                        let value = choice.clone();
-                                        self.edits
-                                            .push((id, Box::new(move |tx| tx.set(param, value))));
-                                    }
-                                }
-                            });
-                    });
-                    if choices.is_empty() {
-                        ui.weak("No choices are available.");
-                    }
+                    let feedback = if choices.is_empty() {
+                        RichText::new("No choices available").weak()
+                    } else if !choices.contains(current) {
+                        RichText::new("Selection unavailable").weak()
+                    } else {
+                        RichText::default()
+                    };
+                    (Some(choices.as_slice()), feedback)
                 }
                 status => {
-                    ui.label(format!("{label}: {current}"));
-                    if result.outdated.is_some() {
-                        ui.weak(format!("{label} choices are outdated."));
-                    }
-                    show_status(ui, &format!("{label} choices"), &status);
+                    let feedback = RichText::new(format!("Choices: {}", status_text(&status)));
+                    let feedback = if matches!(status, Status::Failed { .. }) {
+                        feedback.color(ui.visuals().error_fg_color)
+                    } else {
+                        feedback.weak()
+                    };
+                    (None, feedback)
                 }
             },
-            Err(error) => {
-                ui.label(format!("{label}: {current}"));
-                error_label(ui, &error.to_string());
-            }
-        }
-        if let Some(error) = &self.bindings.controls[&id].error {
-            error_label(ui, error);
-        }
+            Err(error) => (
+                None,
+                RichText::new(error.to_string()).color(ui.visuals().error_fg_color),
+            ),
+        };
+        let feedback = match &self.bindings.controls[&id].error {
+            Some(error) => RichText::new(error).color(ui.visuals().error_fg_color),
+            None => feedback,
+        };
+        let selected = current.to_string();
+        ui.horizontal(|ui| {
+            let label = ui.label(label);
+            let enabled = choices.is_some_and(|choices| !choices.is_empty());
+            ui.add_enabled_ui(enabled, |ui| {
+                let width = ui.spacing().combo_width;
+                ui.set_width(width);
+                egui::ComboBox::from_id_salt(id)
+                    .width(width)
+                    .truncate()
+                    .selected_text(&selected)
+                    .show_ui(ui, |ui| {
+                        for choice in choices.unwrap_or_default() {
+                            if ui
+                                .selectable_label(choice == current, choice.to_string())
+                                .clicked()
+                                && choice != current
+                            {
+                                let value = choice.clone();
+                                self.edits
+                                    .push((id, Box::new(move |tx| tx.set(param, value))));
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id)
+                    .on_hover_text(&selected)
+                    .on_disabled_hover_text(&selected);
+            });
+            ui.add(Label::new(feedback).truncate());
+        });
     }
 
     fn control_id<T: Value>(&mut self, ui: &Ui, placement: impl Hash, param: Param<T>) -> Id {
@@ -283,34 +311,45 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
     }
 }
 
-fn show_status<T>(ui: &mut Ui, label: &str, status: &Status<'_, T>) {
+fn text_feedback(ui: &Ui, control: &Control, committed: &str) -> Label {
+    let feedback = match (&control.error, &control.draft) {
+        (Some(error), Some(_)) => format!("{error} · Committed: {committed}"),
+        (Some(error), None) => error.clone(),
+        (None, Some(_)) => format!("Committed: {committed}"),
+        (None, None) => String::new(),
+    };
+    let color = if control.error.is_some() {
+        ui.visuals().error_fg_color
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    Label::new(RichText::new(feedback).small().color(color))
+        .halign(egui::Align::Min)
+        .truncate()
+}
+
+fn status_text<T>(status: &Status<'_, T>) -> String {
     match status {
-        Status::Missing => ui.weak(format!("{label}: waiting")),
-        Status::Waiting => ui.weak(format!("{label}: queued")),
-        Status::Running => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("{label}: running"));
-            })
-            .response
-        }
+        Status::Missing | Status::Waiting | Status::Running => "loading".into(),
         Status::Failed { outcome, message } => {
-            let mut description = format!("{label}: ");
-            description.push_str(match outcome {
+            let status = match outcome {
                 Some(ResultState::Blocked) => "blocked by a dependency",
                 Some(ResultState::MissingParam) => "missing input",
                 Some(ResultState::Unavailable | ResultState::NotRequested) => "result unavailable",
                 _ => "failed",
-            });
-            if let Some(message) = message {
-                let _ = write!(description, " ({message})");
+            };
+            match message {
+                Some(message) => format!("{status} · {}", message.replace('\n', " ")),
+                None => status.into(),
             }
-            error_label(ui, &description)
         }
-        Status::Ready(_) => return,
-    };
+        Status::Ready(_) => String::new(),
+    }
 }
 
 fn error_label(ui: &mut Ui, message: &str) -> egui::Response {
     ui.colored_label(ui.visuals().error_fg_color, message)
 }
+
+#[cfg(test)]
+mod tests;
