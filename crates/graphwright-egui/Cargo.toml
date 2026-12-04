@@ -1,0 +1,10 @@
+[package]
+name = "graphwright-egui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Typed egui bindings for Graphwright sessions"
+
+[dependencies]
+egui = { version = "0.34", default-features = false }
+graphwright-session = { path = "../graphwright-session" }

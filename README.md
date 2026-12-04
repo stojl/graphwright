@@ -48,6 +48,16 @@ fn main() -> Result<()> {
 
 A module can contain inline namespaces, reusable instances, and ordered collections. The compiler resolves forward references, aliases, and incoming ports before it validates the flattened DAG. Modules can consume each other's outputs wherever the individual computations are acyclic. Use `try node` for operations that can fail and `match` for an explicitly lazy conditional dependency.
 
+## Native UI demo
+
+```sh
+cargo run --locked -p graphwright-demo
+```
+
+The workforce plan demo binds two editors to the same budget and renders companies and groups from the current model. Apply an edit with **Apply** or **Enter**. Save and reopen a plan by entering its JSON file path. The file is a standard Graphwright scenario artifact.
+
+The directory simulator starts with **Standard** choices. Select **Updated** and click **Refresh** to retire the `operations` choice, or select **Offline** and refresh to simulate a failed lookup. The editor keeps the saved department visible throughout and changes it when you choose a new department.
+
 ## Reconfigure a scenario
 
 ```rust
@@ -98,6 +108,8 @@ The structural edit preserves group A's committed parameter and its compatible d
 
 Use `@ "stable-key"` before a declaration's type or body to preserve its identity across renames. A collection key expression can return `CollectionKey::named(key, name)` to give an instance a separate readable name. Operations receive scalar references, ordered wildcards as `&[&T]`, and `keyed(...)` wildcards as `&[(&str, &T)]`. Use `groups[key].demand` to select a member during compilation. Declare aliases as `pub alias name: T = target;`.
 
+A template can declare `#[graph(definition = "model@1")]` to keep its persisted definition identity independent of its Rust name and module path.
+
 ## Demand and refresh external data
 
 A `param` owns one writable slot per module instance. A module argument or alias
@@ -105,10 +117,14 @@ references a canonical value and exposes a read-only `Node<T>`. The same
 receiving module can use a parameter, a `const` or a computed value. Use
 `param.node()` when you need an explicit read-only handle.
 
-Use an ordinary `node` or `try node` to acquire external data. An application
-can supply a reader at engine construction and capture it when wiring the
-operation. This example registers a file read whose filename is a declared
-graph dependency.
+Use an ordinary `node` or `try node` to acquire external data. In `module!`,
+`#[graph(resource = Reader)]` borrows a typed reader from the engine's
+`ExecutionContext` and passes it as the operation's first argument. The
+remaining arguments declare the node's graph dependencies. The workforce demo
+uses this for its department directory.
+
+The typed builder can also capture a reader when wiring an operation. This
+example registers a file read whose filename is a declared graph dependency.
 
 ```rust
 use graphwright::{Engine, ExecutionContext, GraphBuilder, Node, Result, Value};

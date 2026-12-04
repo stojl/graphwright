@@ -1,0 +1,11 @@
+[package]
+name = "graphwright-session"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Interactive snapshots and background evaluation for Graphwright"
+
+[dependencies]
+graphwright = { path = "../.." }
+serde = "1"
+uuid = { version = "1", features = ["v4"] }

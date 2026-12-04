@@ -20,6 +20,7 @@ mod keyword {
 }
 
 struct Definition {
+    definition: Option<LitStr>,
     visibility: Visibility,
     name: Ident,
     key: Option<LitStr>,
@@ -48,12 +49,33 @@ impl Parse for Parameter {
 
 impl Parse for Definition {
     fn parse(input: ParseStream) -> Result<Self> {
+        let mut definition = None;
+        for (option, value) in parse_graph_options(input)? {
+            if option != "definition" || definition.is_some() {
+                return Err(Error::new(
+                    option.span(),
+                    "expected one definition identity",
+                ));
+            }
+            let Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(identity),
+                ..
+            }) = value
+            else {
+                return Err(Error::new_spanned(
+                    value,
+                    "definition must be a string literal",
+                ));
+            };
+            definition = Some(identity);
+        }
         let visibility = input.parse()?;
         let name = input.parse()?;
         let key = stable_key(input)?;
         let params;
         parenthesized!(params in input);
         Ok(Self {
+            definition,
             visibility,
             name,
             key,
@@ -222,30 +244,28 @@ fn stable_key(input: ParseStream) -> Result<Option<LitStr>> {
     }
 }
 
+fn parse_graph_options(input: ParseStream) -> Result<Vec<(Ident, Expr)>> {
+    let mut options = Vec::new();
+    for attribute in input.call(Attribute::parse_outer)? {
+        if !attribute.path().is_ident("graph") {
+            return Err(Error::new_spanned(attribute, "unknown model attribute"));
+        }
+        for option in attribute
+            .parse_args_with(Punctuated::<syn::MetaNameValue, Token![,]>::parse_terminated)?
+        {
+            let name = option
+                .path
+                .get_ident()
+                .ok_or_else(|| Error::new_spanned(&option.path, "expected an option name"))?;
+            options.push((name.clone(), option.value));
+        }
+    }
+    Ok(options)
+}
+
 impl Parse for Item {
     fn parse(input: ParseStream) -> Result<Self> {
-        let options = input
-            .call(Attribute::parse_outer)?
-            .into_iter()
-            .map(|attribute| {
-                if !attribute.path().is_ident("graph") {
-                    return Err(Error::new_spanned(attribute, "unknown model attribute"));
-                }
-                attribute
-                    .parse_args_with(Punctuated::<syn::MetaNameValue, Token![,]>::parse_terminated)?
-                    .into_iter()
-                    .map(|option| {
-                        let name = option.path.get_ident().ok_or_else(|| {
-                            Error::new_spanned(&option.path, "expected an option name")
-                        })?;
-                        Ok((name.clone(), option.value))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
+        let options = parse_graph_options(input)?;
         let visibility = input.parse()?;
         if input.peek(keyword::module) {
             input.parse::<keyword::module>()?;
@@ -476,6 +496,7 @@ struct Generator {
 
 fn expand(definition: Definition) -> Result<Tokens> {
     let Definition {
+        definition,
         visibility,
         name,
         key,
@@ -492,6 +513,10 @@ fn expand(definition: Definition) -> Result<Tokens> {
     let module_id = private_field("__gw_id", &items);
     let incoming = private_field("__gw_incoming", &items);
     let root_key = key.unwrap_or_else(|| readable(&name));
+    let definition = definition.map_or_else(
+        || quote!(::core::concat!(::core::module_path!(), "::", #root_key)),
+        |identity| quote!(#identity),
+    );
     let name_string = readable(&name);
     let mut generator = Generator {
         gw: gw.clone(),
@@ -631,7 +656,7 @@ fn expand(definition: Definition) -> Result<Tokens> {
         impl #gw::ModuleDefinition for #name {
             type Construction = (#(#config_types,)*);
             type Bindings = (#(#binding_types,)*);
-            const DEFINITION: &'static str = ::core::concat!(::core::module_path!(), "::", #root_key);
+            const DEFINITION: &'static str = #definition;
 
             #[allow(unused_variables)]
             fn declare(
@@ -823,9 +848,31 @@ impl Generator {
                 } else {
                     quote!(define)
                 };
-                self.phases
-                    .wire
-                    .push(quote!(#builder.#define(#slot, (#(#args,)*), #function)?;));
+                let resource = item.options.iter().find(|(option, _)| option == "resource");
+                let operation = if let Some((_, resource)) = resource {
+                    let Expr::Path(resource) = resource else {
+                        return Err(Error::new_spanned(
+                            resource,
+                            "expected a resource type path",
+                        ));
+                    };
+                    let capture = self.phases.slot();
+                    let params: Vec<_> = args.iter().map(|_| self.phases.slot()).collect();
+                    self.phases.wire.push(quote! {
+                        let #capture = #builder.context().resource::<#resource>()?;
+                        #builder.operation_binding(#slot, ::core::concat!(
+                            ::core::module_path!(), "::",
+                            ::core::stringify!(#function), "(",
+                            ::core::stringify!(#resource), ")"
+                        ))?;
+                    });
+                    quote!(move |#(#params),*| #function(#capture.as_ref() #(, #params)*))
+                } else {
+                    quote!(#function)
+                };
+                self.phases.wire.push(quote! {
+                    #builder.#define(#slot, (#(#args,)*), #operation)?;
+                });
                 Ok(quote!(#gw::Node<#ty>))
             }
             Kind::Conditional { ty, selector, arms } => {
@@ -1035,6 +1082,7 @@ fn options(
             return Err(Error::new(field.span(), "duplicate graph option"));
         }
         match ident.as_str() {
+            "resource" if matches!(item.kind, Kind::Node { .. }) => {}
             "output" if param => {
                 return Err(Error::new(
                     field.span(),

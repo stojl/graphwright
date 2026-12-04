@@ -1,11 +1,74 @@
 use graphwright::{
-    Engine, Graph, LiveHistory, ParamState, Result,
+    Engine, ExecutionContext, Graph, LiveHistory, ParamState, Result,
     audit::Status,
     engine::{ExecutionSettings, Outcome, RunRequest},
     graph::NodeOptions,
     module,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+#[test]
+fn macro_node_binds_a_typed_resource_and_refreshes_on_invalidation() -> Result<()> {
+    struct Reader(Arc<AtomicUsize>);
+
+    impl Reader {
+        fn read(&self, input: &usize) -> std::result::Result<usize, &'static str> {
+            (*input != 0)
+                .then(|| input + self.0.load(Ordering::Relaxed))
+                .ok_or("missing dataset")
+        }
+    }
+
+    module! {
+        #[graph(definition = "resource-model@1")]
+        ResourceModel() {
+            pub param input: usize = 1;
+            #[graph(resource = Reader)]
+            pub try node data: usize = Reader::read(input);
+        }
+    }
+
+    let Err(error) = Engine::new().create::<ResourceModel>(()) else {
+        panic!("a resource-backed node compiled without its resource");
+    };
+    assert!(
+        matches!(
+            error,
+            graphwright::Error::Build(ref message) if message.contains("no resource binding")
+        ),
+        "{error}"
+    );
+    let rows = Arc::new(AtomicUsize::new(2));
+    let engine = Engine::with_context(
+        ExecutionContext::new().with_resource(Reader(rows.clone()), "reader@1")?,
+    );
+    let initial = engine.create::<ResourceModel>(())?;
+    assert_eq!(engine.save(&initial)?.model_definition, "resource-model@1");
+    let data = initial.model().data;
+    assert_eq!(engine.evaluate(&initial, data)?.get(data)?, &3);
+
+    rows.store(5, Ordering::Relaxed);
+    let compiled_again = engine.reconfigure(&initial, |_| Ok(()), |_| Ok(()))?;
+    let data = compiled_again.model().data;
+    assert_eq!(
+        engine
+            .evaluate(&compiled_again, data)?
+            .record(data)?
+            .outcome,
+        Outcome::Reused
+    );
+    let refreshed = engine.edit(&compiled_again, |tx| tx.invalidate(data))?;
+    assert_eq!(engine.evaluate(&refreshed, data)?.get(data)?, &6);
+    let failed = engine.edit(&refreshed, |tx| tx.set(tx.model().input, 0))?;
+    assert_eq!(
+        engine.evaluate(&failed, data)?.error::<&str, _>(data)?,
+        &"missing dataset"
+    );
+    Ok(())
+}
 
 fn subtract(a: &f64, b: &f64) -> f64 {
     a - b

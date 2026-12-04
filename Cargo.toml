@@ -8,7 +8,12 @@ description = "Typed, declarative computational models with incremental executio
 readme = "README.md"
 
 [workspace]
-members = ["graphwright-macros"]
+members = [
+    "graphwright-macros",
+    "crates/graphwright-session",
+    "crates/graphwright-egui",
+    "apps/graphwright-demo",
+]
 resolver = "3"
 
 [dependencies]
