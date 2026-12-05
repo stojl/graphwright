@@ -626,6 +626,7 @@ impl Description {
 }
 
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct OperationFailure {
     pub(crate) message: String,
     pub(crate) sources: Vec<String>,

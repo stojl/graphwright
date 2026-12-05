@@ -1,13 +1,10 @@
 use crate::{View, ViewToken};
 use graphwright::{
-    Engine, Error, Execution, Graph, ModelDefinition, Node, NodeId, Result, Scenario, ScenarioId,
-    Targets, Value, engine::ResultState,
+    Error, Execution, Graph, ModelDefinition, Node, NodeId, Result, Scenario, ScenarioId, Targets,
+    Value,
+    engine::{Provenance, ResultState, ReuseVerifier},
 };
-use std::{
-    collections::BTreeMap,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Typed targets requested by one captured view. Repeated targets are coalesced.
 pub struct Demand {
@@ -32,25 +29,37 @@ impl Demand {
             .or_insert_with(|| Target::typed::<T>());
         Ok(())
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Target {
-    append: fn(&Graph, &NodeId, Targets) -> Result<Targets>,
-    outcome: fn(&Execution, &NodeId) -> Result<ResultState>,
+    pub(crate) bind: fn(&Graph, &NodeId) -> Result<Targets>,
+    pub(crate) outcome: fn(&Execution, &NodeId) -> Result<ResultState>,
     compatible: fn(&Graph, &Graph, &NodeId) -> bool,
+    verify: fn(&mut ReuseVerifier<'_>, &Execution, &NodeId) -> bool,
 }
 
 impl Target {
     fn typed<T: Value>() -> Self {
         Self {
-            append: |graph, id, targets| Ok(targets.with(graph.rebind::<T>(id)?)),
+            bind: |graph, id| Ok(Targets::new().with(graph.rebind::<T>(id)?)),
             outcome: |execution, id| execution.outcome(execution.graph().rebind::<T>(id)?),
             compatible: |current, previous, id| {
                 previous
                     .rebind::<T>(id)
                     .and_then(|node| current.refresh(previous, node))
                     .is_ok()
+            },
+            verify: |verifier, execution, id| {
+                execution.graph().rebind::<T>(id).is_ok_and(|node| {
+                    verifier
+                        .verify(execution, node)
+                        .is_ok_and(|proof| proof.is_some())
+                })
             },
         }
     }
@@ -60,7 +69,49 @@ impl Target {
 #[derive(Debug)]
 pub struct ResultView<'a, T> {
     pub status: Status<'a, T>,
+    /// Original provenance of a ready value in this captured view.
+    pub provenance: Option<&'a Provenance>,
     pub outdated: Option<Outdated<'a, T>>,
+    pub attempt: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    NotRequested,
+    Waiting,
+    Executing,
+    Settled,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ResultDiagnostic<'a> {
+    pub outcome: Option<ResultState>,
+    pub message: Option<&'a str>,
+}
+
+impl<'a, T> ResultView<'a, T> {
+    pub fn activity(&self) -> Activity {
+        match self.status {
+            Status::Missing => Activity::NotRequested,
+            Status::Waiting => Activity::Waiting,
+            Status::Running => Activity::Executing,
+            Status::Ready(_) | Status::Failed { .. } => Activity::Settled,
+        }
+    }
+
+    pub fn current(&self) -> Option<&'a T> {
+        match self.status {
+            Status::Ready(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn diagnostic(&self) -> Option<ResultDiagnostic<'a>> {
+        match self.status {
+            Status::Failed { outcome, message } => Some(ResultDiagnostic { outcome, message }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -79,6 +130,7 @@ pub enum Status<'a, T> {
 pub struct Outdated<'a, T> {
     pub scenario: ScenarioId,
     pub value: &'a T,
+    pub provenance: &'a Provenance,
 }
 
 #[derive(Clone)]
@@ -86,14 +138,16 @@ pub(crate) struct Entry {
     target: Target,
     pub(crate) phase: Phase,
     pub(crate) outdated: Option<Arc<Execution>>,
+    pub(crate) attempt: Option<u64>,
 }
 
 impl Entry {
-    pub(crate) fn waiting(target: Target) -> Self {
+    pub(crate) fn waiting(target: Target, attempt: u64) -> Self {
         Self {
             target,
             phase: Phase::Waiting,
             outdated: None,
+            attempt: Some(attempt),
         }
     }
 
@@ -131,14 +185,21 @@ impl<M: ModelDefinition> View<M> {
         let Some(entry) = self.results.get(id) else {
             return Ok(ResultView {
                 status: Status::Missing,
+                provenance: None,
                 outdated: None,
+                attempt: None,
             });
         };
+        let mut provenance = None;
         let status = match &entry.phase {
             Phase::Missing => Status::Missing,
             Phase::Waiting => Status::Waiting,
             Phase::Running => Status::Running,
-            Phase::Finished(ResultState::Ready, execution) => Status::Ready(execution.get(node)?),
+            Phase::Finished(ResultState::Ready, execution) => {
+                let origin = execution.graph().rebind::<T>(id)?;
+                provenance = execution.record(origin)?.provenance.as_ref();
+                Status::Ready(execution.get(origin)?)
+            }
             Phase::Finished(state, execution) => Status::Failed {
                 outcome: Some(*state),
                 message: execution.record(node)?.error.as_deref(),
@@ -156,63 +217,51 @@ impl<M: ModelDefinition> View<M> {
                 Ok::<_, Error>(Outdated {
                     scenario: execution.scenario_id(),
                     value: execution.get(old)?,
+                    provenance: execution
+                        .record(old)?
+                        .provenance
+                        .as_ref()
+                        .expect("ready value"),
                 })
             })
             .transpose()?;
-        Ok(ResultView { status, outdated })
+        Ok(ResultView {
+            status,
+            provenance,
+            outdated,
+            attempt: entry.attempt,
+        })
     }
 
-    pub(crate) fn history(&self, graph: &Graph) -> BTreeMap<NodeId, Entry> {
-        let previous = self.scenario.graph();
+    pub(crate) fn history(
+        &self,
+        scenario: &Scenario<M>,
+        verifier: &mut ReuseVerifier<'_>,
+    ) -> BTreeMap<NodeId, Entry> {
+        let graph = scenario.graph();
         self.results
             .iter()
             .filter_map(|(id, entry)| {
                 let execution = entry.last_ready()?;
-                (entry.target.compatible)(graph, previous, id).then(|| {
+                (graph.revision_id() == execution.graph().revision_id()
+                    || (entry.target.compatible)(graph, execution.graph(), id))
+                .then(|| {
+                    let (phase, outdated) = if (entry.target.verify)(verifier, execution, id) {
+                        (Phase::Finished(ResultState::Ready, execution.clone()), None)
+                    } else {
+                        (Phase::Missing, Some(execution.clone()))
+                    };
                     (
                         id.clone(),
                         Entry {
                             target: entry.target,
-                            phase: Phase::Missing,
-                            outdated: Some(execution.clone()),
+                            phase,
+                            outdated,
+                            attempt: None,
                         },
                     )
                 })
             })
             .collect()
     }
-}
-
-pub(crate) fn evaluate<M: ModelDefinition>(
-    engine: &Engine,
-    scenario: &Scenario<M>,
-    pending: BTreeMap<NodeId, Target>,
-) -> BTreeMap<NodeId, Phase> {
-    let execution = catch_unwind(AssertUnwindSafe(|| {
-        let targets = pending
-            .iter()
-            .try_fold(Targets::new(), |targets, (id, target)| {
-                (target.append)(scenario.graph(), id, targets)
-            })?;
-        engine.evaluate_targets(scenario, targets).map(Arc::new)
-    }));
-    let execution = match execution {
-        Ok(Ok(execution)) if execution.is_for(scenario) => Ok(execution),
-        Ok(Ok(_)) => Err(Arc::from("Execution belongs to another scenario or graph.")),
-        Ok(Err(error)) => Err(Arc::from(error.to_string())),
-        Err(_) => Err(Arc::from("A computation panicked.")),
-    };
-    pending
-        .into_iter()
-        .map(|(id, target)| {
-            let phase = match &execution {
-                Ok(execution) => match (target.outcome)(execution, &id) {
-                    Ok(outcome) => Phase::Finished(outcome, execution.clone()),
-                    Err(error) => Phase::Error(Arc::from(error.to_string())),
-                },
-                Err(message) => Phase::Error(Arc::clone(message)),
-            };
-            (id, phase)
-        })
-        .collect()
 }

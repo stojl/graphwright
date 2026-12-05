@@ -1,7 +1,7 @@
 use graphwright::{
     Engine, Error, ExecutionContext, GraphBuilder, ModelDefinition, Result, Scenario, Value, module,
 };
-use graphwright_egui::session::{Session, ViewToken};
+use graphwright_egui::session::Commands;
 use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
@@ -233,6 +233,13 @@ impl Config {
             .find(|company| company.key == key)
             .expect("company was compiled from this configuration")
     }
+
+    fn company_mut(&mut self, key: &str) -> Result<&mut CompanyConfig> {
+        self.companies
+            .iter_mut()
+            .find(|company| company.key == key)
+            .ok_or_else(|| Error::Query("Company is no longer present.".into()))
+    }
 }
 
 impl CompanyConfig {
@@ -243,6 +250,13 @@ impl CompanyConfig {
             .find(|group| group.key == key)
             .expect("group was compiled from this configuration")
             .name
+    }
+
+    fn group_position(&self, key: &str) -> Result<usize> {
+        self.groups
+            .iter()
+            .position(|group| group.key == key)
+            .ok_or_else(|| Error::Query("Group is no longer present.".into()))
     }
 }
 
@@ -258,81 +272,85 @@ pub fn new_plan(engine: &Engine) -> Result<Scenario<Plan>> {
     })
 }
 
-pub enum GroupAction {
-    Add,
-    Remove(String),
-    Move { group: String, offset: isize },
+pub fn add_group(company: &str) -> impl FnOnce(&mut Commands<Plan>) + use<> {
+    let company = company.to_owned();
+    move |commands| {
+        let key = Uuid::new_v4().simple().to_string();
+        let group = GroupConfig {
+            name: format!("Group {}", &key[..6]),
+            key: key.clone(),
+        };
+        let owner = company.clone();
+        commands.configure(
+            move |config| {
+                config.company_mut(&company)?.groups.push(group);
+                Ok(())
+            },
+            move |tx| {
+                let headcount = tx
+                    .model()
+                    .companies
+                    .get(&owner)?
+                    .groups
+                    .get(&key)?
+                    .headcount;
+                tx.set(headcount, 1)
+            },
+        );
+    }
 }
 
-impl GroupAction {
-    pub fn apply(self, session: &Session<Plan>, token: ViewToken, company: &str) -> Result<()> {
-        let new_group = matches!(self, Self::Add).then(|| {
-            let key = Uuid::new_v4().simple().to_string();
-            GroupConfig {
-                name: format!("Group {}", &key[..6]),
-                key,
-            }
-        });
-        session.reconfigure(
-            token,
-            |config| {
-                let company = config
-                    .companies
-                    .iter_mut()
-                    .find(|candidate| candidate.key == company)
-                    .ok_or_else(|| Error::Query("Company is no longer present.".into()))?;
-                let group_position = |key: &str| {
-                    company
-                        .groups
-                        .iter()
-                        .position(|group| group.key == key)
-                        .ok_or_else(|| Error::Query("Group is no longer present.".into()))
-                };
-                match &self {
-                    Self::Add => company
-                        .groups
-                        .push(new_group.as_ref().expect("allocated group").clone()),
-                    Self::Remove(group) => {
-                        let position = group_position(group)?;
-                        company.groups.remove(position);
-                    }
-                    Self::Move { group, offset } => {
-                        let position = group_position(group)?;
-                        let other = position
-                            .checked_add_signed(*offset)
-                            .filter(|&other| other < company.groups.len())
-                            .ok_or_else(|| {
-                                Error::Query(
-                                    "Group is already at the end of the list in that direction."
-                                        .into(),
-                                )
-                            })?;
-                        company.groups.swap(position, other);
-                    }
-                }
+pub fn remove_group(company: &str, group: &str) -> impl FnOnce(&mut Commands<Plan>) + use<> {
+    let company = company.to_owned();
+    let group = group.to_owned();
+    move |commands| {
+        commands.configure(
+            move |config| {
+                let company = config.company_mut(&company)?;
+                let position = company.group_position(&group)?;
+                company.groups.remove(position);
                 Ok(())
             },
-            |tx| {
-                if let Some(group) = &new_group {
-                    let headcount = tx
-                        .model()
-                        .companies
-                        .get(company)?
-                        .groups
-                        .get(&group.key)?
-                        .headcount;
-                    tx.set(headcount, 1)?;
-                }
+            |_| Ok(()),
+        );
+    }
+}
+
+pub fn move_group(
+    company: &str,
+    group: &str,
+    offset: isize,
+) -> impl FnOnce(&mut Commands<Plan>) + use<> {
+    let company = company.to_owned();
+    let group = group.to_owned();
+    move |commands| {
+        commands.configure(
+            move |config| {
+                let company = config.company_mut(&company)?;
+                let position = company.group_position(&group)?;
+                let destination = position
+                    .checked_add_signed(offset)
+                    .filter(|&index| index < company.groups.len())
+                    .ok_or_else(|| {
+                        Error::Query(
+                            "Group is already at the end of the list in that direction.".into(),
+                        )
+                    })?;
+                company.groups.swap(position, destination);
                 Ok(())
             },
-        )
+            |_| Ok(()),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use graphwright_egui::session::core::persistence::{ScenarioArtifact, read_json};
+    use graphwright_egui::session::{
+        Session,
+        core::persistence::{ScenarioArtifact, read_json},
+    };
 
     #[test]
     fn workforce_artifact_round_trips_keyed_groups_and_owned_params() -> Result<()> {
@@ -371,17 +389,19 @@ mod tests {
             .scenario()
             .param_version(initial_company.groups.get("field")?.headcount)?;
 
-        GroupAction::Add.apply(&session, initial.token(), "northwind")?;
+        let mut commands = initial.commands();
+        add_group("northwind")(&mut commands);
+        session.commit(commands)?;
         let added = session.view();
         let company = added.model().companies.get("northwind")?;
         let (key, group) = company.groups.iter().next_back().unwrap();
         assert_eq!(added.get(group.headcount)?, &1);
-        GroupAction::Remove(key.into()).apply(&session, added.token(), "northwind")?;
-        GroupAction::Move {
-            group: "office".into(),
-            offset: -1,
-        }
-        .apply(&session, session.view().token(), "northwind")?;
+        let mut commands = added.commands();
+        remove_group("northwind", key)(&mut commands);
+        session.commit(commands)?;
+        let mut commands = session.view().commands();
+        move_group("northwind", "office", -1)(&mut commands);
+        session.commit(commands)?;
 
         let edited = session.view();
         let company = edited.model().companies.get("northwind")?;

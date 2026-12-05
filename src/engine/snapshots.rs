@@ -1,10 +1,11 @@
 use super::{
-    Execution, ExecutionContext, ExecutionSettings, Migration, ParamState, Retention, RunRequest,
-    StructureChange,
+    EvaluationScope, Execution, ExecutionContext, ExecutionSettings, Migration, ParamState,
+    RetainedCache, Retention, RunRequest, ScopedEvaluation, StructureChange,
     execution::{Cache, CacheKey, Cached, Prepared},
     memory::{ActiveRequests, EngineMemoryUsage, Payloads},
     reconcile::{self, Retired},
     scenario::{ParamEdit, ParamMigrationHistory},
+    scope::{Interrupted, ScopedRun},
 };
 use crate::{
     Graph, GraphBuilder, Node, NodeId, Param, Result, Value,
@@ -123,7 +124,7 @@ pub struct Scenario<M: ModelDefinition> {
     graph: Graph,
     model: Arc<M>,
     config: Arc<M::Config>,
-    params: ParamState,
+    pub(super) params: ParamState,
     retired: Arc<Retired>,
     structure_change: Option<Arc<StructureChange>>,
     migrations: Arc<[(u32, u32)]>,
@@ -351,6 +352,22 @@ impl<M: ModelDefinition> Transaction<M> {
         self.candidate.get(param)
     }
 
+    pub fn refresh_param<T: Value>(
+        &self,
+        previous: &Scenario<M>,
+        param: Param<T>,
+    ) -> Result<Param<T>> {
+        self.candidate.refresh_param(previous, param)
+    }
+
+    pub fn refresh<T: Value>(&self, previous: &Scenario<M>, node: Node<T>) -> Result<Node<T>> {
+        self.candidate.refresh(previous, node)
+    }
+
+    pub fn param_version<T: Value>(&self, param: Param<T>) -> Result<Option<ValueVersionId>> {
+        self.candidate.param_version(param)
+    }
+
     pub fn set<T: Value>(&mut self, param: Param<T>, value: T) -> Result<()> {
         self.stage(param, ParamEdit::Set(value))
     }
@@ -458,14 +475,14 @@ impl<M: ModelDefinition> Session<M> {
     }
 }
 
-struct RuntimeCache {
+pub(super) struct RuntimeCache {
     partitions: BTreeMap<ModelLineageId, Arc<Cache>>,
     insertion_order: VecDeque<(ModelLineageId, CacheKey)>,
     capacity: usize,
 }
 
 impl RuntimeCache {
-    fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
             partitions: BTreeMap::new(),
             insertion_order: VecDeque::new(),
@@ -473,7 +490,11 @@ impl RuntimeCache {
         }
     }
 
-    fn insert(&mut self, lineage: ModelLineageId, computed: Cache) -> Vec<Cached> {
+    pub(super) fn get(&self, lineage: ModelLineageId, key: &CacheKey) -> Option<&Cached> {
+        self.partitions.get(&lineage)?.get(key)
+    }
+
+    pub(super) fn insert(&mut self, lineage: ModelLineageId, computed: Cache) -> Vec<Cached> {
         let mut discarded = Vec::new();
         let partition = Arc::make_mut(self.partitions.entry(lineage).or_default());
         for (key, value) in computed {
@@ -770,6 +791,60 @@ impl Engine {
         )
     }
 
+    /// Evaluate with verified realizations pinned to this scenario, retaining
+    /// runtime evidence for verifying those realizations against later edits.
+    pub fn evaluate_retaining<M: ModelDefinition>(
+        &self,
+        scenario: &Scenario<M>,
+        targets: Targets,
+        retained: &RetainedCache,
+    ) -> Result<Execution> {
+        let ids = targets.resolve(scenario.graph())?;
+        let mut prepared = Self::prepare(
+            scenario,
+            RunRequest::Nodes(ids),
+            ExecutionSettings::default(),
+            Retention::Targets,
+            self.capture_cache(scenario.lineage())?,
+        )?;
+        prepared.retained = Some(retained.for_scenario(scenario)?);
+        self.finish(scenario.lineage(), prepared)
+    }
+
+    /// Resolve targets with shared, authoritative realizations within the
+    /// supplied scope. An occupied dependency yields the calling worker.
+    pub fn evaluate_in_scope<M: ModelDefinition>(
+        &self,
+        scenario: &Scenario<M>,
+        targets: Targets,
+        scope: &EvaluationScope,
+        retry_after: Option<u64>,
+        started: impl Fn(&NodeId),
+        progressed: impl Fn(),
+    ) -> Result<ScopedEvaluation> {
+        let ids = targets.resolve(scenario.graph())?;
+        let mut prepared = Self::prepare(
+            scenario,
+            RunRequest::Nodes(ids),
+            ExecutionSettings::default(),
+            Retention::Targets,
+            None,
+        )?;
+        prepared.retained = Some(scope.pins(scenario)?);
+        self.track_request(&prepared)?;
+        let run = ScopedRun {
+            scope,
+            retry_after,
+            started: &started,
+            progressed: &progressed,
+        };
+        Ok(match prepared.run(Some(&run)) {
+            Ok((completed, _)) => ScopedEvaluation::Complete(completed),
+            Err(Interrupted::Pending(waiting)) => ScopedEvaluation::Pending(waiting),
+            Err(Interrupted::Superseded) => ScopedEvaluation::Superseded,
+        })
+    }
+
     /// Evaluate historical session params on a compatible graph with a fresh
     /// cache. Typed scenarios use `evaluate` and `run_all` instead.
     pub fn evaluate_params(
@@ -805,7 +880,23 @@ impl Engine {
         settings: ExecutionSettings,
         retention: Retention,
     ) -> Result<Execution> {
-        let cache = self.capture_cache(scenario.lineage())?;
+        let prepared = Self::prepare(
+            scenario,
+            request,
+            settings,
+            retention,
+            self.capture_cache(scenario.lineage())?,
+        )?;
+        self.finish(scenario.lineage(), prepared)
+    }
+
+    fn prepare<M: ModelDefinition>(
+        scenario: &Scenario<M>,
+        request: RunRequest,
+        settings: ExecutionSettings,
+        retention: Retention,
+        cache: Option<Arc<Cache>>,
+    ) -> Result<Prepared> {
         let mut prepared = Prepared::new(
             scenario.graph.clone(),
             scenario.params.clone(),
@@ -818,9 +909,13 @@ impl Engine {
         prepared.identity_migrations = scenario.identity_migrations.clone();
         prepared.param_migration_history = scenario.param_migration_history.clone();
         prepared.retention = retention;
+        Ok(prepared)
+    }
+
+    fn finish(&self, lineage: ModelLineageId, prepared: Prepared) -> Result<Execution> {
         self.track_request(&prepared)?;
         let (execution, computed) = prepared.execute();
-        self.store_cache(scenario.lineage(), computed)?;
+        self.store_cache(lineage, computed)?;
         Ok(execution)
     }
 

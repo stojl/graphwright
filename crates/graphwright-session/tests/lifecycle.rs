@@ -48,8 +48,11 @@ struct Config {
 
 struct Model {
     input: Param<u32>,
+    budget: Param<u32>,
     remote: Node<u32>,
     local: Node<u32>,
+    double: Node<u32>,
+    increment: Node<u32>,
     group_size: Option<Param<u32>>,
 }
 
@@ -59,6 +62,7 @@ impl ModelDefinition for Model {
     fn build(builder: &mut GraphBuilder, config: Config) -> Result<Self> {
         let root = builder.root("test", "test", "test-model@1")?;
         let input = builder.param(&root, "input", "input", Some(1), Default::default())?;
+        let budget = builder.param(&root, "budget", "budget", Some(100), Default::default())?;
         builder.validate_candidate(&root, "nonzero", (input,), |input: &u32| {
             (*input != 0).then_some(()).ok_or("Input must be nonzero.")
         })?;
@@ -72,6 +76,20 @@ impl ModelDefinition for Model {
             calls.fetch_add(1, Ordering::SeqCst);
             input + 10
         })?;
+        let double = builder.compute(
+            &root,
+            "double",
+            NodeOptions::new("double@1"),
+            (remote,),
+            |value: &u32| value * 2,
+        )?;
+        let increment = builder.compute(
+            &root,
+            "increment",
+            NodeOptions::new("increment@1"),
+            (remote,),
+            |value: &u32| value + 1,
+        )?;
         let group_size = if config.add_group {
             let group = builder.module(&root, "group", "group", "test-group@1")?;
             Some(builder.param(&group, "size", "size", None, Default::default())?)
@@ -80,8 +98,11 @@ impl ModelDefinition for Model {
         };
         Ok(Self {
             input,
+            budget,
             remote,
             local,
+            double,
+            increment,
             group_size,
         })
     }
@@ -97,6 +118,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Result<Self> {
+        Self::with_limits(4, 128)
+    }
+
+    fn with_limits(workers: usize, capacity: usize) -> Result<Self> {
         let local_calls = Arc::new(AtomicUsize::new(0));
         let (reads_tx, reads) = mpsc::channel();
         let ctx = ExecutionContext::new().with_resource(
@@ -109,9 +134,10 @@ impl Harness {
         let engine = Engine::with_context(ctx);
         let scenario = engine.create::<Model>(Config::default())?;
         let (updates_tx, updates) = mpsc::channel();
-        let session = Session::new(engine.clone(), scenario, move || {
-            let _ = updates_tx.send(());
-        })?;
+        let session =
+            Session::with_limits(engine.clone(), scenario, workers, capacity, move || {
+                let _ = updates_tx.send(());
+            })?;
         Ok(Self {
             session,
             engine,
@@ -151,6 +177,223 @@ fn demand(view: &View<Model>, node: Node<u32>) -> Demand {
 }
 
 #[test]
+fn independent_target_publishes_before_the_gate_in_same_and_later_demand() -> Result<()> {
+    for together in [true, false] {
+        let fixture = Harness::with_limits(2, 4)?;
+        let session = &fixture.session;
+        let view = session.view();
+        let Model { local, remote, .. } = *view.model();
+        let mut requested = demand(&view, remote);
+        if together {
+            requested.request(local)?;
+        }
+        session.submit(requested)?;
+        let read = fixture.read(1);
+        if !together {
+            assert!(matches!(
+                session.view().result(local)?.status,
+                Status::Missing
+            ));
+            session.submit(demand(&view, local))?;
+        }
+        let partial = fixture.until(|view| view.result(local).unwrap().current() == Some(&11));
+        assert!(matches!(partial.result(remote)?.status, Status::Running));
+        assert!(matches!(view.result(local)?.status, Status::Missing));
+        read.reply.send(Err("offline")).unwrap();
+        let settled = fixture
+            .until(|view| matches!(view.result(remote).unwrap().status, Status::Failed { .. }));
+        assert_eq!(settled.result(local)?.current(), Some(&11));
+        assert_eq!(fixture.local_calls.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_dependencies_park_and_keep_the_same_occurrence_for_all_consumers() -> Result<()> {
+    let fixture = Harness::with_limits(2, 8)?;
+    let session = &fixture.session;
+    let view = session.view();
+    let Model {
+        local,
+        remote,
+        double,
+        increment,
+        ..
+    } = *view.model();
+    session.submit(demand(&view, remote))?;
+    let read = fixture.read(1);
+    let mut shared = demand(&view, double);
+    shared.request(increment)?;
+    session.submit(shared)?;
+    session.submit(demand(&view, local))?;
+    let partial = fixture.until(|view| view.result(local).unwrap().current() == Some(&11));
+    for node in [double, increment] {
+        assert!(matches!(partial.result(node)?.status, Status::Waiting));
+    }
+    let stats = session.scheduler_stats();
+    println!("overlapping gate: {stats:?}");
+    assert!(stats.peak_active <= stats.workers);
+    assert!(stats.peak_queued <= stats.capacity);
+    read.reply.send(Ok(15)).unwrap();
+    let settled = fixture.until(|view| {
+        [remote, double, increment]
+            .into_iter()
+            .all(|node| view.result(node).unwrap().current().is_some())
+    });
+    let lookup = settled.result(remote)?.provenance.unwrap();
+    for (node, expected) in [(double, 30), (increment, 16)] {
+        let result = settled.result(node)?;
+        let origin = result.provenance.unwrap();
+        assert_eq!(result.current(), Some(&expected));
+        assert_eq!(origin.dependencies[0].value_revision, lookup.value_revision);
+        assert_eq!(origin.dependency_producers[0], lookup.execution);
+    }
+    assert!(matches!(
+        fixture.reads.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    Ok(())
+}
+
+#[test]
+fn superseded_acquisition_is_reused_but_refresh_takes_a_new_generation() -> Result<()> {
+    let fixture = Harness::with_limits(2, 8)?;
+    let session = &fixture.session;
+    let initial = session.view();
+    session.submit(demand(&initial, initial.model().remote))?;
+    let old = fixture.read(1);
+    for budget in [200, 300] {
+        let view = session.view();
+        session.edit(view.token(), |tx| tx.set(view.model().budget, budget))?;
+    }
+    let active = session.view();
+    let mut requested = demand(&active, active.model().remote);
+    requested.request(active.model().local)?;
+    session.submit(requested)?;
+    fixture.until(|view| view.result(view.model().local).unwrap().current() == Some(&11));
+    assert!(matches!(
+        fixture.reads.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    old.reply.send(Ok(18)).unwrap();
+    let ready =
+        fixture.until(|view| view.result(view.model().remote).unwrap().current() == Some(&18));
+    assert_eq!(ready.token(), active.token());
+    assert!(matches!(
+        fixture.reads.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    let remote = ready.model().remote;
+    session.edit(ready.token(), |tx| tx.invalidate(remote))?;
+    let refreshed = session.view();
+    assert_eq!(refreshed.result(remote)?.outdated.unwrap().value, &18);
+    session.submit(demand(&refreshed, remote))?;
+    fixture.read(1).reply.send(Ok(21)).unwrap();
+    fixture.until(|view| view.result(remote).unwrap().current() == Some(&21));
+    Ok(())
+}
+
+#[test]
+fn independent_request_snapshots_duplicate_the_held_acquisition() -> Result<()> {
+    let fixture = Harness::new()?;
+    let view = fixture.session.view();
+    let evaluate = |node| {
+        let scenario = view.scenario().clone();
+        let engine = fixture.engine.clone();
+        std::thread::spawn(move || {
+            let execution = engine.evaluate(&scenario, node)?;
+            Ok::<_, Error>(*execution.get(node)?)
+        })
+    };
+    let first = evaluate(view.model().double);
+    let first_read = fixture.read(1);
+    let second = evaluate(view.model().increment);
+    let second_read = fixture.read(1);
+    first_read.reply.send(Ok(7)).unwrap();
+    second_read.reply.send(Ok(8)).unwrap();
+    assert_eq!(first.join().unwrap()?, 14);
+    assert_eq!(second.join().unwrap()?, 9);
+    Ok(())
+}
+
+#[test]
+fn obsolete_queued_requests_are_dropped_at_the_capacity_limit() -> Result<()> {
+    let fixture = Harness::with_limits(1, 2)?;
+    let session = &fixture.session;
+    let initial = session.view();
+    session.submit(demand(&initial, initial.model().remote))?;
+    let obsolete = fixture.read(1);
+    session.submit(demand(&initial, initial.model().local))?;
+    session.submit(demand(&initial, initial.model().double))?;
+    assert_eq!(session.scheduler_stats().queued, 1);
+    assert!(matches!(
+        session.view().result(initial.model().double)?.status,
+        Status::Missing
+    ));
+    session.edit(initial.token(), |tx| tx.set(initial.model().input, 2))?;
+    let current = session.view();
+    session.submit(demand(&current, current.model().remote))?;
+    obsolete.reply.send(Err("obsolete")).unwrap();
+    fixture.read(2).reply.send(Ok(20)).unwrap();
+    fixture.until(|view| view.result(view.model().remote).unwrap().current() == Some(&20));
+    let stats = session.scheduler_stats();
+    assert_eq!(stats.peak_active, 1);
+    assert_eq!(stats.peak_queued, 1);
+    assert_eq!(fixture.local_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn completions_during_candidate_preparation_keep_their_origin() -> Result<()> {
+    let fixture = Harness::new()?;
+    let session = &fixture.session;
+    let before = session.view();
+    let remote = before.model().remote;
+    session.submit(demand(&before, remote))?;
+    let read = fixture.read(1);
+    let mut origin = None;
+    session.edit(before.token(), |tx| {
+        tx.set(before.model().budget, 300)?;
+        read.reply.send(Ok(22)).unwrap();
+        let during = fixture.until(|view| view.result(remote).unwrap().current() == Some(&22));
+        origin = during.result(remote)?.provenance.cloned();
+        assert_eq!(during.token(), before.token());
+        Ok(())
+    })?;
+    let accepted = session.view();
+    let result = accepted.result(remote)?;
+    assert_eq!(result.current(), Some(&22));
+    assert_eq!(result.provenance, origin.as_ref());
+    assert_ne!(before.token().scenario, accepted.token().scenario);
+    Ok(())
+}
+
+#[test]
+fn shutdown_lets_a_running_operation_exit_without_delivering_a_diagnostic() -> Result<()> {
+    let Harness {
+        session,
+        reads,
+        updates,
+        ..
+    } = Harness::new()?;
+    let view = session.view();
+    session.submit(demand(&view, view.model().remote))?;
+    let read = reads.recv_timeout(TIMEOUT).unwrap();
+    while updates.try_recv().is_ok() {}
+    drop(session);
+    read.reply.send(Err("late offline")).unwrap();
+    assert_eq!(
+        updates.recv_timeout(TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert!(matches!(
+        view.result(view.model().remote)?.status,
+        Status::Missing
+    ));
+    Ok(())
+}
+
+#[test]
 fn views_keep_queued_running_failed_and_ready_work_coherent() -> Result<()> {
     let fixture = Harness::new()?;
     let session = &fixture.session;
@@ -170,14 +413,16 @@ fn views_keep_queued_running_failed_and_ready_work_coherent() -> Result<()> {
         requested.request(local)?;
         session.submit(requested)?;
     }
+    let independent =
+        fixture.until(|view| matches!(view.result(local).unwrap().status, Status::Ready(&11)));
     assert!(matches!(
-        session.view().result(local)?.status,
-        Status::Waiting
+        independent.result(remote)?.status,
+        Status::Running
     ));
     read.reply.send(Err("offline")).unwrap();
 
     let failed =
-        fixture.until(|view| matches!(view.result(local).unwrap().status, Status::Ready(&11)));
+        fixture.until(|view| matches!(view.result(remote).unwrap().status, Status::Failed { .. }));
     assert!(matches!(
         failed.result(remote)?.status,
         Status::Failed {
@@ -219,7 +464,7 @@ fn views_keep_queued_running_failed_and_ready_work_coherent() -> Result<()> {
     let refresh = fixture.read(1);
     assert!(matches!(
         session.view().result(local)?.status,
-        Status::Running
+        Status::Ready(&11)
     ));
     refresh.reply.send(Ok(18)).unwrap();
     let current =
@@ -254,12 +499,7 @@ fn late_work_is_discarded_after_edits_structure_and_replacement() -> Result<()> 
         }
         let viewed = session.view();
         session.submit(demand(&viewed, viewed.model().remote))?;
-        let obsolete = fixture.read(1);
-        session.submit(demand(&viewed, viewed.model().local))?;
-        assert!(matches!(
-            session.view().result(viewed.model().local)?.status,
-            Status::Waiting
-        ));
+        let mut obsolete = Some(fixture.read(1));
 
         let expected_input = match change {
             Change::Param => {
@@ -316,11 +556,16 @@ fn late_work_is_discarded_after_edits_structure_and_replacement() -> Result<()> 
 
         let remote = next.model().remote;
         session.submit(demand(&next, remote))?;
-        assert!(matches!(
-            session.view().result(remote)?.status,
-            Status::Waiting
-        ));
-        obsolete.reply.send(Ok(99)).unwrap();
+        if matches!(change, Change::Structure) {
+            // Same complete key. A failed operation is not inherited across
+            // scenarios, even when the new request joined the old flight.
+            obsolete
+                .take()
+                .unwrap()
+                .reply
+                .send(Err("obsolete"))
+                .unwrap();
+        }
         let current = fixture.read(expected_input);
         let running = session.view();
         assert!(matches!(running.result(remote)?.status, Status::Running));
@@ -328,11 +573,22 @@ fn late_work_is_discarded_after_edits_structure_and_replacement() -> Result<()> 
         assert_eq!(running.get(running.model().input)?, &expected_input);
         current.reply.send(Ok(42)).unwrap();
         fixture.until(|view| matches!(view.result(remote).unwrap().status, Status::Ready(&42)));
-        assert_eq!(
-            fixture.local_calls.load(Ordering::SeqCst),
-            0,
-            "queued obsolete target ran"
-        );
+        if let Some(obsolete) = obsolete {
+            let result = if matches!(change, Change::Param) {
+                Err("obsolete")
+            } else {
+                Ok(99)
+            };
+            obsolete.reply.send(result).unwrap();
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        while session.scheduler_stats().active > 0 {
+            assert!(Instant::now() < deadline, "late work did not finish");
+            std::thread::yield_now();
+        }
+        let active = session.view();
+        assert_eq!(active.result(remote)?.current(), Some(&42));
+        assert!(active.result(remote)?.diagnostic().is_none());
     }
     Ok(())
 }
@@ -405,6 +661,103 @@ fn commands_recheck_at_publication_and_restore_atomically() -> Result<()> {
         session.view().token().generation,
         reopened.token().generation
     );
+    Ok(())
+}
+
+#[test]
+fn frame_commands_save_one_validated_candidate_and_publish_errors_independently() -> Result<()> {
+    let fixture = Harness::new()?;
+    let session = &fixture.session;
+    let base = session.view();
+    let Model {
+        input,
+        budget,
+        remote,
+        ..
+    } = *base.model();
+    session.submit(demand(&base, remote))?;
+    fixture.read(1).reply.send(Ok(14)).unwrap();
+    let ready = fixture.until(|view| view.result(remote).unwrap().current() == Some(&14));
+    let file = ArtifactFile::new();
+    let budget_version = base.scenario().param_version(budget)?;
+    let mut commands = ready.commands();
+    commands.set(budget, budget_version, 225);
+    commands.configure(
+        |config| {
+            config.add_group = true;
+            Ok(())
+        },
+        |tx| tx.set(tx.model().group_size.unwrap(), 7),
+    );
+    commands.refresh(remote);
+    commands.save(&file.0);
+    let accepted = session.commit(commands)?;
+    assert!(accepted.file.unwrap().is_ok());
+    let view = accepted.view;
+    assert_eq!(view.get(view.model().budget)?, &225);
+    assert_eq!(view.get(view.model().group_size.unwrap())?, &7);
+    assert_eq!(
+        view.result(view.model().remote)?.outdated.unwrap().value,
+        &14
+    );
+    let record: ScenarioArtifact = read_json(File::open(&file.0)?)?;
+    let restored = fixture.engine.restore::<Model>(&record)?;
+    assert_eq!(restored.get(restored.model().budget)?, &225);
+    assert_eq!(restored.get(restored.model().group_size.unwrap())?, &7);
+    session.submit(demand(&view, view.model().remote))?;
+    fixture.read(1).reply.send(Ok(18)).unwrap();
+    fixture.until(|state| state.result(view.model().remote).unwrap().current() == Some(&18));
+
+    let committed = session.view();
+    let budget = committed.model().budget;
+    let new_version = committed.scenario().param_version(budget)?;
+    let mut stale_draft = committed.commands();
+    stale_draft.set(budget, budget_version, 240);
+    assert!(matches!(
+        session.commit(stale_draft),
+        Err(Error::Conflict(_))
+    ));
+    let mut duplicate = committed.commands();
+    duplicate.set(budget, new_version, 240);
+    duplicate.set(budget, new_version, 247);
+    duplicate.save(&file.0);
+    assert!(matches!(session.commit(duplicate), Err(Error::Conflict(_))));
+    let group = committed.model().group_size.unwrap();
+    let mut removed = committed.commands();
+    removed.set(group, committed.scenario().param_version(group)?, 11);
+    removed.configure(
+        |config| {
+            config.add_group = false;
+            Ok(())
+        },
+        |_| Ok(()),
+    );
+    assert!(matches!(session.commit(removed), Err(Error::Conflict(_))));
+    let mut invalid = committed.commands();
+    assert!(committed.get(input).is_err(), "old graph handle");
+    let input = committed.model().input;
+    invalid.set(input, committed.scenario().param_version(input)?, 0);
+    invalid.set(budget, new_version, 252);
+    assert!(matches!(session.commit(invalid), Err(Error::Validation(_))));
+    let mut open_and_edit = committed.commands();
+    open_and_edit.set(budget, new_version, 250);
+    open_and_edit.open(&file.0);
+    assert!(matches!(
+        session.commit(open_and_edit),
+        Err(Error::Conflict(_))
+    ));
+    let mut bad_open = committed.commands();
+    bad_open.open(file.0.join("missing.json"));
+    assert!(session.commit(bad_open).is_err());
+    assert_eq!(session.view().token(), committed.token());
+
+    let saved_contents = fs::read(&file.0)?;
+    let mut save_fails = committed.commands();
+    save_fails.set(budget, new_version, 260);
+    save_fails.save(file.0.join("missing.json"));
+    assert!(session.commit(save_fails)?.file.unwrap().is_err());
+    assert_eq!(session.view().get(budget)?, &260);
+    assert_eq!(fs::read(&file.0)?, saved_contents);
     Ok(())
 }
 

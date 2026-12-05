@@ -1,26 +1,31 @@
 //! Coherent model views, optimistic commands, and demand-driven evaluation.
 
+mod command;
 mod demand;
+mod worker;
 
-pub use demand::{Demand, Outdated, ResultView, Status};
+pub use command::{CommandOutcome, Commands};
+pub use demand::{Activity, Demand, Outdated, ResultDiagnostic, ResultView, Status};
 pub use graphwright as core;
+pub use worker::SchedulerStats;
 
-use demand::{Entry, Phase, Target};
+use demand::{Entry, Phase};
 use graphwright::{
     Engine, Error, GraphRevisionId, ModelDefinition, Result, Scenario, ScenarioId, Transaction,
     Value,
+    engine::{EvaluationPool, EvaluationScope, RetainedCache, ReuseVerifier},
     persistence::{ScenarioArtifact, read_json, write_json_atomic},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::File,
     io::BufReader,
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard},
-    thread,
 };
 use uuid::Uuid;
+use worker::Job;
 
 /// Identifies one active model lifetime, including successive edits to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,12 +86,15 @@ impl<M: ModelDefinition> View<M> {
     pub fn demand(&self) -> Demand {
         Demand::new(self.token, self.scenario.graph().clone())
     }
+
+    pub fn commands(&self) -> Commands<M> {
+        Commands::new(self)
+    }
 }
 
-/// One active scenario and one background evaluator. The queue holds at most
-/// one pending batch, with one entry per target in the active graph. Changing
-/// the committed view discards queued work. An operation already running can
-/// finish, and its result is published only if its token is still active.
+/// One active scenario and a bounded pool evaluating demanded targets.
+/// Changing the committed view drops queued work. Already executing
+/// operations may finish, but only the active view and attempt can publish.
 pub struct Session<M: ModelDefinition> {
     shared: Arc<Shared<M>>,
 }
@@ -96,11 +104,19 @@ struct Shared<M: ModelDefinition> {
     state: Mutex<State<M>>,
     wake: Condvar,
     notify: Box<dyn Fn() + Send + Sync>,
+    workers: usize,
+    capacity: usize,
 }
 
 struct State<M: ModelDefinition> {
     view: Arc<View<M>>,
-    pending: BTreeMap<graphwright::NodeId, Target>,
+    scope: EvaluationScope,
+    pending: VecDeque<Job>,
+    sequence: u64,
+    active: usize,
+    active_current: usize,
+    peak_active: usize,
+    peak_queued: usize,
     closed: bool,
 }
 
@@ -124,6 +140,7 @@ impl<M: ModelDefinition> Session<M> {
         edit: impl FnOnce(&mut Transaction<M>) -> Result<()>,
     ) -> Result<()> {
         self.change(expected, false, |engine, base| engine.edit(base, edit))
+            .map(drop)
     }
 
     /// Change the topology and stage new required values using candidate handles.
@@ -139,6 +156,7 @@ impl<M: ModelDefinition> Session<M> {
         self.change(expected, false, |engine, base| {
             engine.reconfigure(base, configure, initialize)
         })
+        .map(drop)
     }
 
     /// Compile a new model and start a fresh model lifetime if it is valid.
@@ -154,10 +172,7 @@ impl<M: ModelDefinition> Session<M> {
     where
         M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
     {
-        self.replace(expected, |engine| {
-            let artifact: ScenarioArtifact = read_json(BufReader::new(File::open(path)?))?;
-            engine.restore(&artifact)
-        })
+        self.replace(expected, |engine| restore(engine, path.as_ref()))
     }
 
     /// Prepare a replacement using this session's engine. Replacement always
@@ -168,6 +183,7 @@ impl<M: ModelDefinition> Session<M> {
         prepare: impl FnOnce(&Engine) -> Result<Scenario<M>>,
     ) -> Result<()> {
         self.change(expected, true, |engine, _| prepare(engine))
+            .map(drop)
     }
 
     /// Save the captured scenario, even if a newer view has since been published.
@@ -183,7 +199,7 @@ impl<M: ModelDefinition> Session<M> {
         expected: ViewToken,
         replace: bool,
         prepare: impl FnOnce(&Engine, &Scenario<M>) -> Result<Scenario<M>>,
-    ) -> Result<()> {
+    ) -> Result<Arc<View<M>>> {
         let base = self.view();
         check_token(base.token, expected)?;
         let scenario = prepare(&self.shared.engine, base.scenario())?;
@@ -194,32 +210,52 @@ impl<M: ModelDefinition> Session<M> {
             expected.generation
         };
         let token = ViewToken::new(&scenario, generation);
-        let mut state = self.shared.state();
-        check_token(state.view.token, expected)?;
-        // Use the latest result publication for this token. Work may have
-        // completed while the candidate compiled.
-        let results = if replace {
-            BTreeMap::new()
-        } else {
-            state.view.history(scenario.graph())
+        let (previous, previous_scope, accepted) = loop {
+            let latest = self.view();
+            check_token(latest.token, expected)?;
+            let mut verifier = ReuseVerifier::new(&scenario);
+            let results = if replace {
+                BTreeMap::new()
+            } else {
+                latest.history(&scenario, &mut verifier)
+            };
+            let retained = verifier.finish();
+            let mut state = self.shared.state();
+            check_token(state.view.token, expected)?;
+            if !replace && !Arc::ptr_eq(&latest, &state.view) {
+                // A completion or demand changed the results during the proof.
+                continue;
+            }
+            let pool = if replace {
+                EvaluationPool::new(16_384)
+            } else {
+                state.scope.pool().clone()
+            };
+            let scope = pool.scope(&scenario, retained)?;
+            state.scope.supersede();
+            let previous_scope = std::mem::replace(&mut state.scope, scope);
+            state.pending.clear();
+            state.active_current = 0;
+            let previous = std::mem::replace(
+                &mut state.view,
+                Arc::new(View {
+                    token,
+                    scenario,
+                    results,
+                }),
+            );
+            break (previous, previous_scope, state.view.clone());
         };
-        let previous = std::mem::replace(
-            &mut state.view,
-            Arc::new(View {
-                token,
-                scenario,
-                results,
-            }),
-        );
-        state.pending.clear();
-        drop(state);
         drop(previous);
+        drop(previous_scope);
         (self.shared.notify)();
-        Ok(())
+        Ok(accepted)
     }
 
     /// Schedule missing targets from one render. Repeated demand for targets
     /// already queued, running, or completed leaves their state intact.
+    /// Above capacity, remaining targets stay missing and can be requested
+    /// again after the next completion notification.
     pub fn submit(&self, demand: Demand) -> Result<()> {
         self.enqueue(demand, false)
     }
@@ -232,6 +268,25 @@ impl<M: ModelDefinition> Session<M> {
     fn enqueue(&self, demand: Demand, retry: bool) -> Result<()> {
         let mut state = self.shared.state();
         check_token(state.view.token, demand.token)?;
+        let retry_after = retry.then(|| state.scope.retry_after());
+        if retry
+            && demand
+                .targets
+                .keys()
+                .filter(|id| {
+                    state
+                        .view
+                        .results
+                        .get(*id)
+                        .is_some_and(|entry| entry.phase.failed())
+                })
+                .count()
+                > self.shared.capacity - state.pending.len() - state.active_current
+        {
+            return Err(Error::Conflict(
+                "Evaluation queue is full. Retry after pending work settles.".into(),
+            ));
+        }
         let mut changed = false;
         for (id, target) in demand.targets {
             let needs_work = match state.view.results.get(&id).map(|entry| &entry.phase) {
@@ -239,22 +294,45 @@ impl<M: ModelDefinition> Session<M> {
                 Some(phase) => retry && phase.failed(),
             };
             if needs_work {
+                if state.pending.len() + state.active_current >= self.shared.capacity {
+                    break;
+                }
+                state.sequence += 1;
+                let attempt = state.sequence;
                 let view = Arc::make_mut(&mut state.view);
                 view.results
                     .entry(id.clone())
-                    .and_modify(|entry| entry.phase = Phase::Waiting)
-                    .or_insert_with(|| Entry::waiting(target));
-                state.pending.insert(id, target);
+                    .and_modify(|entry| {
+                        entry.phase = Phase::Waiting;
+                        entry.attempt = Some(attempt);
+                    })
+                    .or_insert_with(|| Entry::waiting(target, attempt));
+                state.pending.push_back(Job {
+                    id,
+                    target,
+                    attempt,
+                    retry_after,
+                    waiting: None,
+                });
+                state.peak_queued = state.peak_queued.max(state.pending.len());
                 changed = true;
             }
         }
         drop(state);
         if changed {
-            self.shared.wake.notify_one();
+            self.shared.wake.notify_all();
             (self.shared.notify)();
         }
         Ok(())
     }
+}
+
+fn restore<M: ModelDefinition>(engine: &Engine, path: &Path) -> Result<Scenario<M>>
+where
+    M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    let artifact: ScenarioArtifact = read_json(BufReader::new(File::open(path)?))?;
+    engine.restore(&artifact)
 }
 
 impl<M: ModelDefinition + Send + Sync + 'static> Session<M>
@@ -262,16 +340,33 @@ where
     M::Config: Send + Sync + 'static,
 {
     /// Start a session from a complete scenario. The supplied engine compiles
-    /// candidates with the application's resources. The worker evaluates those
-    /// compiled scenarios with a fresh engine cache for each generation.
-    /// The callback may run on either thread and should return promptly.
+    /// candidates with the application's resources. Four workers share one
+    /// realization cache per model lifetime. The callback should return promptly.
     pub fn new(
         engine: Engine,
         scenario: Scenario<M>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::with_limits(engine, scenario, 4, 128, notify)
+    }
+
+    /// Set concurrency and the maximum admitted targets for the active view.
+    /// A single worker supplies sequential scheduling.
+    pub fn with_limits(
+        engine: Engine,
+        scenario: Scenario<M>,
+        workers: usize,
+        capacity: usize,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        if workers == 0 || capacity == 0 {
+            return Err(Error::Query(
+                "Evaluation worker and request limits must be positive.".into(),
+            ));
+        }
         scenario.check_complete()?;
         let token = ViewToken::new(&scenario, Generation(Uuid::new_v4()));
+        let scope = EvaluationPool::new(16_384).scope(&scenario, RetainedCache::new(&scenario))?;
         let shared = Arc::new(Shared {
             engine,
             state: Mutex::new(State {
@@ -280,17 +375,23 @@ where
                     scenario,
                     results: BTreeMap::new(),
                 }),
-                pending: BTreeMap::new(),
+                scope,
+                pending: VecDeque::new(),
+                sequence: 0,
+                active: 0,
+                active_current: 0,
+                peak_active: 0,
+                peak_queued: 0,
                 closed: false,
             }),
             wake: Condvar::new(),
             notify: Box::new(notify),
+            workers,
+            capacity,
         });
-        let worker = Arc::clone(&shared);
-        thread::Builder::new()
-            .name("graphwright-evaluation".into())
-            .spawn(move || worker.run())?;
-        Ok(Self { shared })
+        let session = Self { shared };
+        session.shared.spawn_workers()?;
+        Ok(session)
     }
 }
 
@@ -298,68 +399,10 @@ impl<M: ModelDefinition> Drop for Session<M> {
     fn drop(&mut self) {
         let mut state = self.shared.state();
         state.closed = true;
+        state.scope.supersede();
         state.pending.clear();
         drop(state);
-        self.shared.wake.notify_one();
-    }
-}
-
-impl<M: ModelDefinition> Shared<M> {
-    fn run(&self) {
-        let mut generation = self.state().view.token.generation;
-        let mut evaluator = Engine::new();
-        loop {
-            let mut state = self
-                .wake
-                .wait_while(self.state(), |state| {
-                    !state.closed && state.pending.is_empty()
-                })
-                .expect("interactive session lock poisoned");
-            if state.closed {
-                return;
-            }
-            let pending = std::mem::take(&mut state.pending);
-            let view = Arc::make_mut(&mut state.view);
-            for id in pending.keys() {
-                view.results.get_mut(id).expect("queued target").phase = Phase::Running;
-            }
-            let token = view.token;
-            let scenario = view.scenario.clone();
-            drop(state);
-            (self.notify)();
-
-            if generation != token.generation {
-                // In-flight work may still populate the old cache. A new
-                // lifetime must be isolated even if it reuses a scenario.
-                evaluator = Engine::new();
-                generation = token.generation;
-            }
-            let completed = demand::evaluate(&evaluator, &scenario, pending);
-
-            let mut state = self.state();
-            if state.closed {
-                return;
-            }
-            if state.view.token != token {
-                let next_generation = state.view.token.generation;
-                drop(state);
-                // The core may have cached this batch before it lost
-                // publication. Keep the next request clear of its results.
-                evaluator = Engine::new();
-                generation = next_generation;
-                continue;
-            }
-            let view = Arc::make_mut(&mut state.view);
-            for (id, phase) in completed {
-                let entry = view.results.get_mut(&id).expect("running target");
-                if phase.ready() {
-                    entry.outdated = None;
-                }
-                entry.phase = phase;
-            }
-            drop(state);
-            (self.notify)();
-        }
+        self.shared.wake.notify_all();
     }
 }
 
