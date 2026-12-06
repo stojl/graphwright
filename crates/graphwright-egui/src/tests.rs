@@ -267,8 +267,8 @@ fn pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {
 }
 
 #[test]
-fn multipass_click_applies_the_edit_and_structural_action_once() -> Result<()> {
-    let (reads_tx, _reads) = mpsc::channel();
+fn nested_layouts_capture_edits_and_demand_across_passes() -> Result<()> {
+    let (reads_tx, reads) = mpsc::channel();
     let engine = Engine::with_context(
         ExecutionContext::new().with_resource(Reader(reads_tx), "layout-reader@1")?,
     );
@@ -281,29 +281,47 @@ fn multipass_click_applies_the_edit_and_structural_action_once() -> Result<()> {
     let mut renders = 0;
     let mut render = |ui: &mut Ui| {
         renders += 1;
-        host.render(ui, |ui, view, pass, _| {
-            assert_eq!(view.token(), start.token());
-            let response = ui.button("Apply and add group");
-            button.set(response.rect.center());
-            if response.clicked() {
-                let mut editor = pass.bind(ui, view.model().budget).unwrap();
-                editor.set_draft(1450_u32);
-                editor.apply(1450);
-                let calls = calls.clone();
-                pass.command(|cmd| {
-                    cmd.configure(
-                        move |groups| {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            groups.push("second".into());
-                            Ok(())
-                        },
-                        |_| Ok(()),
-                    )
+        host.show(ui, |gw| {
+            let captured = gw.view();
+            let frame = std::ptr::from_ref(&*gw.frame);
+            assert_eq!(captured.token(), start.token());
+            gw.panel(egui::Panel::left("test sidebar"), |gw| {
+                gw.ui.label("Sidebar");
+            });
+            gw.central_panel(egui::CentralPanel::default(), |gw| {
+                gw.scroll_area(egui::ScrollArea::vertical(), |gw| {
+                    gw.frame(egui::Frame::NONE, |gw| {
+                        gw.vertical(|gw| {
+                            let row = gw.horizontal_wrapped(|gw| {
+                                assert!(std::ptr::eq(gw.view(), captured));
+                                assert!(std::ptr::eq(&*gw.frame, frame));
+                                let model = gw.model();
+                                let response = gw.ui.button("Apply and add group");
+                                if response.clicked() {
+                                    assert!(gw.frame.demand.is_empty());
+                                    gw.value(model.count);
+                                    assert!(!gw.frame.demand.is_empty());
+                                    gw.bind(model.budget).edit(|_, editor| {
+                                        editor.set_draft(1450_u32);
+                                        editor.apply(1450);
+                                    });
+                                    let calls = calls.clone();
+                                    gw.edit_config(move |groups| {
+                                        calls.fetch_add(1, Ordering::SeqCst);
+                                        groups.push("second".into());
+                                        Ok(())
+                                    });
+                                    gw.ui.ctx().request_discard("discard the input pass");
+                                    assert_eq!(host.session().view().token(), start.token());
+                                }
+                                response
+                            });
+                            assert!(row.response.rect.contains(row.inner.rect.center()));
+                            button.set(row.inner.rect.center());
+                        });
+                    });
                 });
-                ui.ctx()
-                    .request_discard("exercise the discarded input pass");
-                assert_eq!(host.session().view().token(), start.token());
-            }
+            });
         });
     };
     let _ = ctx.run_ui(input(500.0, 0.0, vec![]), &mut render);
@@ -328,6 +346,29 @@ fn multipass_click_applies_the_edit_and_structural_action_once() -> Result<()> {
     let committed = host.session().view();
     assert_eq!(committed.get(committed.model().budget)?, &1450);
     assert_eq!(committed.model().groups.len(), 2);
+    assert!(reads.try_recv().is_err());
+
+    let _ = ctx.run_ui(input(500.0, 0.03, vec![]), |ui| {
+        host.show(ui, |gw| {
+            let captured = gw.view();
+            let result = gw.with_ui(
+                |ui, render| ui.group(|ui| (render(ui), render(ui))),
+                |gw| {
+                    assert!(std::ptr::eq(gw.view(), captured));
+                    assert_eq!(captured.token(), committed.token());
+                    gw.value(captured.model().count);
+                    1450
+                },
+            );
+            assert_eq!(result.inner, (Some(1450), None));
+        });
+    });
+    reads
+        .recv_timeout(TIMEOUT)
+        .unwrap()
+        .send(Ok(vec!["finance".into()]))
+        .unwrap();
+    assert!(reads.try_recv().is_err());
     Ok(())
 }
 

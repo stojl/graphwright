@@ -1,5 +1,6 @@
 //! Typed controls built from a single Graphwright view per egui render.
 
+pub use egui;
 pub use graphwright_session as session;
 mod binding;
 mod collection;
@@ -9,7 +10,7 @@ mod inputs;
 mod model_ui;
 mod presentation;
 pub use binding::Binding;
-pub use collection::{ConfigCollection, EditableCollection, RowActions};
+pub use collection::{CollectionEditor, ConfigCollection, EditableCollection, RowActions};
 pub use editors::{DefaultEditor, ParamEditor, Params};
 pub use host::{Host, HostBuilder, Notice};
 pub use inputs::{Inputs, ObservedNode, Placeholder};

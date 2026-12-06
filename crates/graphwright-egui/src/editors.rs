@@ -133,10 +133,17 @@ impl<'a, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, '_, M, T> {
     }
 }
 
+/// Opt application-owned value types into the standard text editor.
+///
+/// Each type must implement `Value`, `Display` and `FromStr` with a
+/// displayable parse error. Parsing and validation stay with the type.
+#[macro_export]
 macro_rules! text_editors {
     ($($type:ty),+ $(,)?) => {$(
-        impl DefaultEditor for $type {
-            fn edit<M: ModelDefinition>(editor: ParamEditor<'_, '_, '_, '_, M, Self>) -> Option<Response> {
+        impl $crate::DefaultEditor for $type {
+            fn edit<M: $crate::session::core::ModelDefinition>(
+                editor: $crate::ParamEditor<'_, '_, '_, '_, M, Self>,
+            ) -> ::core::option::Option<$crate::egui::Response> {
                 editor.text()
             }
         }

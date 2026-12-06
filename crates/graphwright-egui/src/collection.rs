@@ -1,5 +1,5 @@
 use crate::ModelUi;
-use egui::{Button, Response};
+use egui::{Align, Button, Key, Layout, Modifiers, Response};
 use graphwright_session::{
     ViewToken,
     core::{
@@ -76,6 +76,27 @@ where
     P: Clone + Send + 'static,
     T: Send + 'static,
 {
+    /// Use the standard add control and row presentation for this source.
+    pub fn editable<'label, N, F>(
+        self,
+        add_label: &'label str,
+        name: N,
+        value: F,
+    ) -> CollectionEditor<'view, 'label, M, C, T, P, N, F>
+    where
+        N: FnOnce(&str) -> String + Clone + Send + 'static,
+        F: Fn() -> T,
+    {
+        CollectionEditor {
+            collection: self,
+            add_label,
+            name,
+            value,
+            empty_text: "No entries",
+            move_hints: ["Move up.", "Move down."],
+        }
+    }
+
     pub fn add(&self, gw: &mut ModelUi<'_, '_, '_, M>, name: impl Into<String>, value: T) {
         let name = name.into();
         self.stage(gw, move |list| list.add(name, value).map(drop));
@@ -165,6 +186,93 @@ where
     }
 }
 
+/// Standard collection controls with application-defined row contents.
+///
+/// Use [`show`](Self::show) for a complete presentation, or call
+/// [`add_button`](Self::add_button) and [`show_rows`](Self::show_rows)
+/// separately to place the add control in an enclosing heading.
+pub struct CollectionEditor<'view, 'label, M: ModelDefinition, C, T, P, N, F> {
+    collection: EditableCollection<'view, M, C, T, P>,
+    add_label: &'label str,
+    name: N,
+    value: F,
+    empty_text: &'label str,
+    move_hints: [&'label str; 2],
+}
+
+impl<'view, 'label, M, C, T, P, N, F> CollectionEditor<'view, 'label, M, C, T, P, N, F>
+where
+    M: ModelDefinition,
+    M::Config: Clone + Send + Sync + 'static,
+    P: Clone + Send + 'static,
+    T: Send + 'static,
+    N: FnOnce(&str) -> String + Clone + Send + 'static,
+    F: Fn() -> T,
+{
+    /// Set the message shown when the captured collection has no members.
+    pub fn empty_text(mut self, text: &'label str) -> Self {
+        self.empty_text = text;
+        self
+    }
+
+    /// Set hover hints for the up and down buttons.
+    pub fn move_hints(mut self, up: &'label str, down: &'label str) -> Self {
+        self.move_hints = [up, down];
+        self
+    }
+
+    pub fn add_button(&self, gw: &mut ModelUi<'_, '_, '_, M>) -> Response {
+        self.collection
+            .add_button(gw, self.add_label, self.name.clone(), &self.value)
+    }
+
+    /// Show the add button followed by the rows or empty message.
+    pub fn show(
+        &self,
+        gw: &mut ModelUi<'_, '_, 'view, M>,
+        render: impl FnMut(
+            &mut ModelUi<'_, '_, 'view, M>,
+            ModuleEntry<'view, C>,
+            RowActions<'_, 'view, M, C, T, P>,
+        ),
+    ) {
+        self.add_button(gw);
+        self.show_rows(gw, render);
+    }
+
+    /// Show the standard row heading and structural buttons before each row's
+    /// custom content. The content runs in the member's stable scope.
+    pub fn show_rows(
+        &self,
+        gw: &mut ModelUi<'_, '_, 'view, M>,
+        mut render: impl FnMut(
+            &mut ModelUi<'_, '_, 'view, M>,
+            ModuleEntry<'view, C>,
+            RowActions<'_, 'view, M, C, T, P>,
+        ),
+    ) {
+        if self.collection.collection.is_empty() {
+            gw.ui.weak(self.empty_text);
+        }
+        self.collection.rows(gw, |gw, entry, actions| {
+            gw.ui.separator();
+            gw.horizontal(|gw| {
+                gw.ui.strong(entry.name());
+                gw.with_layout(Layout::right_to_left(Align::Center), |gw| {
+                    actions.remove_button(gw, "Remove");
+                    actions
+                        .move_button(gw, "Down", 1)
+                        .on_hover_text(self.move_hints[1]);
+                    actions
+                        .move_button(gw, "Up", -1)
+                        .on_hover_text(self.move_hints[0]);
+                });
+            });
+            render(gw, entry, actions);
+        });
+    }
+}
+
 /// Structural actions for one captured row.
 pub struct RowActions<'a, 'view, M: ModelDefinition, C, T, P> {
     collection: &'a EditableCollection<'view, M, C, T, P>,
@@ -185,6 +293,22 @@ where
                 .position
                 .checked_add_signed(offset)
                 .is_some_and(|index| index < self.collection.collection.len())
+    }
+
+    /// Stage Alt+Up or Alt+Down only while the supplied editor has focus.
+    /// Shortcuts at a movement boundary are left available to egui.
+    pub fn reorder_on_focus(&self, gw: &mut ModelUi<'_, '_, '_, M>, editor: Option<&Response>) {
+        if editor.is_some_and(Response::has_focus) {
+            for (key, offset) in [(Key::ArrowUp, -1), (Key::ArrowDown, 1)] {
+                if self.can_move(offset)
+                    && gw
+                        .ui
+                        .input_mut(|input| input.consume_key(Modifiers::ALT, key))
+                {
+                    self.move_by(gw, offset);
+                }
+            }
+        }
     }
 
     pub fn move_by(&self, gw: &mut ModelUi<'_, '_, '_, M>, offset: isize) {

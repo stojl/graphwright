@@ -1,7 +1,7 @@
 use super::*;
-use crate::domain::DepartmentId;
+use crate::domain::{CompanyId, DepartmentId};
 use graphwright::{
-    Engine, Scenario, Targets,
+    Engine, ModelDefinition, Result, Scenario, Targets,
     persistence::{ParamRecordState, ScenarioArtifact, read_json, write_json_atomic},
 };
 use graphwright_egui::session::Session;
@@ -295,7 +295,7 @@ fn domain_construction_parsing_and_decoding_enforce_the_same_bounds() {
 }
 
 #[test]
-fn rejected_text_edit_reports_the_headcount_error_and_preserves_the_draft() -> Result<()> {
+fn default_text_editor_rejects_invalid_headcount_and_commits_a_corrected_draft() -> Result<()> {
     let ctx = egui::Context::default();
     let host = Host::<Plan>::configured(Directory::new(Duration::ZERO).engine()?, Config::default)
         .build(&ctx)?;
@@ -318,27 +318,31 @@ fn rejected_text_edit_reports_the_headcount_error_and_preserves_the_draft() -> R
             });
         });
     });
-    let _ = ctx.run_ui(
-        egui::RawInput {
-            events: vec![egui::Event::Key {
-                key: egui::Key::Enter,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        },
-        |ui| {
-            host.show(ui, |gw| {
-                gw.param(headcount(gw.model()));
-            })
-        },
-    );
+    let press_enter = || {
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                host.show(ui, |gw| {
+                    gw.param(headcount(gw.model()));
+                })
+            },
+        );
+    };
+    press_enter();
+    assert_eq!(host.session().view().token(), start.token());
     let _ = ctx.run_ui(Default::default(), |ui| {
         host.show(ui, |gw| {
             assert!(gw.notice().is_some_and(|notice| notice.error));
-            gw.bind(headcount(gw.model())).edit(|_, binding| {
+            gw.bind(headcount(gw.model())).edit(|ui, binding| {
                 assert_eq!(binding.draft::<String>().map(String::as_str), Some("0"));
                 assert_eq!(binding.committed().get(), 8);
                 assert!(
@@ -346,9 +350,45 @@ fn rejected_text_edit_reports_the_headcount_error_and_preserves_the_draft() -> R
                         .error()
                         .is_some_and(|text| text.contains("between 1 and 10,000"))
                 );
+                binding.set_draft("12".to_owned());
+                ui.memory_mut(|memory| memory.request_focus(binding.id().with("text")));
             });
         });
     });
-    assert_eq!(host.session().view().token(), start.token());
+    press_enter();
+    let committed = host.session().view();
+    assert_ne!(committed.token(), start.token());
+    assert_eq!(committed.get(headcount(committed.model()))?.get(), 12);
+    Ok(())
+}
+
+#[test]
+fn nested_group_editors_with_the_same_local_key_have_distinct_widget_ids() -> Result<()> {
+    let ctx = egui::Context::default();
+    let engine = Directory::new(Duration::ZERO).engine()?;
+    let mut config = Config::default();
+    config.companies.get_mut("atlas")?.groups.insert(
+        "field",
+        "Field team",
+        GroupConfig::for_added_group(),
+    )?;
+    let host = Host::new(&ctx, engine.clone(), engine.create::<Plan>(config)?)?;
+    let mut widgets = Vec::new();
+    let _ = ctx.run_ui(Default::default(), |ui| {
+        widgets.clear();
+        host.show(ui, |gw| {
+            gw.each(&gw.model().companies, |gw, company| {
+                gw.collection(&company.module().groups, company_groups(company.key()))
+                    .editable("Add group", str::to_owned, GroupConfig::for_added_group)
+                    .show(gw, |gw, group, _| {
+                        if group.key() == "field" {
+                            widgets.push(gw.param(group.module().headcount).unwrap().id);
+                        }
+                    });
+            });
+        });
+    });
+    assert_eq!(widgets.len(), 2);
+    assert_ne!(widgets[0], widgets[1]);
     Ok(())
 }

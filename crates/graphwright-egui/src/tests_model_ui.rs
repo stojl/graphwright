@@ -46,68 +46,94 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
     let before = host.session().view();
     let original_module = before.model().groups.get("a")?.module_id().clone();
     let editor_id = Cell::new(None);
-    let render = |ui: &mut Ui, move_group: bool, expect_position| {
+    let render = |ui: &mut Ui, expect_position, focus_editor: bool, discard: bool| {
         host.show(ui, |gw| {
             let model = gw.model();
-            gw.with_ui(
-                |ui, render| {
-                    egui::Frame::group(ui.style())
-                        .show(ui, |ui| egui::ScrollArea::vertical().show(ui, render))
-                },
-                |gw| {
-                    let collection = gw.collection(&model.groups, source());
-                    collection.rows(gw, |gw, entry, actions| {
-                        if entry.key() == "a" {
-                            let param = entry.module().size;
-                            let response = gw
-                                .bind(param)
-                                .edit(|ui, binding| {
-                                    let mut text = binding
-                                        .draft::<String>()
-                                        .cloned()
-                                        .unwrap_or_else(|| binding.committed().to_string());
-                                    let id = binding.id();
-                                    if expect_position == 0 && !move_group {
-                                        binding.set_draft("28".to_owned());
-                                        editor_id.set(Some(id));
-                                    } else {
-                                        assert_eq!(editor_id.get(), Some(id));
-                                        assert_eq!(
-                                            binding.draft::<String>().map(String::as_str),
-                                            Some("28")
-                                        );
-                                    }
-                                    assert_eq!(entry.position(), expect_position);
-                                    assert_eq!(binding.committed(), &2);
-                                    assert_eq!(entry.module_id(), &original_module);
-                                    ui.add(egui::TextEdit::singleline(&mut text).id(id))
-                                })
-                                .unwrap();
-                            if expect_position == 0 && !move_group {
-                                response.request_focus();
-                            } else {
-                                assert!(response.has_focus());
-                            }
-                            if move_group {
-                                assert!(actions.can_move(1));
-                                actions.move_by(gw, 1);
-                            }
-                            gw.bind(param)
-                                .placement("another editor")
-                                .edit(|_, binding| {
-                                    assert_ne!(Some(binding.id()), editor_id.get());
-                                    assert!(binding.draft::<String>().is_none());
-                                    assert_eq!(binding.committed(), &2);
-                                });
+            let collection =
+                gw.collection(&model.groups, source())
+                    .editable("Add group", str::to_owned, || 1);
+            collection.show(gw, |gw, entry, actions| {
+                if entry.key() != "a" {
+                    return;
+                }
+                let param = entry.module().size;
+                let response = gw
+                    .bind(param)
+                    .edit(|ui, binding| {
+                        let id = binding.id();
+                        if editor_id.get().is_none() {
+                            binding.set_draft("28".to_owned());
+                            editor_id.set(Some(id));
+                        }
+                        assert_eq!(editor_id.get(), Some(id));
+                        assert_eq!(entry.position(), expect_position);
+                        assert_eq!(binding.committed(), &2);
+                        assert_eq!(entry.module_id(), &original_module);
+                        let mut text = binding.draft::<String>().unwrap().clone();
+                        assert_eq!(text, "28");
+                        ui.add(egui::TextEdit::singleline(&mut text).id(id))
+                    })
+                    .unwrap();
+                gw.bind(param)
+                    .placement("another editor")
+                    .edit(|ui, binding| {
+                        assert_ne!(Some(binding.id()), editor_id.get());
+                        assert!(binding.draft::<String>().is_none());
+                        assert_eq!(binding.committed(), &2);
+                        let other = ui.button("Other control");
+                        if !focus_editor {
+                            other.request_focus();
                         }
                     });
-                },
-            );
+                // Keep focus after the move without requesting it a second time.
+                if focus_editor && !response.has_focus() && expect_position == 0 && !discard {
+                    response.request_focus();
+                }
+                assert_eq!(response.has_focus(), focus_editor);
+                assert_eq!(actions.can_move(-1), expect_position == 1);
+                assert_eq!(actions.can_move(1), expect_position == 0);
+                actions.reorder_on_focus(gw, Some(&response));
+                if discard {
+                    gw.ui
+                        .ctx()
+                        .request_discard("exercise shortcut across passes");
+                    assert_eq!(host.session().view().token(), before.token());
+                }
+            });
         });
     };
-    let _ = ctx.run_ui(input(500.0, 0.0, vec![]), |ui| render(ui, false, 0));
-    let _ = ctx.run_ui(input(500.0, 0.01, vec![]), |ui| render(ui, true, 0));
-    let _ = ctx.run_ui(input(500.0, 0.02, vec![]), |ui| render(ui, false, 1));
+    let shortcut = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::ALT,
+    };
+    let _ = ctx.run_ui(input(500.0, 0.0, vec![]), |ui| render(ui, 0, false, false));
+    let _ = ctx.run_ui(
+        input(500.0, 0.01, vec![shortcut(egui::Key::ArrowDown)]),
+        |ui| {
+            render(ui, 0, false, false);
+        },
+    );
+    assert_eq!(host.session().view().token(), before.token());
+    let _ = ctx.run_ui(input(500.0, 0.02, vec![]), |ui| render(ui, 0, true, false));
+    let _ = ctx.run_ui(
+        input(500.0, 0.03, vec![shortcut(egui::Key::ArrowUp)]),
+        |ui| {
+            render(ui, 0, true, false);
+            assert!(ui.input(|input| input.key_pressed(egui::Key::ArrowUp)));
+        },
+    );
+    assert_eq!(host.session().view().token(), before.token());
+    let output = ctx.run_ui(
+        input(500.0, 0.04, vec![shortcut(egui::Key::ArrowDown)]),
+        |ui| {
+            render(ui, 0, true, true);
+        },
+    );
+    assert_eq!(output.platform_output.num_completed_passes, 2);
+    let _ = ctx.run_ui(input(500.0, 0.05, vec![]), |ui| render(ui, 1, true, false));
     let moved = host.session().view();
     assert_eq!(
         moved
@@ -119,7 +145,7 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
         ["b", "a"]
     );
 
-    let _ = ctx.run_ui(input(500.0, 0.03, vec![]), |ui| {
+    let _ = ctx.run_ui(input(500.0, 0.06, vec![]), |ui| {
         host.show(ui, |gw| {
             let groups = &gw.model().groups;
             let source = ConfigCollection::new(
@@ -131,7 +157,7 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
         });
     });
     assert_eq!(host.session().view().token(), moved.token());
-    let _ = ctx.run_ui(input(500.0, 0.04, vec![]), |ui| {
+    let _ = ctx.run_ui(input(500.0, 0.07, vec![]), |ui| {
         host.show(ui, |gw| {
             assert!(gw.notice().is_some_and(
                     |notice| notice.error && notice.message.contains("does not match")
@@ -143,7 +169,7 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
         });
     });
     assert_eq!(host.session().view().token(), moved.token());
-    let _ = ctx.run_ui(input(500.0, 0.05, vec![]), |ui| {
+    let _ = ctx.run_ui(input(500.0, 0.08, vec![]), |ui| {
         host.show(ui, |gw| {
             assert!(gw.notice().is_some_and(
                 |notice| notice.error && notice.message.contains("one structural action")
@@ -167,7 +193,7 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
         (entries[1].name(), entries[1].module_id()),
         ("Renamed", &original_module)
     );
-    let _ = ctx.run_ui(input(500.0, 0.06, vec![]), |ui| {
+    let _ = ctx.run_ui(input(500.0, 0.09, vec![]), |ui| {
         host.show(ui, |gw| {
             let groups = &gw.model().groups;
             gw.collection(groups, source())
@@ -185,7 +211,7 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
         new: None,
         open: None,
     };
-    let _ = ctx.run_ui(input(500.0, 0.07, vec![]), |ui| {
+    let _ = ctx.run_ui(input(500.0, 0.10, vec![]), |ui| {
         let mut frame = bindings.frame(&active);
         let mut gw = ModelUi::new(ui, &mut frame, None, &files);
         let stale = gw.collection(&moved.model().groups, source());

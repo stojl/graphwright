@@ -24,13 +24,10 @@ fn main() -> eframe::Result {
         });
         host.show(ui, |gw| {
             let model = gw.model();
-            gw.with_ui(
-                |ui, render| egui::ScrollArea::vertical().show(ui, |ui| render(ui)),
-                |gw| {
-                    gw.params((model.headcount, model.budget));
-                    gw.value(model.allocation);
-                },
-            );
+            gw.scroll_area(egui::ScrollArea::vertical(), |gw| {
+                gw.params((model.headcount, model.budget));
+                gw.value(model.allocation);
+            });
         });
     })
 }

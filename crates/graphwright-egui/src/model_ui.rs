@@ -1,5 +1,5 @@
 use crate::{Frame, Notice, host::FileActions};
-use egui::{Color32, Response, Ui};
+use egui::{Color32, InnerResponse, Response, Ui, scroll_area::ScrollAreaOutput};
 use graphwright_session::{
     Commands, Status, View,
     core::{
@@ -59,6 +59,98 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
                 self.files,
             )))
         })
+    }
+
+    // The native containers below take FnOnce content and always render it.
+
+    /// Render a native horizontal layout within the captured view.
+    pub fn horizontal<R>(
+        &mut self,
+        content: impl FnOnce(&mut ModelUi<'_, '_, 'view, M>) -> R,
+    ) -> InnerResponse<R> {
+        self.with_ui(
+            |ui, render| ui.horizontal(|ui| render(ui).unwrap()),
+            content,
+        )
+    }
+
+    /// Render a native horizontal layout that wraps at the available width.
+    pub fn horizontal_wrapped<R>(
+        &mut self,
+        content: impl FnOnce(&mut ModelUi<'_, '_, 'view, M>) -> R,
+    ) -> InnerResponse<R> {
+        self.with_ui(
+            |ui, render| ui.horizontal_wrapped(|ui| render(ui).unwrap()),
+            content,
+        )
+    }
+
+    /// Render a native vertical layout within the captured view.
+    pub fn vertical<R>(
+        &mut self,
+        content: impl FnOnce(&mut ModelUi<'_, '_, 'view, M>) -> R,
+    ) -> InnerResponse<R> {
+        self.with_ui(|ui, render| ui.vertical(|ui| render(ui).unwrap()), content)
+    }
+
+    /// Render the contents with the supplied native layout.
+    pub fn with_layout<R>(
+        &mut self,
+        layout: egui::Layout,
+        content: impl FnOnce(&mut ModelUi<'_, '_, 'view, M>) -> R,
+    ) -> InnerResponse<R> {
+        self.with_ui(
+            |ui, render| ui.with_layout(layout, |ui| render(ui).unwrap()),
+            content,
+        )
+    }
+
+    /// Render the contents in a native egui frame.
+    pub fn frame<R>(
+        &mut self,
+        frame: egui::Frame,
+        content: impl FnOnce(&mut ModelUi<'_, '_, 'view, M>) -> R,
+    ) -> InnerResponse<R> {
+        self.with_ui(
+            |ui, render| frame.show(ui, |ui| render(ui).unwrap()),
+            content,
+        )
+    }
+
+    /// Render a native scroll area, returning its content and scroll state.
+    pub fn scroll_area<R>(
+        &mut self,
+        area: egui::ScrollArea,
+        content: impl FnOnce(&mut ModelUi<'_, '_, 'view, M>) -> R,
+    ) -> ScrollAreaOutput<R> {
+        self.with_ui(
+            |ui, render| area.show(ui, |ui| render(ui).unwrap()),
+            content,
+        )
+    }
+
+    /// Show a side, top or bottom panel inside the current native UI.
+    pub fn panel<R>(
+        &mut self,
+        panel: egui::Panel,
+        content: impl FnOnce(&mut ModelUi<'_, '_, 'view, M>) -> R,
+    ) -> InnerResponse<R> {
+        self.with_ui(
+            |ui, render| panel.show_inside(ui, |ui| render(ui).unwrap()),
+            content,
+        )
+    }
+
+    /// Show a central panel inside the current native UI.
+    pub fn central_panel<R>(
+        &mut self,
+        panel: egui::CentralPanel,
+        content: impl FnOnce(&mut ModelUi<'_, '_, 'view, M>) -> R,
+    ) -> InnerResponse<R> {
+        self.with_ui(
+            |ui, render| panel.show_inside(ui, |ui| render(ui).unwrap()),
+            content,
+        )
     }
 
     /// Traverse in captured order with a stable module scope for each row.
@@ -140,14 +232,11 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
                 .id_salt("graphwright_file_path")
                 .desired_width(f32::INFINITY),
         );
-        self.with_ui(
-            |ui, render| ui.horizontal(|ui| render(ui)),
-            |gw| {
-                gw.new_button("New");
-                gw.open_button("Open", path);
-                gw.save_button("Save", path);
-            },
-        );
+        self.horizontal(|gw| {
+            gw.new_button("New");
+            gw.open_button("Open", path);
+            gw.save_button("Save", path);
+        });
     }
 
     pub fn new_button(&mut self, label: &str) -> Response
