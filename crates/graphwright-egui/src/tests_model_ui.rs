@@ -46,6 +46,8 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
     let before = host.session().view();
     let original_module = before.model().groups.get("a")?.module_id().clone();
     let editor_id = Cell::new(None);
+    let row_id = Cell::new(None);
+    let button_id = Cell::new(None);
     let render = |ui: &mut Ui, expect_position, focus_editor: bool, discard: bool| {
         host.show(ui, |gw| {
             let model = gw.model();
@@ -56,6 +58,8 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
                 if entry.key() != "a" {
                     return;
                 }
+                let id = gw.ui.unique_id();
+                assert_eq!(row_id.replace(Some(id)).unwrap_or(id), id);
                 let param = entry.module().size;
                 let response = gw
                     .bind(param)
@@ -81,6 +85,10 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
                         assert!(binding.draft::<String>().is_none());
                         assert_eq!(binding.committed(), &2);
                         let other = ui.button("Other control");
+                        assert_eq!(
+                            button_id.replace(Some(other.id)).unwrap_or(other.id),
+                            other.id
+                        );
                         if !focus_editor {
                             other.request_focus();
                         }

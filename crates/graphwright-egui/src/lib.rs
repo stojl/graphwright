@@ -18,7 +18,7 @@ pub use model_ui::ModelUi;
 pub use presentation::TextCommit;
 
 use binding::Control;
-use egui::{Id, Ui};
+use egui::{Id, Ui, UiBuilder};
 use presentation::Busy;
 use session::{
     Commands, Generation, ResultView, Session, View,
@@ -79,16 +79,19 @@ pub struct Frame<'a, M: ModelDefinition> {
 
 impl<'a, M: ModelDefinition> Frame<'a, M> {
     /// Scope widgets to a stable module identity and the active model lifetime.
+    /// Use distinct parent UI IDs to show the same module in multiple places.
     pub fn scope<R>(
         &mut self,
         ui: &mut Ui,
         module: &ModuleId,
         render: impl FnOnce(&mut Ui, &mut Self) -> R,
     ) -> R {
-        ui.push_id((self.view.token().generation, module), |ui| {
-            render(ui, self)
-        })
-        .inner
+        let salt = Id::new((self.view.token().generation, module));
+        let id = ui.make_persistent_id(salt);
+        // Keep push_id's persistent ID and use it for the child UI itself.
+        // This keeps native widget IDs independent of the row's position.
+        ui.scope_builder(UiBuilder::new().id(id), |ui| render(ui, self))
+            .inner
     }
 
     /// Declare typed demand and inspect the state from this frame's snapshot.
