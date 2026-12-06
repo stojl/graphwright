@@ -139,9 +139,6 @@ impl ModelDefinition for VersionedParam {
         let account = builder.module(&root, "account", "account", "account")?;
         builder.module_schema_version(&account, version)?;
         let value = entry(builder, &account, "amount")?;
-        builder.validate_candidate(&account, "nonnegative", (value,), |amount: &i64| {
-            (*amount >= 0).then_some(()).ok_or("negative amount")
-        })?;
         Ok(Self { value })
     }
 }
@@ -201,8 +198,15 @@ fn candidate_initializer_can_replace_an_incompatible_slot() -> Result<()> {
     };
     assert!(engine.reconfigure(&old, update, |_| Ok(())).is_err());
     assert!(matches!(
-        engine.reconfigure(&old, update, |tx| tx.set(tx.model().value, -1)),
-        Err(Error::Validation(_))
+        engine.reconfigure(&old, update, |tx| {
+            let value = tx.model().value;
+            tx.set(value, -1)?;
+            if *tx.get(value)? < 0 {
+                return Err(Error::State("negative candidate amount".into()));
+            }
+            Ok(())
+        }),
+        Err(Error::State(message)) if message == "negative candidate amount"
     ));
     assert_eq!(*old.get(old.model().value)?, 12);
     Ok(())
@@ -309,47 +313,6 @@ fn upgrading_a_removed_account_retires_its_key() -> Result<()> {
     let state = engine.restore::<EvolvingAccounts<3>>(&recovered.scenario)?;
     assert!(state.graph().description().find("headcount").is_some());
     Ok(())
-}
-
-module! {
-    ValidationScope() {
-        param a: i64;
-        param b: i64 = 10;
-        validate bounds = valid_bounds(a, b);
-        param isolated: i64 = 20;
-        pub node unrelated: i64 = double(isolated);
-    }
-}
-
-fn valid_bounds(low: &i64, high: &i64) -> std::result::Result<(), &'static str> {
-    if low <= high {
-        Ok(())
-    } else {
-        Err("invalid bounds")
-    }
-}
-
-#[test]
-fn unrelated_request_omits_pending_validation() -> Result<()> {
-    let engine = Engine::new();
-    let scenario = engine.create::<ValidationScope>(())?;
-    assert_eq!(scenario.pending_validations(), ["bounds"]);
-    let computed = engine.evaluate(&scenario, scenario.model().unrelated)?;
-    assert!(computed.snapshot().pending_validations.is_empty());
-    Ok(())
-}
-
-#[test]
-fn late_incoming_port_cannot_shadow_a_validator_path() {
-    let built = Graph::build(|builder| {
-        let root = builder.root("root", "Root", "root")?;
-        let low = builder.param(&root, "low", "low", Some(1_i64), ParamOptions::default())?;
-        let high = builder.param(&root, "high", "high", Some(2_i64), ParamOptions::default())?;
-        builder.validate_candidate(&root, "bounds", (low, high), valid_bounds)?;
-        let port = builder.incoming::<i64>(&root, "bounds")?;
-        builder.bind(port, low)
-    });
-    assert!(built.is_err());
 }
 
 #[test]

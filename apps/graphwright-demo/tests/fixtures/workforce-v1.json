@@ -1,0 +1,212 @@
+{
+  "format_version": 2,
+  "model_definition": "workforce-plan@1",
+  "model_schema_version": 1,
+  "configuration_schema": "workforce-plan-configuration@1",
+  "lineage": "061cf666-9213-49ea-0000-00000000000a",
+  "implementation": "graphwright-demo@0.1.0",
+  "configuration": {
+    "companies": [
+      {
+        "groups": [
+          {
+            "key": "office",
+            "name": "Office team"
+          },
+          {
+            "key": "field",
+            "name": "Field team"
+          }
+        ],
+        "key": "northwind",
+        "name": "Northwind"
+      },
+      {
+        "groups": [
+          {
+            "key": "service",
+            "name": "Service team"
+          }
+        ],
+        "key": "atlas",
+        "name": "Atlas"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "id": "/m4:plan",
+      "definition": "workforce-plan@1",
+      "schema_version": 1,
+      "members": null
+    },
+    {
+      "id": "/m4:plan/m9:companies",
+      "definition": "collection@1",
+      "schema_version": 1,
+      "members": [
+        "/m4:plan/m9:companies/m9:northwind",
+        "/m4:plan/m9:companies/m5:atlas"
+      ]
+    },
+    {
+      "id": "/m4:plan/m9:companies/m5:atlas",
+      "definition": "workforce-company@1",
+      "schema_version": 1,
+      "members": null
+    },
+    {
+      "id": "/m4:plan/m9:companies/m5:atlas/m6:groups",
+      "definition": "collection@1",
+      "schema_version": 1,
+      "members": [
+        "/m4:plan/m9:companies/m5:atlas/m6:groups/m7:service"
+      ]
+    },
+    {
+      "id": "/m4:plan/m9:companies/m5:atlas/m6:groups/m7:service",
+      "definition": "workforce-group@1",
+      "schema_version": 1,
+      "members": null
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind",
+      "definition": "workforce-company@1",
+      "schema_version": 1,
+      "members": null
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/m6:groups",
+      "definition": "collection@1",
+      "schema_version": 1,
+      "members": [
+        "/m4:plan/m9:companies/m9:northwind/m6:groups/m6:office",
+        "/m4:plan/m9:companies/m9:northwind/m6:groups/m5:field"
+      ]
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/m6:groups/m5:field",
+      "definition": "workforce-group@1",
+      "schema_version": 1,
+      "members": null
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/m6:groups/m6:office",
+      "definition": "workforce-group@1",
+      "schema_version": 1,
+      "members": null
+    }
+  ],
+  "params": [
+    {
+      "id": "/m4:plan/m9:companies/m5:atlas/m6:groups/m7:service/n10:department",
+      "schema": "workforce-department-id@1",
+      "state": {
+        "state": "present",
+        "value": "operations"
+      }
+    },
+    {
+      "id": "/m4:plan/m9:companies/m5:atlas/m6:groups/m7:service/n9:headcount",
+      "schema": "u32@1",
+      "state": {
+        "state": "present",
+        "value": 13
+      }
+    },
+    {
+      "id": "/m4:plan/m9:companies/m5:atlas/n4:code",
+      "schema": "workforce-company-id@1",
+      "state": {
+        "state": "present",
+        "value": "atlas"
+      }
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/m6:groups/m5:field/n10:department",
+      "schema": "workforce-department-id@1",
+      "state": {
+        "state": "present",
+        "value": "research"
+      }
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/m6:groups/m5:field/n9:headcount",
+      "schema": "u32@1",
+      "state": {
+        "state": "present",
+        "value": 21
+      }
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/m6:groups/m6:office/n10:department",
+      "schema": "workforce-department-id@1",
+      "state": {
+        "state": "present",
+        "value": "support"
+      }
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/m6:groups/m6:office/n9:headcount",
+      "schema": "u32@1",
+      "state": {
+        "state": "present",
+        "value": 34
+      }
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/n4:code",
+      "schema": "workforce-company-id@1",
+      "state": {
+        "state": "present",
+        "value": "atlas"
+      }
+    },
+    {
+      "id": "/m4:plan/n6:budget",
+      "schema": "u32@1",
+      "state": {
+        "state": "present",
+        "value": 1625
+      }
+    }
+  ],
+  "entries": [
+    {
+      "id": "/m4:plan/m9:companies/m5:atlas/m6:groups/m7:service/n10:allocation",
+      "kind": "computed",
+      "schema": "u64@1"
+    },
+    {
+      "id": "/m4:plan/m9:companies/m5:atlas/n11:departments",
+      "kind": "computed"
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/m6:groups/m5:field/n10:allocation",
+      "kind": "computed",
+      "schema": "u64@1"
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/m6:groups/m6:office/n10:allocation",
+      "kind": "computed",
+      "schema": "u64@1"
+    },
+    {
+      "id": "/m4:plan/m9:companies/m9:northwind/n11:departments",
+      "kind": "computed"
+    }
+  ],
+  "retired": {
+    "nodes": [
+      "/m4:plan/m9:companies/m9:northwind/m6:groups/m32:f257552549fa45c8bfd990f791dc1d17/n10:allocation",
+      "/m4:plan/m9:companies/m9:northwind/m6:groups/m32:f257552549fa45c8bfd990f791dc1d17/n10:department",
+      "/m4:plan/m9:companies/m9:northwind/m6:groups/m32:f257552549fa45c8bfd990f791dc1d17/n9:headcount"
+    ],
+    "modules": [
+      "/m4:plan/m9:companies/m9:northwind/m6:groups/m32:f257552549fa45c8bfd990f791dc1d17"
+    ]
+  },
+  "migrations": [],
+  "module_migrations": [],
+  "param_migration_history": {}
+}

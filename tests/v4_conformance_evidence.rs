@@ -1,9 +1,8 @@
 use graphwright::{
-    Engine, Error, Graph, GraphBuilder, LiveHistory, ModelDefinition, Node, Param, Result, Targets,
-    Value,
+    Engine, Error, Graph, GraphBuilder, LiveHistory, ModelDefinition, Node, Result, Targets, Value,
     audit::{Alignment, Status},
     engine::{ExecutionSettings, LiveRetention, Outcome, RestorePolicy, RunRequest, SourceKind},
-    graph::{BuildCompatibility, BuildLimits, NodeOptions, ParamOptions, ValidationKind},
+    graph::{BuildCompatibility, BuildLimits, NodeOptions, ParamOptions},
     module,
 };
 use std::collections::BTreeSet;
@@ -90,119 +89,55 @@ fn nested_configuration_round_trips_or_rejects_lossy_encodings() -> Result<()> {
     Ok(())
 }
 
-struct Rules {
-    low: Param<i64>,
-    upper: Param<i64>,
-}
-
-impl ModelDefinition for Rules {
-    type Config = bool;
-
-    fn build(builder: &mut GraphBuilder, changed: bool) -> Result<Self> {
-        let root = builder.root("rules", "Rules", "rules")?;
-        let low = builder.param(&root, "low", "low", Some(0), ParamOptions::default())?;
-        let upper = builder.param::<i64>(&root, "upper", "upper", None, ParamOptions::default())?;
-        let version = if changed { "bounds@2" } else { "bounds@1" };
-        builder.validate_candidate_versioned(
-            &root,
-            "bounds",
-            version,
-            (low, upper),
-            |low: &i64, upper: &i64| (low <= upper).then_some(()).ok_or("reversed"),
-        )?;
-        builder.validate_absence(
-            &root,
-            "missing_upper",
-            "missing-upper@1",
-            Targets::new().with(low).with(upper),
-            move |sources| {
-                if sources.get(upper)?.is_none()
-                    && sources.get(low)?.is_some_and(|value| *value > 10)
-                {
-                    return Err(Error::State("upper required above 10".into()));
-                }
-                Ok(())
-            },
-        )?;
-        builder.validate_structure(&root, "nonempty", "nonempty@1", 2_u32, |count| {
-            (*count > 0)
-                .then_some(())
-                .ok_or_else(|| Error::State("empty".into()))
-        })?;
-        Ok(Self { low, upper })
-    }
-}
-
 #[test]
-fn validation_modes_and_implementation_versions_appear_in_manifests() -> Result<()> {
+fn legacy_rule_metadata_can_be_read_as_graph_and_execution_evidence() -> Result<()> {
     let engine = Engine::new();
-    let baseline = engine.create::<Rules>(false)?;
-    assert_eq!(baseline.pending_validations(), ["bounds"]);
-    assert!(matches!(
-        baseline.check_complete(),
-        Err(Error::Incomplete { .. })
-    ));
-    assert!(matches!(
-        engine.edit(&baseline, |tx| tx.set(tx.model().low, 11)),
-        Err(Error::Validation(rules)) if rules[0].path == "missing_upper" && rules[0].affected.len() == 2
-    ));
-    let next = engine.reconfigure(
-        &baseline,
-        |changed| {
-            *changed = true;
-            Ok(())
-        },
-        |tx| tx.set(tx.model().upper, 20),
-    )?;
-    next.check_complete()?;
-    let old = baseline.manifest();
-    let new = next.manifest();
-    assert_eq!(old.topology.validations, new.topology.validations);
-    assert_eq!(
-        old.topology.validation_rules["bounds"].id,
-        new.topology.validation_rules["bounds"].id
-    );
-    assert_ne!(
-        old.topology.validation_rules["bounds"].implementation,
-        new.topology.validation_rules["bounds"].implementation
-    );
-    assert_eq!(
-        new.topology.validation_rules["missing_upper"].kind,
-        ValidationKind::AbsenceAware
-    );
-    assert_eq!(
-        new.topology.validation_rules["nonempty"].structural_facts,
-        Some(2.into())
-    );
-    assert!(new.topology.inspect("bounds").is_some());
-    assert!(matches!(
-        Graph::build(|builder| {
-            let root = builder.root("empty", "Empty", "empty")?;
-            builder.validate_structure(&root, "nonempty", "nonempty@1", 0_usize, |_| {
-                Err(Error::State("empty collection".into()))
-            })
-        }),
-        Err(Error::Build(message)) if message.contains("structural validator nonempty")
-    ));
+    let scenario = engine.create::<ReadinessModel>(())?;
+    let manifest = scenario.manifest();
+    let mut legacy = serde_json::to_value(&manifest)?;
+    legacy["topology"]["validations"] = serde_json::json!({"bounds": []});
+    legacy["topology"]["validation_rules"] = serde_json::json!({
+        "bounds": {"id": "/m4:plan/v6:bounds", "kind": "RequirePresent"}
+    });
+    let decoded: graphwright::persistence::ModelManifest = serde_json::from_value(legacy)?;
+    assert_eq!(decoded, manifest);
+    assert!(decoded.topology.inspect("bounds").is_none());
+    let output = serde_json::to_value(decoded)?;
+    assert!(output["topology"].get("validations").is_none());
+    assert!(output["topology"].get("validation_rules").is_none());
+
+    let run = engine.run_all(&scenario)?;
+    let current = serde_json::to_value(run.snapshot())?;
+    assert!(current.get("pending_validations").is_none());
+    let mut legacy = current.clone();
+    legacy["pending_validations"] = serde_json::json!(["bounds"]);
+    let decoded: graphwright::engine::Snapshot = serde_json::from_value(legacy)?;
+    assert_eq!(serde_json::to_value(decoded)?, current);
     Ok(())
 }
 
 #[test]
-fn port_and_validation_collisions_report_both_declarations() {
+fn port_and_param_collisions_report_both_declarations() {
     for port_first in [true, false] {
         let graph = Graph::build(|builder| {
             let root = builder.root("root", "Root", "root")?;
             if port_first {
                 builder.incoming::<i64>(&root, "bounds")?;
             }
-            builder.validate_candidate(&root, "bounds", (), || Ok::<_, &'static str>(()))?;
+            builder.param(
+                &root,
+                "bounds",
+                "bounds",
+                Some(0_i64),
+                ParamOptions::default(),
+            )?;
             if !port_first {
                 builder.incoming::<i64>(&root, "bounds")?;
             }
             Ok(())
         });
         assert!(
-            matches!(graph, Err(Error::Build(message)) if message.contains("bounds") && message.contains("validation rule") && message.contains("incoming port"))
+            matches!(graph, Err(Error::Build(message)) if message.contains("bounds") && message.contains("param") && message.contains("incoming port"))
         );
     }
 }
@@ -309,9 +244,10 @@ fn live_checkpoint_preserves_current_evidence_and_checks_configuration_encoding(
     };
     let live = LiveHistory::configured_with_retention(Some(1.0), compiler, retention)?;
     let run = live.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    let encoded = serde_json::to_vec(&live.checkpoint())?;
+    let mut encoded = serde_json::to_value(live.checkpoint())?;
+    encoded["revisions"][0]["topology"]["validations"] = serde_json::json!({});
     let restored =
-        LiveHistory::reopen_with_retention(serde_json::from_slice(&encoded)?, compiler, retention)?;
+        LiveHistory::reopen_with_retention(serde_json::from_value(encoded)?, compiler, retention)?;
     assert!(restored.executions().is_empty());
     assert_eq!(restored.view().latest.unwrap().id, run.snapshot.id);
     let invalid = LiveHistory::configured(Some(f64::INFINITY), compiler)?;

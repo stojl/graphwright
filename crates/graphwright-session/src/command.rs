@@ -2,9 +2,10 @@ use crate::{Session, View, ViewToken, check_token, restore};
 use graphwright::{
     Engine, Error, ModelDefinition, Node, NodeId, Param, Result, Scenario, Transaction, Value,
     engine::ValueVersionId,
+    persistence::{ScenarioArtifact, read_json},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{cell::Cell, collections::BTreeMap, path::PathBuf, sync::Arc};
 
 type Apply<M> = Box<dyn FnOnce(&Scenario<M>, &mut Transaction<M>) -> Result<()> + Send>;
 type Structure<M> =
@@ -124,6 +125,16 @@ impl<M: ModelDefinition> Commands<M> {
     ) where
         M::Config: Clone + Send + Sync + 'static,
     {
+        self.configure_candidate(configure, move |tx, ()| initialize(tx));
+    }
+
+    fn configure_candidate<T>(
+        &mut self,
+        configure: impl FnOnce(&mut M::Config) -> Result<T> + Send + 'static,
+        initialize: impl FnOnce(&mut Transaction<M>, T) -> Result<()> + Send + 'static,
+    ) where
+        M::Config: Clone + Send + Sync + 'static,
+    {
         if self.structure.is_some() {
             self.reject(Error::Conflict(
                 "Submit one structural action at a time.".into(),
@@ -131,16 +142,40 @@ impl<M: ModelDefinition> Commands<M> {
             return;
         }
         self.structure = Some(Box::new(move |engine, base, changes| {
-            engine.reconfigure_with(
+            let expected = Cell::new(None);
+            engine.reconfigure(
                 base,
-                configure,
-                |_| Ok(()),
+                |config| {
+                    expected.set(Some(configure(config)?));
+                    Ok(())
+                },
                 |tx| {
-                    initialize(tx)?;
+                    initialize(tx, expected.take().expect("configured candidate"))?;
                     changes.apply(base, tx)
                 },
             )
         }));
+    }
+
+    /// Stage a configuration change that uses ordinary construction defaults
+    /// for new parameters and preserves compatible committed values.
+    pub fn edit_config(&mut self, edit: impl FnOnce(&mut M::Config) -> Result<()> + Send + 'static)
+    where
+        M::Config: Clone + Send + Sync + 'static,
+    {
+        self.configure(edit, |_| Ok(()));
+    }
+
+    /// Stage a configuration-only edit with a check against the compiled
+    /// candidate. The edit can return information expected by the check.
+    pub fn edit_config_checked<T>(
+        &mut self,
+        edit: impl FnOnce(&mut M::Config) -> Result<T> + Send + 'static,
+        check: impl FnOnce(&Transaction<M>, T) -> Result<()> + Send + 'static,
+    ) where
+        M::Config: Clone + Send + Sync + 'static,
+    {
+        self.configure_candidate(edit, move |tx, expected| check(tx, expected));
     }
 
     pub fn new_model(
@@ -157,7 +192,27 @@ impl<M: ModelDefinition> Commands<M> {
     where
         M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
     {
-        let path = path.into();
+        self.open_file(path.into(), |engine, path| restore::<M>(engine, path));
+    }
+
+    /// Open with an application-supplied artifact policy, such as an explicit
+    /// upgrade. Publication uses the usual exclusive replacement command.
+    pub fn open_with(
+        &mut self,
+        path: impl Into<PathBuf>,
+        restore: impl FnOnce(&Engine, &ScenarioArtifact) -> Result<Scenario<M>> + Send + 'static,
+    ) {
+        self.open_file(path.into(), |engine, path| {
+            let artifact = read_json(std::fs::File::open(path)?)?;
+            restore(engine, &artifact)
+        });
+    }
+
+    fn open_file(
+        &mut self,
+        path: PathBuf,
+        restore: impl FnOnce(&Engine, &std::path::Path) -> Result<Scenario<M>> + Send + 'static,
+    ) {
         let message = format!("Opened {}", path.display());
         self.file(File::Replace(
             Box::new(move |engine| restore(engine, &path)),

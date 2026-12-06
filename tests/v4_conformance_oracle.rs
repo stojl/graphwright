@@ -74,11 +74,11 @@ fn checksum(demands: &[(&str, &i64)]) -> i64 {
     })
 }
 
-fn capacity_valid(capacity: &i64) -> std::result::Result<(), &'static str> {
+fn check_capacity(capacity: &i64) -> Result<()> {
     if *capacity >= 0 {
         Ok(())
     } else {
-        Err("negative capacity")
+        Err(Error::State("negative capacity".into()))
     }
 }
 
@@ -150,7 +150,6 @@ impl ModelDefinition for Allocation {
             [fallback.node(), weighted],
             |choice| usize::from(*choice),
         )?;
-        builder.validate_candidate(&root, "nonnegative_capacity", (capacity,), capacity_valid)?;
         Ok(Self {
             groups,
             adjustment_a,
@@ -450,9 +449,15 @@ fn incremental_allocation_matches_a_direct_oracle_across_seeded_histories() -> R
                             config.reverse_adjustment = !config.reverse_adjustment;
                             Ok(())
                         },
-                        |tx| tx.set(tx.model().capacity, -1),
+                        |tx| {
+                            let capacity = tx.model().capacity;
+                            tx.set(capacity, -1)?;
+                            check_capacity(tx.get(capacity)?)
+                        },
                     );
-                    assert!(matches!(failure, Err(Error::Validation(_))));
+                    assert!(
+                        matches!(failure, Err(Error::State(message)) if message == "negative capacity")
+                    );
                     assert_eq!(*base.get(base.model().capacity)?, old.capacity);
                     assert_eq!(
                         base.config().reverse_adjustment,

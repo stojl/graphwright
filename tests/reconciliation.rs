@@ -285,31 +285,30 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
     Ok(())
 }
 
-fn within_capacity(populations: &[&f64], capacity: &f64) -> std::result::Result<(), &'static str> {
-    (populations.iter().map(|value| **value).sum::<f64>() <= *capacity)
-        .then_some(())
-        .ok_or("total population exceeds capacity")
-}
-
-module! {
-    CheckedAllocation(config specs: Vec<Spec>) {
-        pub module allocation = Allocation(specs);
-        validate capacity = within_capacity(allocation.groups[*].people, allocation.capacity);
-    }
-}
-
 #[test]
 fn invalid_topology_and_param_batches_roll_back() -> Result<()> {
     let engine = LiveHistory::configured(vec![spec("a", 5.0)], |g, config| {
-        CheckedAllocation::build(g, Vec::clone(config))
+        if config.iter().map(|member| member.people).sum::<f64>() > 20.0 {
+            return Err(graphwright::Error::Build(
+                "initial population exceeds capacity".into(),
+            ));
+        }
+        Allocation::build(g, Vec::clone(config))
     })?;
     let (initial, receiver) = engine.subscribe();
-    let people = initial.model.allocation.groups.get("a")?.people;
+    let people = initial.model.groups.get("a")?.people;
+    let capacity = initial.model.capacity;
     assert!(
         engine
             .transaction(|tx| {
                 tx.set(people, 10.0)?;
-                tx.set(initial.model.allocation.capacity, 9.0)
+                tx.set(capacity, 9.0)?;
+                if tx.get(people)? > tx.get(capacity)? {
+                    return Err(graphwright::Error::State(
+                        "population exceeds capacity".into(),
+                    ));
+                }
+                Ok(())
             })
             .is_err()
     );
@@ -426,7 +425,6 @@ struct Kernel {
     edge: bool,
     version: &'static str,
     multiplier: f64,
-    require_ordered_bounds: bool,
 }
 
 type KernelModel = (
@@ -439,11 +437,6 @@ fn kernel(g: &mut GraphBuilder, config: &Kernel) -> Result<KernelModel> {
     let root = g.root("kernel", "kernel", "kernel@1")?;
     let a = g.param(&root, "a", "a", Some(3.0_f64), ParamOptions::default())?;
     let b = g.param(&root, "b", "b", Some(8.0_f64), ParamOptions::default())?;
-    if config.require_ordered_bounds {
-        g.validate_candidate(&root, "ordered-bounds", (a, b), |low: &f64, high: &f64| {
-            (low <= high).then_some(()).ok_or("low exceeds high")
-        })?;
-    }
     let stable = g.compute(&root, "stable", NodeOptions::new("double@1"), (b,), doubled)?;
     let changed = g.reserve(
         &root,
@@ -467,7 +460,6 @@ fn operation_version_edge_and_configuration_invalidate_the_same_node_id() -> Res
             edge: false,
             version: "multiply@1",
             multiplier: 1.0,
-            require_ordered_bounds: false,
         },
         kernel,
     )?;
@@ -493,30 +485,6 @@ fn operation_version_edge_and_configuration_invalidate_the_same_node_id() -> Res
         assert_eq!(run.snapshot.records[&dirty].outcome, Outcome::Evaluated);
         assert_eq!(run.snapshot.records[&stable].outcome, Outcome::Reused);
     }
-    let previous = engine.view();
-    engine.transaction(|tx| tx.set(previous.model.0, 9.5))?;
-    assert!(
-        engine
-            .edit(|config| {
-                config.require_ordered_bounds = true;
-                Ok(())
-            })
-            .is_err()
-    );
-    assert_eq!(*engine.view().scenario.get(previous.model.0)?, 9.5);
-    engine.edit_with(
-        EditContext::new("analyst", "bring the lower bound within limits"),
-        |config| {
-            config.require_ordered_bounds = true;
-            Ok(())
-        },
-        |migration| {
-            let id = migration.previous_graph().node_id(previous.model.0)?;
-            migration.set(migration.candidate().rebind_param(id)?, 8.0)
-        },
-    )?;
-    let migrated = engine.view();
-    assert_eq!(*migrated.scenario.get(migrated.model.0)?, 8.0);
     Ok(())
 }
 
@@ -562,12 +530,6 @@ fn compatible_scenario_persistence_keeps_missing_params_and_checks_schema() -> R
     Ok(())
 }
 
-fn bounded_amount(amount: &u32, limit: &u32) -> std::result::Result<(), &'static str> {
-    (amount <= limit)
-        .then_some(())
-        .ok_or("amount exceeds limit")
-}
-
 fn doubled_amount(amount: &u32) -> u32 {
     amount * 2
 }
@@ -576,8 +538,6 @@ module! {
     Captioned(config text: (String, String)) {
         #[graph(label = &text.0, description = &text.1)]
         pub param amount: u32 = 3;
-        param limit: u32 = 8;
-        validate bounds = bounded_amount(amount, limit);
         pub node total: u32 = doubled_amount(amount);
     }
 }
@@ -615,11 +575,6 @@ fn param_annotations_change_inspection_without_changing_model_contracts() -> Res
         .unwrap();
     assert_eq!(param.label, "Revised");
     assert_eq!(param.description, "Revised description");
-    assert!(matches!(
-        engine.edit(&candidate, |tx| tx.set(tx.model().amount, 9)),
-        Err(Error::Validation(_))
-    ));
-
     let after = engine.run_all(&candidate)?;
     assert_eq!(
         after.record(candidate.model().total)?.outcome,

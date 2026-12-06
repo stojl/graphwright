@@ -3,10 +3,14 @@
 mod adapter;
 mod builder;
 mod inspect;
+mod keyed;
 
 pub use adapter::{Arguments, Dependency, KeyedProjection, Projection};
 pub use builder::{BuildLimits, GraphBuilder};
 pub use inspect::Inspection;
+pub use keyed::{KeyedEntry, KeyedList};
+
+use builder::check_names;
 
 use crate::{
     Result, query,
@@ -45,7 +49,6 @@ macro_rules! id {
 id!(NodeId);
 id!(ModuleId);
 id!(PortId);
-id!(ValidationRuleId);
 id!(GraphRevision);
 
 /// Type-erased identity of a checked typed handle, for heterogeneous requests.
@@ -193,6 +196,7 @@ impl From<&str> for CollectionKey {
 /// An ordered collection of module interfaces with lookup by stable key.
 #[derive(Debug)]
 pub struct ModuleCollection<M> {
+    owner: GraphRevisionId,
     id: ModuleId,
     path: String,
     members: Vec<(String, M)>,
@@ -233,6 +237,35 @@ impl<M> ModuleCollection<M> {
             .map(|(key, member)| (key.as_str(), member))
     }
 
+    /// Traverse in compiled order with names from the same graph as the
+    /// member interfaces.
+    pub fn entries<'a>(
+        &'a self,
+        graph: &'a Graph,
+    ) -> Result<impl ExactSizeIterator<Item = ModuleEntry<'a, M>> + DoubleEndedIterator + 'a> {
+        if self.owner != graph.revision_id() {
+            return Err(crate::Error::ForeignHandle {
+                expected: graph.revision_id(),
+                actual: self.owner,
+            });
+        }
+        let modules = &graph.description().modules;
+        let ids = modules[&self.id]
+            .members
+            .as_ref()
+            .expect("compiled collection");
+        Ok(self
+            .iter()
+            .zip(ids)
+            .enumerate()
+            .map(move |(position, ((_, module), id))| ModuleEntry {
+                position,
+                module,
+                id,
+                metadata: &modules[id],
+            }))
+    }
+
     pub fn project<T: Value>(&self, select: impl Fn(&M) -> Node<T>) -> Projection<T> {
         Projection::new(
             self.iter()
@@ -242,6 +275,7 @@ impl<M> ModuleCollection<M> {
 
     fn new(module: &Module) -> Self {
         Self {
+            owner: module.owner,
             id: module.id.clone(),
             path: module.path.clone(),
             members: Vec::new(),
@@ -252,6 +286,36 @@ impl<M> ModuleCollection<M> {
     fn push(&mut self, key: String, member: M) {
         self.index.insert(key.clone(), self.members.len());
         self.members.push((key, member));
+    }
+}
+
+/// A member's typed interface and descriptive metadata in a compiled graph.
+pub struct ModuleEntry<'a, M> {
+    position: usize,
+    module: &'a M,
+    id: &'a ModuleId,
+    metadata: &'a ModuleDescription,
+}
+
+impl<'a, M> ModuleEntry<'a, M> {
+    pub fn key(&self) -> &'a str {
+        &self.metadata.local_key
+    }
+
+    pub fn name(&self) -> &'a str {
+        &self.metadata.name
+    }
+
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn module_id(&self) -> &'a ModuleId {
+        self.id
+    }
+
+    pub fn module(&self) -> &'a M {
+        self.module
     }
 }
 
@@ -458,26 +522,6 @@ pub struct Description {
     pub modules: BTreeMap<ModuleId, ModuleDescription>,
     pub nodes: BTreeMap<NodeId, NodeDescription>,
     pub ports: BTreeMap<PortId, PortDescription>,
-    #[serde(default)]
-    pub validations: BTreeMap<String, Vec<Argument>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub validation_rules: BTreeMap<String, ValidationRule>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ValidationKind {
-    RequirePresent,
-    AbsenceAware,
-    Structural,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ValidationRule {
-    pub id: ValidationRuleId,
-    pub implementation: String,
-    pub callable: String,
-    pub kind: ValidationKind,
-    pub structural_facts: Option<Json>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,6 +596,14 @@ impl Description {
     }
 
     pub(crate) fn fingerprint(&mut self) -> Result<GraphRevision> {
+        #[derive(Serialize)]
+        struct Fingerprint<'a> {
+            #[serde(flatten)]
+            graph: &'a Description,
+            // Preserve the graph fingerprint of models that never declared a rule.
+            validations: serde_json::Map<String, Json>,
+        }
+
         // The serialized description also carries annotations for inspection.
         // Leave those out of the content hashed for graph matching.
         let revision = std::mem::take(&mut self.revision.0);
@@ -587,7 +639,10 @@ impl Description {
             })
             .collect();
         let context = self.resource_context.take();
-        let encoded = serde_json::to_vec(self);
+        let encoded = serde_json::to_vec(&Fingerprint {
+            graph: self,
+            validations: serde_json::Map::new(),
+        });
         self.resource_context = context;
         self.revision.0 = revision;
         for (module, (label, description)) in self.modules.values_mut().zip(module_annotations) {
@@ -773,39 +828,6 @@ pub(crate) struct CompiledNode {
     pub argument_nodes: Vec<NodeId>,
 }
 
-pub(crate) struct CandidateValidator {
-    pub path: String,
-    pub id: ValidationRuleId,
-    pub dependencies: Vec<NodeId>,
-    pub operation: ValidatorOperation,
-}
-
-type OptionalValidator = dyn Fn(&CandidateSources<'_>) -> Result<()> + Send + Sync;
-
-pub(crate) enum ValidatorOperation {
-    Present(Arc<Operation>),
-    Optional(Box<OptionalValidator>),
-}
-
-/// View of the declared sources for an absence-aware validator.
-pub struct CandidateSources<'a> {
-    pub(crate) graph: &'a Graph,
-    pub(crate) dependencies: &'a [NodeId],
-    pub(crate) values: &'a [Option<&'a Erased>],
-}
-
-impl CandidateSources<'_> {
-    pub fn get<T: Value>(&self, node: impl Into<Node<T>>) -> Result<Option<&T>> {
-        let id = self.graph.node_id(node)?;
-        let index = self
-            .dependencies
-            .iter()
-            .position(|dependency| dependency == id)
-            .ok_or_else(|| query(format!("undeclared validation source {id}")))?;
-        self.values[index].map(crate::value::downcast).transpose()
-    }
-}
-
 #[derive(Clone)]
 pub struct Graph(Arc<Compiled>);
 struct Compiled {
@@ -817,7 +839,6 @@ struct Compiled {
     nodes: BTreeMap<NodeId, CompiledNode>,
     consumers: BTreeMap<NodeId, BTreeSet<NodeId>>,
     registry: crate::value::Registry,
-    validations: Vec<CandidateValidator>,
 }
 
 impl Graph {
@@ -837,7 +858,7 @@ impl Graph {
     pub fn description(&self) -> &Description {
         &self.0.description
     }
-    /// Fingerprint of the recorded model structure, excluding param labels and descriptions.
+    /// Fingerprint of the recorded model structure, excluding labels and descriptions.
     pub fn revision(&self) -> &GraphRevision {
         &self.description().revision
     }
@@ -879,6 +900,11 @@ impl Graph {
 
     pub fn node_id<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&NodeId> {
         self.target_id(node.into().target())
+    }
+
+    /// Inspect a canonical value's declaration using a checked typed handle.
+    pub fn inspect_node<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&NodeDescription> {
+        Ok(&self.description().nodes[self.node_id(node)?])
     }
 
     pub(crate) fn target_id(&self, Target(slot, expected): Target) -> Result<&NodeId> {
@@ -969,10 +995,6 @@ impl Graph {
 
     pub(crate) fn comparator(&self, id: TypeId) -> Option<&Compare> {
         self.0.registry.comparators.get(&id).map(Arc::as_ref)
-    }
-
-    pub(crate) fn validations(&self) -> &[CandidateValidator] {
-        &self.0.validations
     }
 
     pub(crate) fn affected(&self, seeds: impl IntoIterator<Item = NodeId>) -> BTreeSet<NodeId> {

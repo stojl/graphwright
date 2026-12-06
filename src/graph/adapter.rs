@@ -17,6 +17,11 @@ impl<T: Value> Projection<T> {
     pub fn keyed(self) -> KeyedProjection<T> {
         KeyedProjection(self)
     }
+
+    /// Visit the projected handles in collection order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, Node<T>)> + DoubleEndedIterator {
+        self.0.iter().map(|(key, node)| (key.as_str(), *node))
+    }
 }
 
 pub enum Shape {

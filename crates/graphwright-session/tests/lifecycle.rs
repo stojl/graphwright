@@ -63,9 +63,6 @@ impl ModelDefinition for Model {
         let root = builder.root("test", "test", "test-model@1")?;
         let input = builder.param(&root, "input", "input", Some(1), Default::default())?;
         let budget = builder.param(&root, "budget", "budget", Some(100), Default::default())?;
-        builder.validate_candidate(&root, "nonzero", (input,), |input: &u32| {
-            (*input != 0).then_some(()).ok_or("Input must be nonzero.")
-        })?;
         let remote = builder.reserve(&root, "remote", "remote", NodeOptions::new("remote@1"))?;
         let local = builder.reserve(&root, "local", "local", NodeOptions::new("local@1"))?;
         let reader = builder.context().resource::<Reader>()?;
@@ -599,8 +596,8 @@ fn commands_recheck_at_publication_and_restore_atomically() -> Result<()> {
     let session = &fixture.session;
     let initial = session.view();
     assert!(matches!(
-        session.edit(initial.token(), |tx| tx.set(initial.model().input, 0)),
-        Err(Error::Validation(_))
+        session.edit(initial.token(), |tx| tx.clear(initial.model().input)),
+        Err(Error::Incomplete { .. })
     ));
     assert!(matches!(
         session.reconfigure(
@@ -735,10 +732,12 @@ fn frame_commands_save_one_validated_candidate_and_publish_errors_independently(
     assert!(matches!(session.commit(removed), Err(Error::Conflict(_))));
     let mut invalid = committed.commands();
     assert!(committed.get(input).is_err(), "old graph handle");
-    let input = committed.model().input;
-    invalid.set(input, committed.scenario().param_version(input)?, 0);
+    invalid.configure(|_| Ok(()), |tx| tx.clear(tx.model().input));
     invalid.set(budget, new_version, 252);
-    assert!(matches!(session.commit(invalid), Err(Error::Validation(_))));
+    assert!(matches!(
+        session.commit(invalid),
+        Err(Error::Incomplete { .. })
+    ));
     let mut open_and_edit = committed.commands();
     open_and_edit.set(budget, new_version, 250);
     open_and_edit.open(&file.0);

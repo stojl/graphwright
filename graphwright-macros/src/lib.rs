@@ -16,11 +16,15 @@ mod keyword {
     syn::custom_keyword!(node);
     syn::custom_keyword!(module);
     syn::custom_keyword!(alias);
-    syn::custom_keyword!(validate);
+    syn::custom_keyword!(register);
 }
 
 struct Definition {
     definition: Option<LitStr>,
+    config_schema: Option<LitStr>,
+    model_schema_version: Option<u32>,
+    module_schema_version: Option<u32>,
+    registrations: Vec<Type>,
     visibility: Visibility,
     name: Ident,
     key: Option<LitStr>,
@@ -49,33 +53,54 @@ impl Parse for Parameter {
 
 impl Parse for Definition {
     fn parse(input: ParseStream) -> Result<Self> {
+        let (options, _) = parse_attributes(input)?;
         let mut definition = None;
-        for (option, value) in parse_graph_options(input)? {
-            if option != "definition" || definition.is_some() {
-                return Err(Error::new(
-                    option.span(),
-                    "expected one definition identity",
-                ));
+        let mut config_schema = None;
+        let mut model_schema_version = None;
+        let mut module_schema_version = None;
+        for (option, value) in options {
+            match option.to_string().as_str() {
+                "definition" if definition.is_none() => definition = Some(identity(value)?),
+                "config_schema" if config_schema.is_none() => {
+                    config_schema = Some(identity(value)?)
+                }
+                "model_schema_version" if model_schema_version.is_none() => {
+                    model_schema_version = Some(schema_version(value)?);
+                }
+                "module_schema_version" if module_schema_version.is_none() => {
+                    module_schema_version = Some(schema_version(value)?);
+                }
+                _ => {
+                    return Err(Error::new(
+                        option.span(),
+                        "unknown or duplicate root graph option",
+                    ));
+                }
             }
-            let Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(identity),
-                ..
-            }) = value
-            else {
-                return Err(Error::new_spanned(
-                    value,
-                    "definition must be a string literal",
-                ));
-            };
-            definition = Some(identity);
         }
         let visibility = input.parse()?;
         let name = input.parse()?;
         let key = stable_key(input)?;
         let params;
         parenthesized!(params in input);
+        let body;
+        braced!(body in input);
+        let mut items = Vec::new();
+        let mut registrations = Vec::new();
+        while !body.is_empty() {
+            if body.parse::<Option<keyword::register>>()?.is_some() {
+                registrations.push(body.parse()?);
+                body.parse::<Token![;]>()?;
+            } else {
+                items.push(body.parse()?);
+            }
+        }
         Ok(Self {
             definition,
+            config_schema,
+            model_schema_version,
+            module_schema_version,
+            registrations,
             visibility,
             name,
             key,
@@ -83,7 +108,7 @@ impl Parse for Definition {
                 .parse_terminated(Parameter::parse, Token![,])?
                 .into_iter()
                 .collect(),
-            items: parse_body(input)?,
+            items,
         })
     }
 }
@@ -92,7 +117,8 @@ struct Item {
     visibility: Visibility,
     name: Ident,
     key: Option<LitStr>,
-    options: Vec<(Ident, Expr)>,
+    options: GraphOptions,
+    docs: Option<LitStr>,
     kind: Kind,
 }
 
@@ -108,10 +134,6 @@ enum Kind {
     Alias {
         ty: Type,
         target: Reference,
-    },
-    Validate {
-        function: Path,
-        args: Vec<Reference>,
     },
     Node {
         ty: Type,
@@ -244,9 +266,53 @@ fn stable_key(input: ParseStream) -> Result<Option<LitStr>> {
     }
 }
 
-fn parse_graph_options(input: ParseStream) -> Result<Vec<(Ident, Expr)>> {
+type GraphOptions = Vec<(Ident, Expr)>;
+
+fn identity(value: Expr) -> Result<LitStr> {
+    match value {
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(identity),
+            ..
+        }) if !identity.value().trim().is_empty() => Ok(identity),
+        _ => Err(Error::new_spanned(
+            value,
+            "expected a nonempty string identity",
+        )),
+    }
+}
+
+fn schema_version(value: Expr) -> Result<u32> {
+    if let Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Int(version),
+        ..
+    }) = &value
+    {
+        let version = version.base10_parse()?;
+        if version > 0 {
+            return Ok(version);
+        }
+    }
+    Err(Error::new_spanned(
+        value,
+        "expected a positive schema version",
+    ))
+}
+
+fn parse_attributes(input: ParseStream) -> Result<(GraphOptions, Option<LitStr>)> {
     let mut options = Vec::new();
+    let mut docs = Vec::new();
     for attribute in input.call(Attribute::parse_outer)? {
+        if let syn::Meta::NameValue(doc) = &attribute.meta
+            && doc.path.is_ident("doc")
+            && let Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(text),
+                ..
+            }) = &doc.value
+        {
+            let text = text.value();
+            docs.push(text.strip_prefix(' ').unwrap_or(&text).to_owned());
+            continue;
+        }
         if !attribute.path().is_ident("graph") {
             return Err(Error::new_spanned(attribute, "unknown model attribute"));
         }
@@ -260,12 +326,13 @@ fn parse_graph_options(input: ParseStream) -> Result<Vec<(Ident, Expr)>> {
             options.push((name.clone(), option.value));
         }
     }
-    Ok(options)
+    let docs = (!docs.is_empty()).then(|| LitStr::new(docs.join("\n").trim(), Span::call_site()));
+    Ok((options, docs))
 }
 
 impl Parse for Item {
     fn parse(input: ParseStream) -> Result<Self> {
-        let options = parse_graph_options(input)?;
+        let (options, docs) = parse_attributes(input)?;
         let visibility = input.parse()?;
         if input.peek(keyword::module) {
             input.parse::<keyword::module>()?;
@@ -304,6 +371,7 @@ impl Parse for Item {
                 name,
                 key,
                 options,
+                docs,
                 kind,
             });
         }
@@ -315,49 +383,37 @@ impl Parse for Item {
             && !kind_param
             && !constant
             && input.parse::<Option<keyword::alias>>()?.is_some();
-        let validate = !fallible
-            && !kind_param
-            && !constant
-            && !alias
-            && input.parse::<Option<keyword::validate>>()?.is_some();
-        if !(kind_param || constant || alias || validate) {
+        if !(kind_param || constant || alias) {
             input.parse::<keyword::node>()?;
         }
         let name: Ident = input.parse()?;
         let key = stable_key(input)?;
-        let ty = if validate {
-            None
-        } else {
-            input
-                .parse::<Token![:]>()
-                .map_err(|_| Error::new(name.span(), "an explicit value type is required"))?;
-            Some(input.parse()?)
-        };
+        input
+            .parse::<Token![:]>()
+            .map_err(|_| Error::new(name.span(), "an explicit value type is required"))?;
+        let ty = input.parse()?;
         let kind = if kind_param {
             let default = if input.parse::<Option<Token![=]>>()?.is_some() {
                 Some(input.parse()?)
             } else {
                 None
             };
-            Kind::Param {
-                ty: ty.unwrap(),
-                default,
-            }
+            Kind::Param { ty, default }
         } else if constant {
             input.parse::<Token![=]>()?;
             Kind::Constant {
-                ty: ty.unwrap(),
+                ty,
                 value: input.parse()?,
             }
         } else if alias {
             input.parse::<Token![=]>()?;
             Kind::Alias {
-                ty: ty.unwrap(),
+                ty,
                 target: input.parse()?,
             }
         } else {
             input.parse::<Token![=]>()?;
-            if !validate && input.parse::<Option<Token![match]>>()?.is_some() {
+            if input.parse::<Option<Token![match]>>()?.is_some() {
                 if fallible {
                     return Err(Error::new(
                         name.span(),
@@ -384,11 +440,8 @@ impl Parse for Item {
                     name,
                     key,
                     options,
-                    kind: Kind::Conditional {
-                        ty: ty.unwrap(),
-                        selector,
-                        arms,
-                    },
+                    docs,
+                    kind: Kind::Conditional { ty, selector, arms },
                 });
             }
             let function = input.call(Path::parse_mod_style)?;
@@ -398,18 +451,11 @@ impl Parse for Item {
                 .parse_terminated(Reference::parse, Token![,])?
                 .into_iter()
                 .collect();
-            if let Some(ty) = ty {
-                Kind::Node {
-                    ty,
-                    fallible,
-                    function,
-                    args,
-                }
-            } else {
-                if key.is_some() || !matches!(visibility, Visibility::Inherited) {
-                    return Err(Error::new(name.span(), "validators have a local rule name"));
-                }
-                Kind::Validate { function, args }
+            Kind::Node {
+                ty,
+                fallible,
+                function,
+                args,
             }
         };
         input.parse::<Token![;]>()?;
@@ -418,6 +464,7 @@ impl Parse for Item {
             name,
             key,
             options,
+            docs,
             kind,
         })
     }
@@ -429,6 +476,43 @@ pub fn module(input: TokenStream) -> TokenStream {
     expand(definition)
         .unwrap_or_else(Error::into_compile_error)
         .into()
+}
+
+/// Opt in to immutable Graphwright values and Serde-backed registration.
+#[proc_macro_derive(PersistedValue, attributes(graph))]
+pub fn derive_persisted_value(input: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    expand_persisted_value(input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+fn expand_persisted_value(input: syn::DeriveInput) -> Result<Tokens> {
+    let mut schema = None;
+    for attribute in input
+        .attrs
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("graph"))
+    {
+        attribute.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("schema") || schema.is_some() {
+                return Err(meta.error("expected a single schema identity"));
+            }
+            schema = Some(identity(meta.value()?.parse()?)?);
+            Ok(())
+        })?;
+    }
+    let name = input.ident;
+    let schema =
+        schema.ok_or_else(|| Error::new(name.span(), "expected #[graph(schema = \"…\")]"))?;
+    let (generics, args, bounds) = input.generics.split_for_impl();
+    let gw = graphwright_path();
+    Ok(quote! {
+        impl #generics #gw::Value for #name #args #bounds {}
+        impl #generics #gw::PersistedValue for #name #args #bounds {
+            const SCHEMA: &'static str = #schema;
+        }
+    })
 }
 
 fn graphwright_path() -> Tokens {
@@ -497,6 +581,10 @@ struct Generator {
 fn expand(definition: Definition) -> Result<Tokens> {
     let Definition {
         definition,
+        config_schema,
+        model_schema_version,
+        module_schema_version,
+        registrations,
         visibility,
         name,
         key,
@@ -518,6 +606,8 @@ fn expand(definition: Definition) -> Result<Tokens> {
         |identity| quote!(#identity),
     );
     let name_string = readable(&name);
+    let module_schema_version =
+        module_schema_version.map(|version| quote!(const SCHEMA_VERSION: u32 = #version;));
     let mut generator = Generator {
         gw: gw.clone(),
         visibility: visibility.clone(),
@@ -604,6 +694,10 @@ fn expand(definition: Definition) -> Result<Tokens> {
         ..
     } = generator.phases;
     let root_definition = if incoming_slots.is_empty() {
+        let config_schema =
+            config_schema.map(|schema| quote!(const CONFIG_SCHEMA: &'static str = #schema;));
+        let schema_version =
+            model_schema_version.map(|version| quote!(const SCHEMA_VERSION: u32 = #version;));
         let (ty, pattern, args) = match params.as_slice() {
             [] => (quote!(()), quote!(()), quote!()),
             [parameter] => {
@@ -620,6 +714,8 @@ fn expand(definition: Definition) -> Result<Tokens> {
         quote! {
             impl #gw::ModelDefinition for #name {
                 type Config = #ty;
+                #config_schema
+                #schema_version
 
                 fn build(#builder: &mut #gw::GraphBuilder, #pattern: Self::Config) -> #gw::Result<Self> {
                     Self::build(#builder, #args)
@@ -627,6 +723,12 @@ fn expand(definition: Definition) -> Result<Tokens> {
             }
         }
     } else {
+        if config_schema.is_some() || model_schema_version.is_some() || !registrations.is_empty() {
+            return Err(Error::new(
+                name.span(),
+                "model schemas and registrations require a root without incoming ports",
+            ));
+        }
         quote!()
     };
     Ok(quote! {
@@ -646,6 +748,7 @@ fn expand(definition: Definition) -> Result<Tokens> {
                 if let ::core::option::Option::Some(identity) = ::core::option_env!("GRAPHWRIGHT_BUILD_IDENTITY") {
                     #builder.build_identity(identity)?;
                 }
+                #(<#registrations as #gw::PersistedValue>::register(#builder)?;)*
                 let #scope = #builder.root(#root_key, #name_string, <Self as #gw::ModuleDefinition>::DEFINITION)?;
                 let #interface = <Self as #gw::ModuleDefinition>::declare(#builder, #scope, (#(#config_values,)*))?;
                 <Self as #gw::ModuleDefinition>::bind(#builder, &#interface, (#(#binding_values,)*))?;
@@ -657,6 +760,7 @@ fn expand(definition: Definition) -> Result<Tokens> {
             type Construction = (#(#config_types,)*);
             type Bindings = (#(#binding_types,)*);
             const DEFINITION: &'static str = #definition;
+            #module_schema_version
 
             #[allow(unused_variables)]
             fn declare(
@@ -802,17 +906,6 @@ impl Generator {
                     .wire
                     .push(quote!(#builder.bind(#slot, #target)?;));
                 Ok(quote!(#gw::Node<#ty>))
-            }
-            Kind::Validate { function, args } => {
-                check_no_options(item)?;
-                let args = args
-                    .iter()
-                    .map(|reference| reference.render(names, &gw, &mut self.phases))
-                    .collect::<Result<Vec<_>>>()?;
-                self.phases.wire.push(
-                    quote!(#builder.validate_candidate(&#scope, #name, (#(#args,)*), #function)?;),
-                );
-                Ok(quote!(()))
             }
             Kind::Node {
                 ty,
@@ -1052,11 +1145,15 @@ fn annotations(item: &Item, builder: &Ident, target: &Ident, module: bool) -> Re
             return Err(Error::new(field.span(), "unknown module graph option"));
         }
     }
-    if fields.is_empty() {
+    if fields.is_empty() && item.docs.is_none() {
         return Ok(quote!());
     }
-    let [label, description] =
-        ["label", "description"].map(|name| fields.remove(name).unwrap_or_else(|| quote!("")));
+    let label = fields.remove("label").unwrap_or_else(|| quote!(""));
+    let docs = item
+        .docs
+        .as_ref()
+        .map_or_else(|| quote!(""), |docs| quote!(#docs));
+    let description = fields.remove("description").unwrap_or(docs);
     Ok(if module {
         quote!(#builder.annotate_module(&#target, #label, #description)?;)
     } else {
@@ -1072,9 +1169,12 @@ fn options(
     param: bool,
 ) -> Result<Tokens> {
     let public = !matches!(item.visibility, Visibility::Inherited);
-    let name = readable(&item.name);
+    let docs = item
+        .docs
+        .as_ref()
+        .map_or_else(|| quote!(""), |docs| quote!(#docs));
     let mut node = BTreeMap::from([("implementation", implementation), ("output", output)]);
-    let mut fields = BTreeMap::from([("label", quote!(#name)), ("description", quote!(""))]);
+    let mut fields = BTreeMap::from([("label", quote!("")), ("description", docs)]);
     let mut seen = BTreeSet::new();
     for (field, expr) in &item.options {
         let ident = field.to_string();

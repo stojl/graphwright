@@ -13,6 +13,16 @@ use std::{
 /// after publication. Thread safety alone does not satisfy this contract.
 pub trait Value: Any + Send + Sync {}
 
+/// Opt in to registration of an immutable value under a stable persisted
+/// schema. Serde decoding must enforce the value's domain invariants.
+pub trait PersistedValue: Value + Serialize + DeserializeOwned + Sized {
+    const SCHEMA: &'static str;
+
+    fn register(builder: &mut crate::GraphBuilder) -> Result<()> {
+        builder.register::<Self>(Self::SCHEMA)
+    }
+}
+
 macro_rules! values {
     ($($ty:ty),+ $(,)?) => {$(impl Value for $ty {})+};
 }

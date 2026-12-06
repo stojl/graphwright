@@ -2,10 +2,19 @@
 
 pub use graphwright_session as session;
 mod binding;
+mod collection;
+mod editors;
 mod host;
+mod inputs;
+mod model_ui;
 mod presentation;
 pub use binding::Binding;
-pub use host::{Host, Notice};
+pub use collection::{ConfigCollection, EditableCollection, RowActions};
+pub use editors::{DefaultEditor, ParamEditor, Params};
+pub use host::{Host, HostBuilder, Notice};
+pub use inputs::{Inputs, ObservedNode, Placeholder};
+pub use model_ui::ModelUi;
+pub use presentation::TextCommit;
 
 use binding::Control;
 use egui::{Id, Ui};
@@ -99,6 +108,13 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
         stage(&mut self.commands);
     }
 
+    pub fn edit_config(&mut self, edit: impl FnOnce(&mut M::Config) -> Result<()> + Send + 'static)
+    where
+        M::Config: Clone + Send + Sync + 'static,
+    {
+        self.commands.edit_config(edit);
+    }
+
     /// Submit queued interactions after an explicit host has rendered a frame.
     pub fn finish(self, session: &Session<M>) -> Result<()> {
         let (bindings, work) = self.collect();
@@ -146,14 +162,6 @@ impl<M: ModelDefinition> FrameWork<M> {
                 Ok(_) => {
                     control.error = None;
                     control.draft = None;
-                }
-                Err(Error::Validation(violations)) => {
-                    let messages: Vec<_> = violations
-                        .iter()
-                        .filter(|violation| violation.affected.contains(&control.node))
-                        .map(|violation| violation.message.as_str())
-                        .collect();
-                    control.error = (!messages.is_empty()).then(|| messages.join("\n"));
                 }
                 Err(error) => control.error = Some(error.to_string()),
             }

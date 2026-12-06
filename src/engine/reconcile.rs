@@ -437,7 +437,6 @@ pub(super) fn prepare(
             next_scenario.link_replacement(&id, prior);
         }
     }
-    next_scenario.validate(next)?;
     let values = next_scenario.values();
     let params: BTreeSet<_> = values
         .keys()

@@ -70,14 +70,14 @@ impl Bindings {
 }
 
 #[derive(Default)]
-struct Feedback {
+pub(super) struct Feedback {
     text: String,
     error: bool,
     busy: bool,
 }
 
 impl Feedback {
-    fn from_result<T>(result: &ResultView<'_, T>, busy: bool) -> Self {
+    fn from_result<T>(result: &ResultView<'_, T>, busy: bool, historical: bool) -> Self {
         let (message, error) = match &result.status {
             Status::Missing | Status::Waiting | Status::Running => ("Loading".to_owned(), false),
             Status::Ready(_) => (String::new(), false),
@@ -99,7 +99,7 @@ impl Feedback {
                 )
             }
         };
-        let text = if result.outdated.is_some() {
+        let text = if historical && result.outdated.is_some() {
             format!("Historical · {message}")
         } else {
             message
@@ -107,7 +107,7 @@ impl Feedback {
         Self { text, error, busy }
     }
 
-    fn error(error: impl Display) -> Self {
+    pub(super) fn error(error: impl Display) -> Self {
         Self {
             text: error.to_string(),
             error: true,
@@ -115,7 +115,7 @@ impl Feedback {
         }
     }
 
-    fn show(self, ui: &mut Ui) {
+    pub(super) fn show(self, ui: &mut Ui) {
         let slot = egui::vec2(16.0, ui.text_style_height(&egui::TextStyle::Small));
         let (rect, _) = ui.allocate_exact_size(slot, egui::Sense::hover());
         if self.busy {
@@ -143,7 +143,7 @@ impl Feedback {
 }
 
 /// Keep row height and feedback placement fixed for a given viewport width.
-fn field<R>(
+pub(super) fn field<R>(
     ui: &mut Ui,
     label: &str,
     body_width: f32,
@@ -173,6 +173,14 @@ fn field<R>(
     result
 }
 
+/// When the default text editor submits a draft.
+#[derive(Clone, Copy, Default)]
+pub enum TextCommit {
+    #[default]
+    ApplyOrEnter,
+    Apply,
+}
+
 impl<'a, M: ModelDefinition> Frame<'a, M> {
     pub fn text<T>(&mut self, ui: &mut Ui, label: &str, param: Param<T>) -> Option<Response>
     where
@@ -190,6 +198,21 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
         placement: impl Hash,
         label: &str,
         param: Param<T>,
+    ) -> Option<Response>
+    where
+        T: Value + Display + FromStr,
+        T::Err: Display,
+    {
+        self.text_with(ui, placement, label, param, TextCommit::default())
+    }
+
+    pub(super) fn text_with<T>(
+        &mut self,
+        ui: &mut Ui,
+        placement: impl Hash,
+        label: &str,
+        param: Param<T>,
+        commit: TextCommit,
     ) -> Option<Response>
     where
         T: Value + Display + FromStr,
@@ -257,8 +280,9 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
                     })
                     .inner
                     .clicked();
-                let enter =
-                    input.lost_focus() && ui.input(|events| events.key_pressed(egui::Key::Enter));
+                let enter = matches!(commit, TextCommit::ApplyOrEnter)
+                    && input.lost_focus()
+                    && ui.input(|events| events.key_pressed(egui::Key::Enter));
                 if discard {
                     binding.discard();
                     ui.ctx().request_repaint();
@@ -300,17 +324,33 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
         node: Node<T>,
         format: impl Fn(&T) -> String,
     ) {
+        self.value_with(ui, placement, label, node, format, true);
+    }
+
+    pub(super) fn value_with<T: Value>(
+        &mut self,
+        ui: &mut Ui,
+        placement: impl Hash,
+        label: &str,
+        node: Node<T>,
+        format: impl Fn(&T) -> String,
+        historical: bool,
+    ) {
         let id = self.view.scenario().graph().node_id(node).ok();
         let place = ui.make_persistent_id(("value", id, placement));
         let (text, feedback) = match self.observe(node) {
             Ok(result) => {
                 let busy = self.bindings.busy.visible(ui, place, &result);
-                let value = result
-                    .current()
-                    .or_else(|| result.outdated.as_ref().map(|old| old.value));
+                let value = result.current().or_else(|| {
+                    result
+                        .outdated
+                        .as_ref()
+                        .filter(|_| historical)
+                        .map(|old| old.value)
+                });
                 (
                     value.map_or_else(|| "—".into(), format),
-                    Feedback::from_result(&result, busy),
+                    Feedback::from_result(&result, busy, historical),
                 )
             }
             Err(error) => ("—".into(), Feedback::error(error)),
@@ -351,16 +391,28 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
             &placement,
         ));
         let result = self.observe(choices);
-        let (current_choices, mut feedback) = match &result {
+        let (current_choices, feedback) = match &result {
             Ok(result) => {
                 let busy = self.bindings.busy.visible(ui, place, result);
                 (
                     result.current().map(Vec::as_slice),
-                    Feedback::from_result(result, busy),
+                    Feedback::from_result(result, busy, true),
                 )
             }
             Err(error) => (None, Feedback::error(error)),
         };
+        self.select(ui, placement, label, param, current_choices, feedback)
+    }
+
+    pub(super) fn select<T: Value + Clone + Display + PartialEq>(
+        &mut self,
+        ui: &mut Ui,
+        placement: impl Hash,
+        label: &str,
+        param: Param<T>,
+        current_choices: Option<&[T]>,
+        mut feedback: Feedback,
+    ) -> Option<Response> {
         let width = ui.spacing().combo_width;
         let mut binding = match self.bind_at(ui, placement, param) {
             Ok(binding) => binding,
@@ -417,29 +469,15 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
         inputs: (Node<A>, Node<B>),
         content: impl FnOnce(&mut Ui, &A, &B),
     ) -> Result<()> {
-        let first = self.observe(inputs.0)?;
-        let second = self.observe(inputs.1)?;
-        ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
-            ui.set_min_height(height);
-            if let (Some(a), Some(b)) = (first.current(), second.current()) {
-                content(ui, a, b);
-            } else {
-                let (message, error) = match (&first.status, &second.status) {
-                    (Status::Failed { message, .. }, _) | (_, Status::Failed { message, .. }) => {
-                        (message.unwrap_or("An input failed"), true)
-                    }
-                    _ => ("Waiting for inputs", false),
-                };
-                ui.horizontal(|ui| {
-                    Feedback {
-                        text: message.into(),
-                        error,
-                        busy: false,
-                    }
-                    .show(ui)
-                });
-            }
-        });
+        self.view.scenario().graph().node_id(inputs.0)?;
+        self.view.scenario().graph().node_id(inputs.1)?;
+        self.show_inputs(
+            ui,
+            inputs,
+            height,
+            |ui, state| state.show(ui),
+            |ui, (a, b)| content(ui, a, b),
+        );
         Ok(())
     }
 }

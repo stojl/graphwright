@@ -1,0 +1,68 @@
+{
+  "format_version": 2,
+  "model_definition": "inventory",
+  "model_schema_version": 1,
+  "configuration_schema": "configuration@1",
+  "lineage": "5b6f6f19-c054-4471-0000-000000000005",
+  "implementation": "inventory@1",
+  "configuration": [
+    "original",
+    [
+      "whole"
+    ]
+  ],
+  "modules": [
+    {
+      "id": "/m9:inventory",
+      "definition": "inventory",
+      "schema_version": 1,
+      "members": null
+    },
+    {
+      "id": "/m9:inventory/m8:original",
+      "definition": "collection@1",
+      "schema_version": 1,
+      "members": [
+        "/m9:inventory/m8:original/m5:whole"
+      ]
+    },
+    {
+      "id": "/m9:inventory/m8:original/m5:whole",
+      "definition": "inventory-item",
+      "schema_version": 1,
+      "members": null
+    }
+  ],
+  "params": [
+    {
+      "id": "/m9:inventory/m8:original/m5:whole/n8:quantity",
+      "schema": "i64@1",
+      "state": {
+        "state": "present",
+        "value": 26
+      }
+    },
+    {
+      "id": "/m9:inventory/n5:spare",
+      "schema": "i64@1",
+      "state": {
+        "state": "present",
+        "value": 10
+      }
+    }
+  ],
+  "entries": [
+    {
+      "id": "/m9:inventory/m8:original/m5:whole/n5:twice",
+      "kind": "computed",
+      "schema": "i64@1"
+    }
+  ],
+  "retired": {
+    "nodes": [],
+    "modules": []
+  },
+  "migrations": [],
+  "module_migrations": [],
+  "param_migration_history": {}
+}

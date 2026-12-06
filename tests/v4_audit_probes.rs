@@ -154,7 +154,6 @@ struct OwnerConfig {
     owner_version: u32,
     ancestor_version: u32,
     renamed: bool,
-    require_amount: bool,
 }
 
 impl Default for OwnerConfig {
@@ -163,7 +162,6 @@ impl Default for OwnerConfig {
             owner_version: 1,
             ancestor_version: 1,
             renamed: false,
-            require_amount: false,
         }
     }
 }
@@ -213,32 +211,6 @@ impl ModelDefinition for OwnedParam {
             (amount, unaffected),
             |amount: &i64, unaffected: &i64| amount + unaffected,
         )?;
-        builder.validate_candidate(
-            &root,
-            "bounds",
-            (amount, unaffected),
-            |amount: &i64, unaffected: &i64| {
-                (amount >= unaffected)
-                    .then_some(())
-                    .ok_or("amount below minimum")
-            },
-        )?;
-        if config.require_amount {
-            builder.validate_absence(
-                &root,
-                "amount_required",
-                "amount-required@1",
-                Targets::new().with(amount).with(unaffected),
-                move |sources| {
-                    if sources.get(amount)?.is_none()
-                        && sources.get(unaffected)?.is_some_and(|minimum| *minimum > 0)
-                    {
-                        return Err(Error::State("amount required above zero".into()));
-                    }
-                    Ok(())
-                },
-            )?;
-        }
         Ok(Self {
             amount,
             optional,
@@ -370,7 +342,7 @@ fn typed_initializer_must_preserve_an_explicit_clear_of_an_incompatible_param() 
     assert_eq!(readiness.missing, [amount.clone()].into());
     assert!(matches!(
         cleared.check_complete(),
-        Err(Error::Incomplete { missing, pending }) if missing == [amount] && pending == ["bounds"]
+        Err(Error::Incomplete { missing }) if missing == [amount]
     ));
 
     let set = engine.reconfigure(&previous, upgrade_owner, |tx| tx.set(tx.model().amount, 20))?;
@@ -387,7 +359,7 @@ fn typed_initializer_must_preserve_an_explicit_clear_of_an_incompatible_param() 
 }
 
 #[test]
-fn typed_initializer_validates_clears_and_keeps_the_original_on_failure() -> Result<()> {
+fn domain_initializer_can_reject_clears_and_keep_the_original() -> Result<()> {
     let engine = Engine::new();
     let base = engine.create::<OwnedParam>(OwnerConfig::default())?;
     let base = engine.edit(&base, |tx| tx.set(tx.model().amount, 42))?;
@@ -396,15 +368,20 @@ fn typed_initializer_validates_clears_and_keeps_the_original_on_failure() -> Res
     let recorded = engine.evaluate(&base, base.model().output)?;
     let configure = |config: &mut OwnerConfig| {
         config.owner_version = 2;
-        config.require_amount = true;
         Ok(())
     };
     let session = graphwright::Session::new(base.clone());
-    let result = engine.reconfigure(&base, configure, |tx| tx.clear(tx.model().amount));
-    assert!(matches!(
-        result,
-        Err(Error::Validation(rules)) if rules.len() == 1 && rules[0].path == "amount_required"
-    ));
+    let clear_amount = |tx: &mut graphwright::Transaction<OwnedParam>| {
+        tx.clear(tx.model().amount)?;
+        if *tx.get(tx.model().unaffected)? > 0 {
+            return Err(Error::State("amount required above zero".into()));
+        }
+        Ok(())
+    };
+    let result = engine.reconfigure(&base, configure, clear_amount);
+    assert!(
+        matches!(result, Err(Error::State(message)) if message == "amount required above zero")
+    );
     let active = session.snapshot()?;
     assert_eq!(active.id(), base.id());
     assert_eq!(*active.get(active.model().amount)?, 42);
@@ -416,8 +393,8 @@ fn typed_initializer_validates_clears_and_keeps_the_original_on_failure() -> Res
     );
 
     let repaired = engine.reconfigure(&base, configure, |tx| {
-        tx.clear(tx.model().amount)?;
-        tx.set(tx.model().unaffected, 0)
+        tx.set(tx.model().unaffected, 0)?;
+        clear_amount(tx)
     })?;
     assert_eq!(repaired.param_version(repaired.model().amount)?, None);
     assert_eq!(*repaired.get(repaired.model().unaffected)?, 0);

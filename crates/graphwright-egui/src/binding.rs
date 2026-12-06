@@ -90,7 +90,10 @@ impl<'a, M: ModelDefinition, T: Value> Binding<'a, M, T> {
         self.stage(self.version, value);
     }
 
-    pub(super) fn reject(&mut self, error: String) {
+    /// Report a parsing or construction error and preserve the current draft.
+    /// This rejects the staged frame just like other failed edit intents.
+    pub fn reject(&mut self, error: impl std::fmt::Display) {
+        let error = error.to_string();
         self.control.error = Some(error.clone());
         self.commands.reject(Error::Query(error));
     }

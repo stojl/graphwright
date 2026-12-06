@@ -4,7 +4,7 @@
   "model_schema_version": 1,
   "configuration_schema": "configuration@1",
   "topology": {
-    "revision": "41c47d1a675ed52627a13dd9055a64972a324c8977b6eafd8597e656ef3b7e9b",
+    "revision": "7ed1b32aeab3eef8ded15043587efa331fc483deb80ab474cc28b36b91628ff6",
     "build": "inventory@1",
     "root": "/m9:inventory",
     "modules": {
@@ -60,6 +60,7 @@
       "/m9:inventory/m8:original/m5:whole/n5:twice": {
         "path": "original.whole.twice",
         "name": "twice",
+        "label": "Twice",
         "local_key": "twice",
         "module": "/m9:inventory/m8:original/m5:whole",
         "schema": "i64@1",
@@ -94,7 +95,7 @@
         "public": true,
         "output": false,
         "param": {
-          "label": "quantity",
+          "label": "Quantity",
           "description": "",
           "has_default": true,
           "default": 12
@@ -118,7 +119,7 @@
         "public": true,
         "output": false,
         "param": {
-          "label": "spare",
+          "label": "Spare",
           "description": "",
           "has_default": true,
           "default": 10
@@ -131,18 +132,6 @@
         "conditional": false
       }
     },
-    "ports": {},
-    "validations": {
-      "nonempty": []
-    },
-    "validation_rules": {
-      "nonempty": {
-        "id": "/m9:inventory/v8:nonempty",
-        "implementation": "member-count@1",
-        "callable": "v4_persistence::check_inventory_size",
-        "kind": "Structural",
-        "structural_facts": 1
-      }
-    }
+    "ports": {}
   }
 }

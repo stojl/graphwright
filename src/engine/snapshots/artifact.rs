@@ -852,9 +852,12 @@ fn restore_params(graph: &Graph, artifact: &ScenarioArtifact) -> Result<ParamSta
     if let Some(id) = records.keys().next() {
         return Err(state(format!("unknown saved param {id}")));
     }
-    let mut params = ParamState::attached(graph.clone(), values, revision, artifact.lineage);
-    params.validate(graph)?;
-    Ok(params)
+    Ok(ParamState::attached(
+        graph.clone(),
+        values,
+        revision,
+        artifact.lineage,
+    ))
 }
 
 type VersionStep = (u32, u32);
@@ -885,8 +888,7 @@ impl MigrationRegistry {
     }
 
     /// Approve decoding the existing wire representation using the new
-    /// schema at this logical param. Upgrade still runs the target codec and
-    /// all candidate validations.
+    /// schema at this logical param. Upgrade still runs the target codec.
     pub fn approve_value_schema(
         &mut self,
         model: &str,

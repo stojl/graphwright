@@ -22,7 +22,6 @@ pub use reconcile::{IdChanges, Migration, StructureChange};
 pub use reuse::{RetainedCache, ReuseVerifier, VerifiedResult};
 pub use scenario::{
     ParamMigrationKind, ParamMigrationOrigin, ParamState, SourceKind, SourceOrigin,
-    ValidationViolation,
 };
 pub use scope::{EvaluationPool, EvaluationScope, PendingEvaluation, ScopedEvaluation};
 pub use snapshots::{

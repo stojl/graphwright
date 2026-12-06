@@ -56,17 +56,6 @@ struct PendingPort {
     public: bool,
 }
 
-struct PendingValidator {
-    arguments: Vec<Slots>,
-    metadata: ValidationRule,
-    operation: PendingValidation,
-}
-
-enum PendingValidation {
-    Candidate(ValidatorOperation),
-    Structural(Box<dyn FnOnce() -> Result<()>>),
-}
-
 enum Pending {
     Node(Box<PendingNode>),
     Port(PendingPort),
@@ -130,7 +119,6 @@ pub struct GraphBuilder {
     registry: Registry,
     build_version: Option<String>,
     build_identity: Option<String>,
-    validations: BTreeMap<String, PendingValidator>,
     limits: BuildLimits,
 }
 
@@ -157,7 +145,6 @@ impl GraphBuilder {
             registry: Registry::default(),
             build_version: None,
             build_identity: None,
-            validations: BTreeMap::new(),
             limits: BuildLimits::default(),
         }
     }
@@ -176,7 +163,7 @@ impl GraphBuilder {
     }
 
     fn check_entry_limit(&self, path: &str) -> Result<()> {
-        let count = self.modules.len() + self.entries.len() + self.validations.len();
+        let count = self.modules.len() + self.entries.len();
         if count >= self.limits.entries {
             return Err(build(format!(
                 "graph entry limit {} exceeded at {path}",
@@ -490,11 +477,16 @@ impl GraphBuilder {
         description: &str,
     ) -> Result<()> {
         let metadata = &mut self.pending_node(node.into().raw)?.metadata;
+        let label = if label.is_empty() {
+            default_label(&metadata.name)
+        } else {
+            label.into()
+        };
         if let Some(param) = &mut metadata.param {
-            param.label = label.into();
+            param.label = label;
             param.description = description.into();
         } else {
-            metadata.label = label.into();
+            metadata.label = label;
             metadata.description = description.into();
         }
         Ok(())
@@ -537,7 +529,6 @@ impl GraphBuilder {
             {
                 Some("incoming port")
             }
-            None if self.validations.contains_key(&path) => Some("validation rule"),
             None => None,
         };
         if let Some(existing) = existing {
@@ -663,7 +654,7 @@ impl GraphBuilder {
     ) -> Result<Param<T>> {
         let metadata = ParamDescription {
             label: if options.label.is_empty() {
-                name.into()
+                default_label(name)
             } else {
                 options.label.into()
             },
@@ -738,7 +729,11 @@ impl GraphBuilder {
             metadata: NodeDescription {
                 path,
                 name: name.into(),
-                label: String::new(),
+                label: if param.is_none() {
+                    default_label(name)
+                } else {
+                    String::new()
+                },
                 description: String::new(),
                 local_key: key.into(),
                 module: module.id.clone(),
@@ -806,140 +801,6 @@ impl GraphBuilder {
             return Err(build("operation metadata requires a computational node"));
         }
         Ok(node)
-    }
-
-    /// Check relationships in the whole candidate using borrowed params and
-    /// constants. Missing dependencies leave the rule pending. Computed
-    /// dependencies are rejected at compile time.
-    pub fn validate_candidate<F: 'static, E: fmt::Display + 'static>(
-        &mut self,
-        module: &Module,
-        rule: &str,
-        args: impl Arguments<F, (), std::result::Result<(), E>>,
-        function: F,
-    ) -> Result<()> {
-        self.validate_candidate_versioned(module, rule, type_name::<F>(), args, function)
-    }
-
-    /// Register a named relationship rule with an explicit implementation version.
-    pub fn validate_candidate_versioned<F: 'static, E: fmt::Display + 'static>(
-        &mut self,
-        module: &Module,
-        rule: &str,
-        implementation: &str,
-        args: impl Arguments<F, (), std::result::Result<(), E>>,
-        function: F,
-    ) -> Result<()> {
-        self.register_validator(
-            module,
-            rule,
-            PendingValidator {
-                arguments: args.slots(),
-                metadata: validation_rule::<F>(
-                    module,
-                    rule,
-                    implementation,
-                    ValidationKind::RequirePresent,
-                ),
-                operation: PendingValidation::Candidate(ValidatorOperation::Present(
-                    args.operation(function, |value| {
-                        value
-                            .map(Computed::new)
-                            .map_err(|error| error.to_string().into())
-                    }),
-                )),
-            },
-        )
-    }
-
-    /// Validate declared sources, including slots whose values are missing.
-    /// The rule receives a view restricted to these typed source handles.
-    pub fn validate_absence<F>(
-        &mut self,
-        module: &Module,
-        rule: &str,
-        implementation: &str,
-        sources: crate::Targets,
-        function: F,
-    ) -> Result<()>
-    where
-        F: Fn(&CandidateSources<'_>) -> Result<()> + Send + Sync + 'static,
-    {
-        let arguments = sources
-            .0
-            .into_iter()
-            .map(|Target(slot, _)| Slots {
-                shape: Shape::Scalar,
-                slots: vec![slot],
-            })
-            .collect();
-        self.register_validator(
-            module,
-            rule,
-            PendingValidator {
-                arguments,
-                metadata: validation_rule::<F>(
-                    module,
-                    rule,
-                    implementation,
-                    ValidationKind::AbsenceAware,
-                ),
-                operation: PendingValidation::Candidate(ValidatorOperation::Optional(Box::new(
-                    function,
-                ))),
-            },
-        )
-    }
-
-    /// Validate typed, immutable construction facts once during compilation
-    /// and record their encoding in the manifest.
-    pub fn validate_structure<T, F>(
-        &mut self,
-        module: &Module,
-        rule: &str,
-        implementation: &str,
-        facts: T,
-        function: F,
-    ) -> Result<()>
-    where
-        T: Value + Serialize,
-        F: Fn(&T) -> Result<()> + Send + Sync + 'static,
-    {
-        let mut metadata =
-            validation_rule::<F>(module, rule, implementation, ValidationKind::Structural);
-        metadata.structural_facts = Some(crate::persistence::checked_json::encode(&facts)?);
-        self.register_validator(
-            module,
-            rule,
-            PendingValidator {
-                arguments: Vec::new(),
-                metadata,
-                operation: PendingValidation::Structural(Box::new(move || function(&facts))),
-            },
-        )
-    }
-
-    fn register_validator(
-        &mut self,
-        module: &Module,
-        rule: &str,
-        validator: PendingValidator,
-    ) -> Result<()> {
-        for &slot in validator
-            .arguments
-            .iter()
-            .flat_map(|argument| &argument.slots)
-        {
-            self.slot(slot)?;
-        }
-        if validator.metadata.implementation.trim().is_empty() {
-            return Err(build(
-                "validation implementation identity must not be empty",
-            ));
-        }
-        let path = self.check_child(module, rule, rule, "validation rule")?;
-        self.validations.insert(path, validator);
-        Ok(())
     }
 
     pub fn define<T: Value, F: 'static>(
@@ -1296,42 +1157,6 @@ impl GraphBuilder {
             }
         }
 
-        let mut validations = Vec::new();
-        let mut validation_descriptions = BTreeMap::new();
-        let mut validation_rules = BTreeMap::new();
-        for (path, pending) in self.validations {
-            let (params, descriptors): (Vec<_>, Vec<_>) = pending
-                .arguments
-                .iter()
-                .map(|argument| resolve_argument(argument, &by_slot))
-                .unzip();
-            let dependencies: Vec<_> = params.into_iter().flatten().collect();
-            if let Some(node) = dependencies
-                .iter()
-                .map(|id| &descriptions[id])
-                .find(|node| node.param.is_none() && !node.constant)
-            {
-                return Err(build(format!(
-                    "validator {path} cannot use computed node {}",
-                    node.path
-                )));
-            }
-            validation_descriptions.insert(path.clone(), descriptors);
-            let id = pending.metadata.id.clone();
-            validation_rules.insert(path.clone(), pending.metadata);
-            match pending.operation {
-                PendingValidation::Candidate(operation) => validations.push(CandidateValidator {
-                    path,
-                    id,
-                    dependencies,
-                    operation,
-                }),
-                PendingValidation::Structural(check) => {
-                    check()
-                        .map_err(|error| build(format!("structural validator {path}: {error}")))?;
-                }
-            }
-        }
         let (order, consumers) = topological(&descriptions, &locations)?;
         let mut description = Description {
             revision: GraphRevision(String::new()),
@@ -1342,8 +1167,6 @@ impl GraphBuilder {
             modules: self.modules,
             nodes: descriptions,
             ports,
-            validations: validation_descriptions,
-            validation_rules,
         };
         description.revision = description.fingerprint()?;
         Ok(Graph(Arc::new(Compiled {
@@ -1355,7 +1178,6 @@ impl GraphBuilder {
             nodes,
             consumers,
             registry: self.registry,
-            validations,
         })))
     }
 }
@@ -1367,21 +1189,6 @@ fn encode_source(value: &Erased, codec: Option<&Codec>) -> (Option<Json>, Option
     match codec.encode(value) {
         Ok(encoded) => (Some(encoded), None),
         Err(error) => (None, Some(error.to_string())),
-    }
-}
-
-fn validation_rule<F>(
-    module: &Module,
-    key: &str,
-    implementation: &str,
-    kind: ValidationKind,
-) -> ValidationRule {
-    ValidationRule {
-        id: ValidationRuleId(child_id(module.id.as_str(), 'v', key)),
-        implementation: implementation.into(),
-        callable: type_name::<F>().into(),
-        kind,
-        structural_facts: None,
     }
 }
 
@@ -1403,7 +1210,20 @@ fn resolve_argument(argument: &Slots, slots: &[NodeId]) -> (Vec<NodeId>, Argumen
     (members, descriptor)
 }
 
-fn check_names(key: &str, name: &str) -> Result<()> {
+fn default_label(name: &str) -> String {
+    let words = name
+        .split('_')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut characters = words.chars();
+    match characters.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + characters.as_str(),
+        None => name.into(),
+    }
+}
+
+pub(super) fn check_names(key: &str, name: &str) -> Result<()> {
     if key.is_empty() || name.is_empty() {
         return Err(build("stable keys and names must be nonempty"));
     }

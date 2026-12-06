@@ -167,20 +167,11 @@ fn fallback_amount(value: &Fallback) -> i64 {
     value.0
 }
 
-fn nonnegative(value: &i64) -> std::result::Result<(), &'static str> {
-    if *value >= 0 {
-        Ok(())
-    } else {
-        Err("discount is negative")
-    }
-}
-
 module! {
     Pension(config groups: Vec<String>) {
         pub module assumptions {
             pub param discount: i64 = 10;
             pub param memo: String;
-            validate discount_ok = nonnegative(discount);
         }
         pub param enabled: bool = false;
         pub const fallback_data: Fallback = Fallback(918273);
@@ -805,14 +796,11 @@ fn explicit_invalidation_preserves_base_siblings_and_unrelated_branches() -> Res
 
     let invalid = engine.edit(&base, |tx| {
         tx.invalidate_id(source_id)?;
-        tx.set(model.assumptions.discount, -1)
+        tx.set(model.assumptions.discount, 20)?;
+        tx.invalidate(model.discount_view)
     });
-    assert!(matches!(invalid, Err(Error::Validation(_))));
+    assert!(matches!(invalid, Err(Error::NotComputed { .. })));
     assert_eq!(*base.get(model.assumptions.discount)?, 10);
-    assert!(matches!(
-        engine.edit(&base, |tx| tx.invalidate(model.discount_view)),
-        Err(Error::NotComputed { .. })
-    ));
     assert!(matches!(
         engine.edit(&base, |tx| tx.invalidate(model.fallback_data)),
         Err(Error::NotComputed { .. })

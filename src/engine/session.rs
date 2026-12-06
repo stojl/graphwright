@@ -411,7 +411,6 @@ impl<C, M> LiveHistory<C, M> {
         if tx.changed.is_empty() && tx.invalidated.is_empty() {
             return Ok(());
         }
-        tx.scenario.validate(&initial.graph)?;
 
         let changes = param_changes(&initial.scenario, &tx.scenario, tx.changed.iter());
         let invalidated = Arc::new(

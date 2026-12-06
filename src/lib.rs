@@ -14,10 +14,11 @@ pub use engine::{
     Transaction, ValueVersionId,
 };
 pub use graph::{
-    Computed, Diagnostic, Graph, GraphBuilder, GraphRevisionId, ModuleCollection, ModuleDefinition,
-    ModuleId, Node, NodeId, Param,
+    Computed, Diagnostic, Graph, GraphBuilder, GraphRevisionId, KeyedList, ModuleCollection,
+    ModuleDefinition, ModuleEntry, ModuleId, Node, NodeId, Param,
 };
-pub use value::Value;
+pub use graphwright_macros::PersistedValue;
+pub use value::{PersistedValue, Value};
 
 /// Errors in construction, state management, and querying a model.
 /// Domain failures are recorded in an execution snapshot.
@@ -27,15 +28,10 @@ pub enum Error {
     Build(String),
     #[error("{0}")]
     State(String),
-    #[error("candidate validation failed: {0:?}")]
-    Validation(Vec<engine::ValidationViolation>),
     #[error("no default for {path}")]
     MissingDefault { path: String },
-    #[error("incomplete scenario (missing params: {missing:?}, pending rules: {pending:?})")]
-    Incomplete {
-        missing: Vec<NodeId>,
-        pending: Vec<String>,
-    },
+    #[error("incomplete scenario (missing params: {missing:?})")]
+    Incomplete { missing: Vec<NodeId> },
     #[error("unresolved migration params: {slots:?}")]
     MigrationUnresolved { slots: Vec<NodeId> },
     #[error("handle belongs to another graph")]
@@ -173,5 +169,21 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 /// let engine = Engine::new();
 /// let initial = engine.create::<AliasedParam>(()).unwrap();
 /// engine.edit(&initial, |tx| tx.set(tx.model().value, 3)).unwrap();
+/// ```
+///
+/// Domain rules live in Rust types, application commands or fallible operations.
+/// The former `validate` declaration is no longer accepted.
+///
+/// ```compile_fail
+/// use graphwright::module;
+/// fn positive(value: &i64) -> Result<(), &'static str> {
+///     (*value > 0).then_some(()).ok_or("expected a positive quantity")
+/// }
+/// module! {
+///     Quantity() {
+///         param value: i64 = 3;
+///         validate positive_value = positive(value);
+///     }
+/// }
 /// ```
 pub use graphwright_macros::module;

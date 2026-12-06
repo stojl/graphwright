@@ -652,3 +652,6 @@ fn selector_slider_and_coherent_section_keep_geometry_across_layouts() -> Result
     }
     Ok(())
 }
+
+#[path = "tests_model_ui.rs"]
+mod model_ui;

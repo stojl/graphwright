@@ -1,6 +1,6 @@
 use super::{
     Description, Entry, ModuleDescription, ModuleId, NodeDescription, NodeId, PortDescription,
-    PortId, ValidationRule,
+    PortId,
 };
 use crate::{Result, query};
 use serde::Serialize;
@@ -24,10 +24,6 @@ pub enum Inspection<'a> {
         id: &'a PortId,
         port: &'a PortDescription,
     },
-    Validation {
-        rule: &'a ValidationRule,
-        arguments: &'a [super::Argument],
-    },
 }
 
 impl Description {
@@ -41,11 +37,6 @@ impl Description {
             Some(Inspection::Module {
                 id,
                 module: &self.modules[id],
-            })
-        } else if let Some(rule) = self.validation_rules.get(path) {
-            Some(Inspection::Validation {
-                rule,
-                arguments: self.validations.get(path).map_or(&[], Vec::as_slice),
             })
         } else {
             self.ports

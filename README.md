@@ -2,7 +2,7 @@
 
 Graphwright is a headless Rust library for typed computational models. Write domain mathematics as ordinary Rust functions, describe dependencies with `module!` or the typed builder, and evaluate immutable scenarios.
 
-Graphwright tracks computational structure. Rust domain types define units, currencies, and what makes a value valid. Use constructors and validated deserialization for individual values. Use `validate` to check relationships across the candidate's parameters and constants.
+Graphwright tracks computational structure. Rust domain types define units, currencies, and what makes a value valid. Enforce invariants through checked constructors and deserializers. Group values into one domain type when they must always satisfy a shared invariant.
 
 ```rust
 use graphwright::{Engine, Result, Value, module};
@@ -48,6 +48,8 @@ fn main() -> Result<()> {
 
 A module can contain inline namespaces, reusable instances, and ordered collections. The compiler resolves forward references, aliases, and incoming ports before it validates the flattened DAG. Modules can consume each other's outputs wherever the individual computations are acyclic. Use `try node` for operations that can fail and `match` for an explicitly lazy conditional dependency.
 
+Declare defaults on model parameters with `param name: Type = expression;`. Use an inline value for a fixed default or a typed configuration field when it varies by module instance. A declaration without `= expression` starts missing. New slots receive their declared defaults, and `tx.reset(param)` applies the current model default. Reconfiguration preserves committed values and missing slots for compatible parameters. Restoring a saved scenario preserves its saved parameter state.
+
 ## Native UI demo
 
 ```sh
@@ -57,6 +59,21 @@ cargo run --locked -p graphwright-demo
 The workforce plan demo binds two editors to the same budget and renders companies and groups from the current model. Apply an edit with **Apply** or **Enter**. Save and reopen a plan by entering its JSON file path. The file is a standard Graphwright scenario artifact.
 
 The directory simulator starts with **Standard** choices. Select **Updated** and click **Refresh** to retire the `operations` choice, or select **Offline** and refresh to simulate a failed lookup. The editor keeps the saved department visible throughout and changes it when you choose a new department.
+
+Use **Alt+Up** or **Alt+Down** while editing headcount to move a group and keep its draft. Opening a workforce plan from model schema 1 runs an explicit upgrade in memory. The next Save writes schema 2. Open errors leave the current plan in place.
+
+### Author a native application
+
+Define domain constraints in constructors and deserializers. For a Serde-backed immutable value, derive `graphwright::PersistedValue`, give it a stable `#[graph(schema = "my-value@1")]` identity, and put `register MyValue;` in the root `module!` body. A root can declare its persistent configuration schema with `#[graph(config_schema = "my-model-config@1")]`. Graphwright uses declaration names for default labels and Rust doc comments for descriptions. Use `#[graph(label = "…")]` to override a label.
+
+Construct a host once with `Host::<Model>::configured(engine, Config::default)` and render with `host.show(ui, |gw| { … })`. The rendering context supports native egui containers through `with_ui` and stable collection traversal through `each`. It reads model handles and committed values from one captured view.
+
+- Use `gw.param(handle)` or `gw.params((first, second))` for default editors. A domain type can implement `DefaultEditor` by delegating to `editor.text()`. For a custom widget, use `gw.bind(handle).edit(|ui, binding| { … })`. Give repeated bindings in the same scope distinct `placement` values.
+- Use `gw.value(node)` or `gw.observe(node).format(display)` for a single result. Use `gw.show((node, param), |ui, (value, input)| { … })` for a presentation that needs several current values. Historical values can be enabled explicitly for a single output.
+- Use `gw.bind(handle).select_from(choices)` to read verified choices from a node. Use `Projection` with `refresh_button` and `retry_button` to act on a set of targets. A frame that changes the revision drops captured retry intents, then the next frame collects demand for the new revision.
+- Use `KeyedList` for ordered configuration with persistent keys. Bind `ConfigCollection` with read and write accessors that select the same list. Generic actions check keys, names, and order against the captured and candidate graph. Use domain commands for filtered or generated collections.
+
+The [minimal example](apps/graphwright-demo/examples/minimal.rs) and [workforce implementation report](docs/boilerplate-implementation.md) show both paths.
 
 ## Reconfigure a scenario
 
@@ -102,7 +119,13 @@ fn main() -> Result<()> {
 }
 ```
 
-The structural edit preserves group A's committed parameter and its compatible demand result. Acquire fresh handles from the candidate's typed interface. The initialization closure can stage edits using those handles before the candidate is validated.
+The structural edit preserves group A's committed parameter and its compatible demand result. Acquire fresh handles from the candidate's typed interface. The initialization closure can stage edits using those handles. Returning an error leaves the base scenario intact.
+
+### Domain checks
+
+The `validate` declaration and builder validators have been removed. For a rule across independently editable parameters, read the staged values with `tx.get` inside an `Engine::edit` or `Engine::reconfigure` closure. Returning an error rejects the whole candidate. Check configuration invariants during Rust model construction. Use a `try node` when a condition should fail a computation and leave independent results available.
+
+Graphwright checks handle ownership, topology, schema compatibility and transaction preconditions. Use `Scenario::check_complete` to require a committed value for every parameter.
 
 `Engine::sweep` runs independent value branches with a caller-selected worker limit. It returns cases in the supplied order and reports editing or request errors on the affected cases.
 
@@ -166,6 +189,8 @@ messages and their source chains. `try_define` and `try_define_report` retain
 the original typed error for `Execution::error` when it implements `Value`.
 
 ## Inspect and save
+
+Portable scenario artifacts can be restored when their model, configuration and value schemas are compatible. Older manifests and snapshots can still be read as evidence, with retired validation metadata ignored. Models that never declared a validator keep their graph fingerprint. Reopening a live checkpoint whose graph recorded validators requires the earlier build.
 
 - `Graph::description`, `upstream`, and `downstream` expose potential dependencies. `Execution::record` exposes actual dependencies, provenance, outcomes, and diagnostics. Evaluations retain target values by default. `run_all` retains all values, and `Retention::Evidence` keeps outcome records without value contents.
 - `Execution::compare` aligns canonical nodes within a lineage. `compare_with` can explicitly align stable keys across lineages of the same model definition. The report includes source changes, per-execution divergence frontiers, and missing evidence. Evidence without a recorded lineage requires explicit alignment. Register a typed comparator for a domain value with `GraphBuilder::register_comparator`. For saved domain values, use `Snapshot::compare_using` with a graph that has the matching codecs and comparators. Standalone snapshot and CLI comparisons use the built-in comparators and show unavailable results for custom types.

@@ -4,6 +4,8 @@
 
 Status: design proposal, superseding `graphwright-api-design-v3.md` for the core API. All API signatures and macro syntax are proposed; they are not claims of implemented or compiled Rust code.
 
+The candidate validator proposals in this document are historical. The current API puts domain checks in types, application commands, and fallible operations. [Current domain checks](README.md#domain-checks)
+
 > Save what the user specifies. Execute what the model requires.
 
 ## 1. Purpose and scope

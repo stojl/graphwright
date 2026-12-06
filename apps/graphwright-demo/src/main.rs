@@ -1,14 +1,17 @@
+mod directory;
+mod domain;
+mod migration;
 mod model;
 
+#[cfg(test)]
+mod tests;
+
+use directory::{Directory, DirectoryMode};
+use domain::{Budget, CompanyId, Headcount};
 use eframe::egui::{self, Color32, RichText, Stroke};
-use graphwright_egui::{
-    Frame, Host, Notice,
-    session::{View, core::Result},
-};
-use model::{
-    Company, CompanyConfig, Directory, DirectoryMode, Group, Plan, add_group, move_group, new_plan,
-    remove_group,
-};
+use graphwright::{ModelDefinition, ModuleEntry, Result};
+use graphwright_egui::{ConfigCollection, DefaultEditor, Host, ModelUi, ParamEditor};
+use model::{Company, Config, GroupConfig, Plan};
 use std::time::Duration;
 
 const ACCENT: Color32 = Color32::from_rgb(122, 224, 193);
@@ -40,9 +43,9 @@ impl WorkforceApp {
     fn new(ctx: &egui::Context) -> Result<Self> {
         configure_style(ctx);
         let directory = Directory::new(Duration::from_millis(1500));
-        let engine = directory.engine()?;
-        let initial = new_plan(&engine)?;
-        let host = Host::new(ctx, engine, initial)?;
+        let host = Host::configured(directory.engine()?, Config::default)
+            .open_with(migration::restore_plan)
+            .build(ctx)?;
         Ok(Self {
             host,
             directory,
@@ -53,251 +56,210 @@ impl WorkforceApp {
 
 impl eframe::App for WorkforceApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.host.render(ui, |ui, view, frame, notice| {
-            sidebar(ui, view, frame, &self.directory, &mut self.path, notice);
-            plan(ui, view, frame);
+        self.host.show(ui, |gw| {
+            sidebar(gw, &self.directory, &mut self.path);
+            plan(gw);
         });
     }
 }
 
-fn sidebar(
-    ui: &mut egui::Ui,
-    view: &View<Plan>,
-    frame: &mut Frame<'_, Plan>,
-    directory: &Directory,
-    path: &mut String,
-    notice: Option<&Notice>,
-) {
-    let model = view.model();
-    egui::Panel::left("plan_sidebar")
-        .exact_size(296.0)
-        .resizable(false)
-        .frame(egui::Frame::new().fill(SURFACE).inner_margin(20))
-        .show_inside(ui, |ui| {
-            ui.label(
+fn sidebar(gw: &mut ModelUi<Plan>, directory: &Directory, path: &mut String) {
+    let model = gw.model();
+    gw.with_ui(
+        |ui, render| {
+            egui::Panel::left("plan_sidebar")
+                .exact_size(296.0)
+                .resizable(false)
+                .frame(egui::Frame::new().fill(SURFACE).inner_margin(20))
+                .show_inside(ui, |ui| render(ui))
+        },
+        |gw| {
+            gw.ui.label(
                 RichText::new("Graphwright")
                     .size(21.0)
                     .strong()
                     .color(ACCENT),
             );
-            ui.add_space(24.0);
-            ui.heading("Plan file");
-            ui.add_space(3.0);
-            ui.label("File path");
-            ui.add(
-                egui::TextEdit::singleline(path)
-                    .id_salt("plan_file_path")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                if ui.button("New").clicked() {
-                    frame.command(|commands| commands.new_model(new_plan));
-                }
-                let have_path = !path.trim().is_empty();
-                if ui
-                    .add_enabled(have_path, egui::Button::new("Open"))
-                    .clicked()
-                {
-                    frame.command(|commands| commands.open(path.trim()));
-                }
-                if ui
-                    .add_enabled(have_path, egui::Button::new("Save"))
-                    .clicked()
-                {
-                    frame.command(|commands| commands.save(path.trim()));
-                }
-            });
-            let (notice, error) = notice.map_or(("", false), |notice| {
-                (notice.message.as_str(), notice.error)
-            });
-            let color = if error {
-                ui.visuals().error_fg_color
-            } else {
-                ACCENT
-            };
-            ui.add_sized(
-                [
-                    ui.available_width(),
-                    ui.text_style_height(&egui::TextStyle::Body),
-                ],
-                egui::Label::new(RichText::new(notice).color(color))
-                    .halign(egui::Align::Min)
-                    .truncate(),
+            gw.ui.add_space(24.0);
+            gw.ui.heading("Plan file");
+            gw.ui.add_space(3.0);
+            gw.file_controls(path);
+            gw.notice_line(ACCENT);
+
+            section(gw.ui, "Directory simulator");
+            directory_controls(gw.ui, directory);
+            let departments = model.companies.project(|company| company.departments);
+            gw.with_ui(
+                |ui, render| ui.horizontal(|ui| render(ui)),
+                |gw| {
+                    gw.refresh_button("Refresh", &departments);
+                    gw.retry_button("Retry", &departments);
+                },
             );
 
-            ui.add_space(20.0);
-            ui.separator();
-            ui.add_space(12.0);
-            ui.heading("Directory simulator");
-            ui.weak("Choose a response, then refresh to fetch department choices.");
-            let mut mode = directory.mode();
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut mode, DirectoryMode::Standard, "Standard");
-                ui.selectable_value(&mut mode, DirectoryMode::Updated, "Updated");
-                ui.selectable_value(&mut mode, DirectoryMode::Offline, "Offline");
-            });
-            if mode != directory.mode() {
-                directory.set_mode(mode);
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Refresh").clicked() {
-                    frame.command(|commands| {
-                        for (_, company) in model.companies.iter() {
-                            commands.refresh(company.departments);
-                        }
-                    });
-                }
-                let failed = |company: &Company| {
-                    view.result(company.departments)
-                        .is_ok_and(|result| result.diagnostic().is_some())
-                };
-                if ui
-                    .add_enabled(
-                        model.companies.iter().any(|(_, company)| failed(company)),
-                        egui::Button::new("Retry"),
-                    )
-                    .clicked()
-                {
-                    for (_, company) in model
-                        .companies
-                        .iter()
-                        .filter(|(_, company)| failed(company))
-                    {
-                        frame.retry(company.departments);
-                    }
-                }
-            });
-
-            ui.add_space(20.0);
-            ui.separator();
-            ui.add_space(12.0);
-            ui.heading("Quick edit");
-            frame.text(ui, "Budget", model.budget_per_employee);
-        });
+            section(gw.ui, "Quick edit");
+            gw.bind(model.budget_per_employee).label("Budget").show();
+        },
+    );
 }
 
-fn plan(ui: &mut egui::Ui, view: &View<Plan>, frame: &mut Frame<'_, Plan>) {
-    let model = view.model();
-    let config = view.scenario().config();
-    egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(PAGE).inner_margin(24))
-        .show_inside(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.heading(RichText::new("Workforce plan").size(30.0));
-                    ui.add_space(13.0);
-                    frame.text(ui, "Budget / employee", model.budget_per_employee);
-                    ui.add_space(16.0);
-
-                    for (key, company) in model.companies.iter() {
-                        frame.scope(ui, company.module_id(), |ui, frame| {
-                            company_card(ui, frame, key, company, config.company(key));
-                        });
-                        ui.add_space(14.0);
-                    }
-                });
-        });
+fn section(ui: &mut egui::Ui, heading: &str) {
+    ui.add_space(20.0);
+    ui.separator();
+    ui.add_space(12.0);
+    ui.heading(heading);
 }
 
-fn company_card(
-    ui: &mut egui::Ui,
-    frame: &mut Frame<'_, Plan>,
-    company_key: &str,
-    company: &Company,
-    config: &CompanyConfig,
-) {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(10)
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.heading(&config.name);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Add group").clicked() {
-                        frame.command(add_group(company_key));
-                    }
-                });
-            });
-            frame.text(ui, "Company code", company.code);
-            ui.add_space(6.0);
-            if company.groups.is_empty() {
-                ui.weak("No groups");
-            }
-            for (position, (key, group)) in company.groups.iter().enumerate() {
-                ui.separator();
-                frame.scope(ui, group.module_id(), |ui, frame| {
-                    group_row(
-                        ui,
-                        frame,
-                        (company_key, key),
-                        group,
-                        config.group_name(key),
-                        company,
-                        position,
-                    );
-                });
-            }
-        });
-}
-
-fn group_row(
-    ui: &mut egui::Ui,
-    frame: &mut Frame<'_, Plan>,
-    (company_key, group_key): (&str, &str),
-    group: &Group,
-    name: &str,
-    company: &Company,
-    position: usize,
-) {
-    let can_move_up = position > 0;
-    let can_move_down = position + 1 < company.groups.len();
-    let reorder = |offset| move_group(company_key, group_key, offset);
-    ui.horizontal(|ui| {
-        ui.strong(name);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Remove").clicked() {
-                frame.command(remove_group(company_key, group_key));
-            }
-            if ui
-                .add_enabled(can_move_down, egui::Button::new("Down"))
-                .on_hover_text("Move group down. Alt+Down while editing headcount.")
-                .clicked()
-            {
-                frame.command(reorder(1));
-            }
-            if ui
-                .add_enabled(can_move_up, egui::Button::new("Up"))
-                .on_hover_text("Move group up. Alt+Up while editing headcount.")
-                .clicked()
-            {
-                frame.command(reorder(-1));
-            }
-        });
+fn directory_controls(ui: &mut egui::Ui, directory: &Directory) {
+    ui.weak("Choose a response, then refresh to fetch department choices.");
+    let current = directory.mode();
+    let mut mode = current;
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut mode, DirectoryMode::Standard, "Standard");
+        ui.selectable_value(&mut mode, DirectoryMode::Updated, "Updated");
+        ui.selectable_value(&mut mode, DirectoryMode::Offline, "Offline");
     });
-    if frame
-        .text(ui, "Headcount", group.headcount)
-        .is_some_and(|input| input.has_focus())
-    {
-        if can_move_up
-            && ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp))
-        {
-            frame.command(reorder(-1));
-        }
-        if can_move_down
-            && ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown))
-        {
-            frame.command(reorder(1));
-        }
+    if mode != current {
+        directory.set_mode(mode);
     }
-    frame.selector(ui, "Department", group.department, company.departments);
-    frame.value(ui, "Group allocation", group.allocation, |value| {
-        format!("${value}")
+}
+
+fn plan(gw: &mut ModelUi<Plan>) {
+    let model = gw.model();
+    gw.with_ui(
+        |ui, render| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(PAGE).inner_margin(24))
+                .show_inside(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| render(ui))
+                })
+        },
+        |gw| {
+            gw.ui.heading(RichText::new("Workforce plan").size(30.0));
+            gw.ui.add_space(13.0);
+            gw.param(model.budget_per_employee);
+            gw.ui.add_space(16.0);
+            gw.each(&model.companies, |gw, entry| {
+                company_card(gw, entry);
+                gw.ui.add_space(8.0);
+            });
+        },
+    );
+}
+
+fn right_controls<R>(ui: &mut egui::Ui, render: &mut dyn FnMut(&mut egui::Ui) -> Option<R>) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        render(ui)
     });
-    ui.add_space(4.0);
+}
+
+fn company_groups(key: &str) -> ConfigCollection<Config, GroupConfig> {
+    ConfigCollection::new(
+        key.to_owned(),
+        |config: &Config, key| Ok(&config.companies.get(key)?.groups),
+        |config, key| Ok(&mut config.companies.get_mut(key)?.groups),
+    )
+}
+
+fn company_card<'view>(gw: &mut ModelUi<'_, '_, 'view, Plan>, entry: ModuleEntry<'view, Company>) {
+    let company = entry.module();
+    gw.with_ui(
+        |ui, render| {
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0_f32, LINE))
+                .corner_radius(10)
+                .inner_margin(16)
+                .show(ui, |ui| render(ui))
+        },
+        |gw| {
+            let groups = gw.collection(&company.groups, company_groups(entry.key()));
+            gw.ui.set_min_width(gw.ui.available_width());
+            gw.with_ui(
+                |ui, render| ui.horizontal(|ui| render(ui)),
+                |gw| {
+                    gw.ui.heading(entry.name());
+                    gw.with_ui(right_controls, |gw| {
+                        groups.add_button(
+                            gw,
+                            "Add group",
+                            |key| format!("Group {}", &key[..6]),
+                            GroupConfig::for_added_group,
+                        );
+                    });
+                },
+            );
+            gw.param(company.code);
+            gw.ui.add_space(6.0);
+            if company.groups.is_empty() {
+                gw.ui.weak("No groups");
+            }
+            groups.rows(gw, |gw, entry, actions| {
+                gw.ui.separator();
+                gw.with_ui(
+                    |ui, render| ui.horizontal(|ui| render(ui)),
+                    |gw| {
+                        gw.ui.strong(entry.name());
+                        gw.with_ui(right_controls, |gw| {
+                            actions.remove_button(gw, "Remove");
+                            actions.move_button(gw, "Down", 1).on_hover_text(
+                                "Move group down. Alt+Down while editing headcount.",
+                            );
+                            actions
+                                .move_button(gw, "Up", -1)
+                                .on_hover_text("Move group up. Alt+Up while editing headcount.");
+                        });
+                    },
+                );
+                let group = entry.module();
+                if gw
+                    .param(group.headcount)
+                    .is_some_and(|input| input.has_focus())
+                {
+                    for (key, offset) in [(egui::Key::ArrowUp, -1), (egui::Key::ArrowDown, 1)] {
+                        if actions.can_move(offset)
+                            && gw
+                                .ui
+                                .input_mut(|input| input.consume_key(egui::Modifiers::ALT, key))
+                        {
+                            actions.move_by(gw, offset);
+                        }
+                    }
+                }
+                gw.bind(group.department).select_from(company.departments);
+                gw.observe(group.allocation)
+                    .historical()
+                    .format(|value| format!("${value}"));
+                gw.ui.add_space(4.0);
+            });
+        },
+    );
+}
+
+impl DefaultEditor for Headcount {
+    fn edit<M: ModelDefinition>(
+        editor: ParamEditor<'_, '_, '_, '_, M, Self>,
+    ) -> Option<egui::Response> {
+        editor.text()
+    }
+}
+
+impl DefaultEditor for Budget {
+    fn edit<M: ModelDefinition>(
+        editor: ParamEditor<'_, '_, '_, '_, M, Self>,
+    ) -> Option<egui::Response> {
+        editor.text()
+    }
+}
+
+impl DefaultEditor for CompanyId {
+    fn edit<M: ModelDefinition>(
+        editor: ParamEditor<'_, '_, '_, '_, M, Self>,
+    ) -> Option<egui::Response> {
+        editor.text()
+    }
 }
 
 fn configure_style(ctx: &egui::Context) {

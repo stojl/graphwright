@@ -539,6 +539,11 @@ impl<const VERSION: u32> ModelDefinition for Inventory<VERSION> {
     const SCHEMA_VERSION: u32 = VERSION;
 
     fn build(builder: &mut GraphBuilder, (parent, members): Self::Config) -> Result<Self> {
+        if members.is_empty() {
+            return Err(graphwright::Error::Build(
+                "inventory must have members".into(),
+            ));
+        }
         let root = builder.root("inventory", "Inventory", "inventory")?;
         builder.build_version("inventory@1");
         builder.param(
@@ -552,13 +557,6 @@ impl<const VERSION: u32> ModelDefinition for Inventory<VERSION> {
             builder.param::<i64>(&root, "required", "required", None, ParamOptions::default())?;
         }
         let container = builder.collection(&root, &parent, &parent)?;
-        builder.validate_structure(
-            &root,
-            "nonempty",
-            "member-count@1",
-            members.len(),
-            check_inventory_size,
-        )?;
         for member in members {
             let item = builder.module(&container, &member, &member, "inventory-item")?;
             let quantity = builder.param(
@@ -582,12 +580,6 @@ impl<const VERSION: u32> ModelDefinition for Inventory<VERSION> {
 
 fn twice_inventory(n: &i64) -> i64 {
     2 * n
-}
-
-fn check_inventory_size(count: &usize) -> Result<()> {
-    (*count > 0)
-        .then_some(())
-        .ok_or_else(|| graphwright::Error::State("inventory must have members".into()))
 }
 
 fn one_inventory() -> (String, Vec<String>) {
@@ -795,6 +787,25 @@ fn malformed_artifact_headers_and_inventory_are_rejected() -> Result<()> {
         Err(graphwright::Error::State(message)) if message.contains("inventory")
     ));
     assert_eq!(engine.save(&scenario)?.params, original.params);
+    Ok(())
+}
+
+#[test]
+fn portable_scenario_from_a_model_with_a_retired_rule_restores_strictly() -> Result<()> {
+    // Captured at 2e5a9d3 with the inventory's structural rule still declared.
+    let legacy: ScenarioArtifact = serde_json::from_str(include_str!(
+        "fixtures/inventory-before-validation-retirement.json"
+    ))?;
+    let engine = Engine::new();
+    let restored = engine.restore::<Inventory<1>>(&legacy)?;
+    let graph = restored.graph();
+    let id = graph.description().find("original.whole.quantity").unwrap();
+    assert_eq!(restored.get(graph.rebind_param::<i64>(id)?)?, &26);
+    let saved = engine.save(&restored)?;
+    assert_eq!(saved.lineage, legacy.lineage);
+    assert_eq!(saved.params, legacy.params);
+    assert_eq!(saved.modules, legacy.modules);
+    assert_eq!(saved.entries, legacy.entries);
     Ok(())
 }
 

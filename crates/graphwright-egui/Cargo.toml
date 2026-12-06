@@ -8,6 +8,8 @@ description = "Typed egui bindings for Graphwright sessions"
 [dependencies]
 egui = { version = "0.34", default-features = false }
 graphwright-session = { path = "../graphwright-session" }
+serde = "1"
 
 [dev-dependencies]
+graphwright = { path = "../.." }
 egui = { version = "0.34", default-features = false, features = ["default_fonts"] }

@@ -2,9 +2,7 @@ use super::{InvalidationGeneration, ModelLineageId};
 use crate::identity::occurrence;
 use crate::{
     Error, Graph, ModuleId, NodeId, Param, Result, Value,
-    graph::{
-        CandidateSources, GraphRevision, GraphRevisionId, ValidationRuleId, ValidatorOperation,
-    },
+    graph::{GraphRevision, GraphRevisionId},
     query, state,
     value::{Erased, downcast},
 };
@@ -146,14 +144,6 @@ impl ParamValue {
             .collect();
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValidationViolation {
-    pub rule: ValidationRuleId,
-    pub path: String,
-    pub message: String,
-    pub affected: Vec<NodeId>,
-}
-
 #[derive(Clone)]
 enum Data {
     Attached {
@@ -170,7 +160,6 @@ pub struct ParamState {
     data: Data,
     revision: Uuid,
     lineage: ModelLineageId,
-    pending_validations: Arc<[String]>,
     initial_generation: InvalidationGeneration,
     invalidations: Arc<BTreeMap<NodeId, InvalidationGeneration>>,
 }
@@ -186,9 +175,7 @@ impl std::fmt::Debug for ParamState {
 
 impl ParamState {
     pub fn with_defaults(graph: &Graph) -> Result<Self> {
-        let mut params = Self::new(graph.clone());
-        params.validate(graph)?;
-        Ok(params)
+        Ok(Self::new(graph.clone()))
     }
 
     pub(crate) fn new(graph: Graph) -> Self {
@@ -222,7 +209,6 @@ impl ParamState {
             },
             revision,
             lineage,
-            pending_validations: Arc::default(),
             initial_generation: InvalidationGeneration(occurrence()),
             invalidations: Arc::default(),
         }
@@ -378,60 +364,6 @@ impl ParamState {
         Ok(id)
     }
 
-    pub(super) fn validate(&mut self, graph: &Graph) -> Result<()> {
-        let mut violations = Vec::new();
-        let mut pending = Vec::new();
-        for validator in graph.validations() {
-            let values: Vec<_> = validator
-                .dependencies
-                .iter()
-                .map(|id| {
-                    graph
-                        .compiled(id)
-                        .constant
-                        .as_ref()
-                        .map(|(value, _)| value)
-                        .or_else(|| self.values().get(id).map(|param| &param.value))
-                })
-                .collect();
-            let check = match &validator.operation {
-                ValidatorOperation::Present(operation) => {
-                    if let Some(values) = values.into_iter().collect::<Option<Vec<_>>>() {
-                        operation(&values)
-                            .map(|_| ())
-                            .map_err(|error| error.message)
-                    } else {
-                        pending.push(validator.path.clone());
-                        continue;
-                    }
-                }
-                ValidatorOperation::Optional(operation) => operation(&CandidateSources {
-                    graph,
-                    dependencies: &validator.dependencies,
-                    values: &values,
-                })
-                .map_err(|error| error.to_string()),
-            };
-            if let Err(message) = check {
-                violations.push(ValidationViolation {
-                    rule: validator.id.clone(),
-                    path: validator.path.clone(),
-                    message,
-                    affected: validator.dependencies.clone(),
-                });
-            }
-        }
-        if !violations.is_empty() {
-            return Err(Error::Validation(violations));
-        }
-        self.pending_validations = pending.into();
-        Ok(())
-    }
-
-    pub(super) fn pending_validations(&self) -> &[String] {
-        &self.pending_validations
-    }
-
     pub(super) fn values(&self) -> &BTreeMap<NodeId, ParamValue> {
         self.live().expect("internal scenarios are attached").1
     }
@@ -458,7 +390,7 @@ impl ParamState {
     }
 
     pub fn restore(self, graph: &Graph) -> Result<Self> {
-        let mut params = match &self.data {
+        match &self.data {
             Data::Attached { graph: owner, .. } if owner.revision_id() == graph.revision_id() => {
                 Ok(self)
             }
@@ -471,9 +403,7 @@ impl ParamState {
                 }
                 decode(graph, saved)
             }
-        }?;
-        params.validate(graph)?;
-        Ok(params)
+        }
     }
 
     /// Restore a portable scenario into an explicitly chosen compatible graph.
@@ -483,9 +413,7 @@ impl ParamState {
     pub fn migrate_saved(self, graph: &Graph) -> Result<Self> {
         let saved = self.stored()?;
         if &saved.graph == graph.revision() {
-            let mut restored = decode(graph, &saved)?;
-            restored.validate(graph)?;
-            return Ok(restored);
+            return decode(graph, &saved);
         }
         let modules = saved.modules.as_ref().ok_or_else(|| {
             state("saved scenario lacks owner contracts; restore against its original graph or use an explicit migration")
@@ -525,7 +453,6 @@ impl ParamState {
             values.retain(|id, _| !saved.params.contains_key(id));
             values.extend(decoded.values().clone());
         }
-        next.validate(graph)?;
         Ok(next)
     }
 
@@ -695,7 +622,6 @@ impl<'de> Deserialize<'de> for ParamState {
             revision: saved.revision,
             lineage,
             data: Data::Detached(saved),
-            pending_validations: Arc::default(),
             initial_generation: InvalidationGeneration(occurrence()),
             invalidations: Arc::default(),
         })

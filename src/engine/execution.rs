@@ -182,8 +182,6 @@ pub struct Snapshot {
     pub settings: ExecutionSettings,
     #[serde(default)]
     pub requested: Vec<NodeId>,
-    #[serde(default)]
-    pub pending_validations: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unavailable_producers: BTreeSet<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -836,7 +834,6 @@ impl Prepared {
                 published: None,
                 settings: self.settings,
                 requested: self.targets.clone(),
-                pending_validations: Vec::new(),
                 unavailable_producers: BTreeSet::new(),
                 migrations: self.migrations.to_vec(),
                 module_migrations: self.module_migrations.to_vec(),
@@ -871,22 +868,6 @@ impl Prepared {
             }
         }
         run.snapshot.unavailable_producers = run.snapshot.external_producer_ids();
-        let pending = scenario.pending_validations();
-        if !pending.is_empty() {
-            let pending: BTreeSet<_> = pending.iter().collect();
-            run.snapshot.pending_validations = graph
-                .validations()
-                .iter()
-                .filter(|rule| {
-                    pending.contains(&rule.path)
-                        && rule
-                            .dependencies
-                            .iter()
-                            .any(|id| run.snapshot.records.contains_key(id))
-                })
-                .map(|rule| rule.path.clone())
-                .collect();
-        }
         match self.retention {
             Retention::Targets => {
                 let targets: BTreeSet<_> = self.targets.iter().collect();

@@ -1,8 +1,8 @@
-use crate::{Bindings, Frame, FrameWork};
+use crate::{Bindings, Frame, FrameWork, ModelUi};
 use egui::{Context, Ui, ViewportId};
 use graphwright_session::{
     Session, View,
-    core::{Engine, ModelDefinition, Result, Scenario},
+    core::{Engine, ModelDefinition, Result, Scenario, persistence::ScenarioArtifact},
 };
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +19,46 @@ pub struct Host<M: ModelDefinition> {
     session: Arc<Session<M>>,
     state: Arc<Mutex<Presentation<M>>>,
     viewport: ViewportId,
+    files: FileActions<M>,
+}
+
+type Factory<M> = dyn Fn(&Engine) -> Result<Scenario<M>> + Send + Sync;
+type Restore<M> = dyn Fn(&Engine, &ScenarioArtifact) -> Result<Scenario<M>> + Send + Sync;
+
+pub(crate) struct FileActions<M: ModelDefinition> {
+    pub(crate) new: Option<Arc<Factory<M>>>,
+    pub(crate) open: Option<Arc<Restore<M>>>,
+}
+
+/// Prepare the initial model and supply the same factory for New.
+pub struct HostBuilder<M: ModelDefinition> {
+    engine: Engine,
+    factory: Arc<Factory<M>>,
+    restore: Option<Arc<Restore<M>>>,
+}
+
+impl<M: ModelDefinition + Send + Sync + 'static> HostBuilder<M>
+where
+    M::Config: Send + Sync + 'static,
+{
+    /// Customize artifact restoration, for example to run explicit migrations.
+    pub fn open_with(
+        mut self,
+        restore: impl Fn(&Engine, &ScenarioArtifact) -> Result<Scenario<M>> + Send + Sync + 'static,
+    ) -> Self {
+        self.restore = Some(Arc::new(restore));
+        self
+    }
+
+    pub fn build(self, ctx: &Context) -> Result<Host<M>> {
+        let scenario = (self.factory)(&self.engine)?;
+        let mut host = Host::new(ctx, self.engine, scenario)?;
+        host.files = FileActions {
+            new: Some(self.factory),
+            open: self.restore,
+        };
+        Ok(host)
+    }
 }
 
 struct Presentation<M: ModelDefinition> {
@@ -37,6 +77,29 @@ impl<M: ModelDefinition + Send + Sync + 'static> Host<M>
 where
     M::Config: Send + Sync + 'static,
 {
+    /// Build a host from a factory using the supplied engine and resources.
+    pub fn builder(
+        engine: Engine,
+        factory: impl Fn(&Engine) -> Result<Scenario<M>> + Send + Sync + 'static,
+    ) -> HostBuilder<M> {
+        HostBuilder {
+            engine,
+            factory: Arc::new(factory),
+            restore: None,
+        }
+    }
+
+    /// Build a host whose initial and New scenarios use this configuration factory.
+    pub fn configured(
+        engine: Engine,
+        config: impl Fn() -> M::Config + Send + Sync + 'static,
+    ) -> HostBuilder<M>
+    where
+        M::Config: Clone,
+    {
+        Self::builder(engine, move |engine| engine.create::<M>(config()))
+    }
+
     pub fn new(ctx: &Context, engine: Engine, scenario: Scenario<M>) -> Result<Self> {
         let viewport = ctx.viewport_id();
         let repaint = ctx.clone();
@@ -95,11 +158,22 @@ where
             session,
             state,
             viewport,
+            files: FileActions {
+                new: None,
+                open: None,
+            },
         })
     }
 
     pub fn session(&self) -> &Session<M> {
         &self.session
+    }
+
+    /// Render native UI, bindings and commands against a single captured view.
+    pub fn show(&self, ui: &mut Ui, render: impl FnOnce(&mut ModelUi<'_, '_, '_, M>)) {
+        self.render(ui, |ui, _, frame, notice| {
+            render(&mut ModelUi::new(ui, frame, notice, &self.files));
+        });
     }
 
     pub fn render(

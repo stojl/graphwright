@@ -4,7 +4,7 @@
   "model_schema_version": 2,
   "configuration_schema": "configuration@1",
   "topology": {
-    "revision": "f429521be0b81a0a95e430d12ef3a3715cecd2bad24159d16b0d2c4df976da39",
+    "revision": "3577c3e090d9660907099bc0e4261f01054d4b56b4271773c3fc8bab1b090562",
     "build": "inventory@1",
     "root": "/m9:inventory",
     "modules": {
@@ -80,6 +80,7 @@
       "/m9:inventory/m5:split/m5:first/n5:twice": {
         "path": "split.first.twice",
         "name": "twice",
+        "label": "Twice",
         "local_key": "twice",
         "module": "/m9:inventory/m5:split/m5:first",
         "schema": "i64@1",
@@ -114,7 +115,7 @@
         "public": true,
         "output": false,
         "param": {
-          "label": "quantity",
+          "label": "Quantity",
           "description": "",
           "has_default": true,
           "default": 12
@@ -129,6 +130,7 @@
       "/m9:inventory/m5:split/m6:second/n5:twice": {
         "path": "split.second.twice",
         "name": "twice",
+        "label": "Twice",
         "local_key": "twice",
         "module": "/m9:inventory/m5:split/m6:second",
         "schema": "i64@1",
@@ -163,7 +165,7 @@
         "public": true,
         "output": false,
         "param": {
-          "label": "quantity",
+          "label": "Quantity",
           "description": "",
           "has_default": true,
           "default": 12
@@ -187,7 +189,7 @@
         "public": true,
         "output": false,
         "param": {
-          "label": "spare",
+          "label": "Spare",
           "description": "",
           "has_default": true,
           "default": 10
@@ -200,18 +202,6 @@
         "conditional": false
       }
     },
-    "ports": {},
-    "validations": {
-      "nonempty": []
-    },
-    "validation_rules": {
-      "nonempty": {
-        "id": "/m9:inventory/v8:nonempty",
-        "implementation": "member-count@1",
-        "callable": "v4_persistence::check_inventory_size",
-        "kind": "Structural",
-        "structural_facts": 2
-      }
-    }
+    "ports": {}
   }
 }

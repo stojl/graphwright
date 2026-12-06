@@ -183,11 +183,7 @@ impl<M: ModelDefinition> Scenario<M> {
         Ok(self.params.param_revision(param)?.map(ValueVersionId))
     }
 
-    pub fn pending_validations(&self) -> &[String] {
-        self.params.pending_validations()
-    }
-
-    /// Require every committed param and every validation rule to be resolved.
+    /// Require a committed value for every parameter.
     pub fn check_complete(&self) -> Result<()> {
         let missing: Vec<_> = self
             .graph
@@ -197,14 +193,10 @@ impl<M: ModelDefinition> Scenario<M> {
             .filter(|(id, node)| node.param.is_some() && !self.params.values().contains_key(*id))
             .map(|(id, _)| id.clone())
             .collect();
-        let pending = self.pending_validations();
-        if missing.is_empty() && pending.is_empty() {
+        if missing.is_empty() {
             return Ok(());
         }
-        Err(crate::Error::Incomplete {
-            missing,
-            pending: pending.to_vec(),
-        })
+        Err(crate::Error::Incomplete { missing })
     }
 
     pub fn structure_change(&self) -> Option<&StructureChange> {
@@ -344,6 +336,16 @@ pub struct Transaction<M: ModelDefinition> {
 }
 
 impl<M: ModelDefinition> Transaction<M> {
+    /// Inspect the candidate graph before publishing a transaction.
+    pub fn graph(&self) -> &Graph {
+        self.candidate.graph()
+    }
+
+    /// Inspect the configuration that produced the candidate graph.
+    pub fn config(&self) -> &M::Config {
+        self.candidate.config()
+    }
+
     pub fn model(&self) -> &M {
         self.candidate.model()
     }
@@ -400,11 +402,6 @@ impl<M: ModelDefinition> Transaction<M> {
         let id = self.candidate.params.stage(param, edit, revision)?;
         self.edited_params.insert(id);
         Ok(())
-    }
-
-    fn commit(mut self) -> Result<Scenario<M>> {
-        self.candidate.params.validate(&self.candidate.graph)?;
-        Ok(self.candidate)
     }
 }
 
@@ -641,7 +638,7 @@ impl Engine {
             .params
             .set_revision(crate::identity::occurrence());
         edit(&mut tx)?;
-        tx.commit()
+        Ok(tx.candidate)
     }
 
     /// Compile a candidate topology and stage edits using its new typed handles.

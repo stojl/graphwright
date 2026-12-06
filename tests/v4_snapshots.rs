@@ -10,8 +10,8 @@ fn subtract(left: &i64, right: &i64) -> i64 {
     left - right
 }
 
-fn validate_interval(low: &i64, high: &i64) -> std::result::Result<(), &'static str> {
-    (low <= high).then_some(()).ok_or("low exceeds high")
+fn interval_width(high: &i64, low: &i64) -> std::result::Result<i64, &'static str> {
+    (low <= high).then(|| high - low).ok_or("low exceeds high")
 }
 
 fn present(value: &Option<i64>) -> bool {
@@ -23,9 +23,8 @@ module! {
         pub param low: i64 = 2;
         pub param high: i64 = 9;
         pub param data: Option<i64>;
-        pub node width: i64 = subtract(high, low);
+        pub try node width: i64 = interval_width(high, low);
         pub node present: bool = present(data);
-        validate bounds = validate_interval(low, high);
     }
 }
 
@@ -69,10 +68,13 @@ fn independent_branches_are_atomic_and_retained_results_survive_eviction() -> Re
         ResultState::NotRequested
     );
 
-    assert!(matches!(
-        engine.edit(&left, |tx| tx.set(model.high, 0)),
-        Err(Error::Validation(violations)) if violations[0].path == "bounds"
-    ));
+    let invalid = engine.edit(&left, |tx| tx.set(model.high, 0))?;
+    let failed = engine.evaluate(&invalid, model.width)?;
+    assert_eq!(failed.outcome(model.width)?, ResultState::Failed);
+    assert_eq!(
+        failed.record(model.width)?.error.as_deref(),
+        Some("low exceeds high")
+    );
     assert_eq!(left.get(model.high)?, &9);
     let repaired = engine.edit(&left, |tx| {
         tx.set(model.high, 0)?;
@@ -87,13 +89,16 @@ fn independent_branches_are_atomic_and_retained_results_survive_eviction() -> Re
         &false
     );
     let cleared = engine.edit(&repaired, |tx| tx.clear(model.low))?;
-    assert_eq!(cleared.pending_validations(), ["bounds"]);
+    let low = cleared.graph().node_id(model.low)?;
+    assert_eq!(
+        cleared.readiness(Targets::new().with(model.width))?.missing,
+        [low.clone()].into()
+    );
     assert_eq!(
         engine
             .evaluate(&cleared, model.width)?
-            .snapshot()
-            .pending_validations,
-        ["bounds"]
+            .outcome(model.width)?,
+        ResultState::Blocked
     );
     assert!(engine.edit(&base, |tx| tx.reset(model.data)).is_err());
     assert_eq!(
@@ -191,7 +196,14 @@ fn sweep_keeps_case_order_and_agrees_with_independent_evaluation() -> Result<()>
                     &expected
                 );
             }
-            (Err(Error::Validation(_)), None) => {}
+            (Ok(evaluation), None) => {
+                let output = evaluation.scenario.model().width;
+                assert_eq!(evaluation.execution.outcome(output)?, ResultState::Failed);
+                assert_eq!(
+                    evaluation.execution.record(output)?.error.as_deref(),
+                    Some("low exceeds high")
+                );
+            }
             _ => panic!("unexpected sweep case {}", case.key),
         }
     }

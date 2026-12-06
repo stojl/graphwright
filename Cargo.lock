@@ -917,6 +917,7 @@ dependencies = [
  "graphwright",
  "graphwright-egui",
  "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -925,7 +926,9 @@ name = "graphwright-egui"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "graphwright",
  "graphwright-session",
+ "serde",
 ]
 
 [[package]]
