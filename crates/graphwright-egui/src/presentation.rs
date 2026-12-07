@@ -288,8 +288,8 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
                     ui.ctx().request_repaint();
                 } else if apply || (dirty && !conflict && enter) {
                     match text.parse::<T>() {
-                        Ok(value) if conflict => binding.reapply(value),
-                        Ok(value) => binding.apply(value),
+                        Ok(value) if conflict => binding.stage_overwrite(value),
+                        Ok(value) => binding.stage_write(value),
                         Err(error) => binding.reject(format!("Invalid {label}: {error}")),
                     }
                 }
@@ -338,7 +338,7 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
     ) {
         let id = self.view.scenario().graph().node_id(node).ok();
         let place = ui.make_persistent_id(("value", id, placement));
-        let (text, feedback) = match self.observe(node) {
+        let (text, feedback) = match self.request_result(node) {
             Ok(result) => {
                 let busy = self.bindings.busy.visible(ui, place, &result);
                 let value = result.current().or_else(|| {
@@ -390,7 +390,7 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
             self.view.scenario().graph().node_id(param).ok(),
             &placement,
         ));
-        let result = self.observe(choices);
+        let result = self.request_result(choices);
         let (current_choices, feedback) = match &result {
             Ok(result) => {
                 let busy = self.bindings.busy.visible(ui, place, result);
@@ -446,7 +446,7 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
                                         .clicked()
                                         && choice != current
                                     {
-                                        binding.apply(choice.clone());
+                                        binding.stage_write(choice.clone());
                                     }
                                 }
                             })

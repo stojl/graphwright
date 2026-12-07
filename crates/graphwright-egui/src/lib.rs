@@ -10,10 +10,10 @@ mod inputs;
 mod model_ui;
 mod presentation;
 pub use binding::Binding;
-pub use collection::{CollectionEditor, ConfigCollection, EditableCollection, RowActions};
+pub use collection::{CollectionEditor, ConfigCollection, EditableCollection, EntryActions};
 pub use editors::{DefaultEditor, ParamEditor, Params};
 pub use host::{Host, HostBuilder, Notice};
-pub use inputs::{Inputs, ObservedNode, Placeholder};
+pub use inputs::{Inputs, Placeholder, ResultWidget};
 pub use model_ui::ModelUi;
 pub use presentation::TextCommit;
 
@@ -97,8 +97,9 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
         .inner
     }
 
-    /// Declare typed demand and inspect the state from this frame's snapshot.
-    pub fn observe<T: Value>(&mut self, node: Node<T>) -> Result<ResultView<'a, T>> {
+    /// Register demand for a node and read its result state in this frame's view.
+    /// The host submits demand after rendering.
+    pub fn request_result<T: Value>(&mut self, node: Node<T>) -> Result<ResultView<'a, T>> {
         self.demand.request(node)?;
         self.view.result(node)
     }
@@ -111,7 +112,7 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
     }
 
     /// Stage a domain or lifecycle action alongside edits from this view.
-    pub fn command(&mut self, stage: impl FnOnce(&mut Commands<M>)) {
+    pub fn stage_commands(&mut self, stage: impl FnOnce(&mut Commands<M>)) {
         stage(&mut self.commands);
     }
 

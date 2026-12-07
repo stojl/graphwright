@@ -75,8 +75,9 @@ impl<'a, M: ModelDefinition, T: Value> Binding<'a, M, T> {
         self.control.error = None;
     }
 
-    /// Stage a value with the original occurrence precondition, if drafted.
-    pub fn apply(&mut self, value: T) {
+    /// Stage a write checked against the draft's starting version, or the
+    /// captured version when there is no draft.
+    pub fn stage_write(&mut self, value: T) {
         let version = self
             .control
             .draft
@@ -85,8 +86,9 @@ impl<'a, M: ModelDefinition, T: Value> Binding<'a, M, T> {
         self.stage(version, value);
     }
 
-    /// Explicitly apply a draft to the current occurrence.
-    pub fn reapply(&mut self, value: T) {
+    /// Stage a write against the captured version, overriding a draft conflict.
+    /// The captured version still has to match when the host commits the write.
+    pub fn stage_overwrite(&mut self, value: T) {
         self.stage(self.version, value);
     }
 

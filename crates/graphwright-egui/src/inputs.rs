@@ -27,7 +27,7 @@ impl Placeholder {
 }
 
 /// A typed node, parameter, or tuple of up to four handles to read together.
-/// Computations are observed in one captured view. Parameters read its
+/// Computed results are requested in one captured view. Parameters read its
 /// committed values without requesting work.
 pub trait Inputs: sealed::Inputs {
     type Values<'view>;
@@ -52,7 +52,7 @@ impl<T: Value> Inputs for Node<T> {
         frame: &mut Frame<'view, M>,
     ) -> Result<&'view T, Placeholder> {
         let result = frame
-            .observe(self)
+            .request_result(self)
             .map_err(|error| Placeholder::Failed(error.to_string()))?;
         match result.status {
             Status::Ready(value) => Ok(value),
@@ -101,9 +101,14 @@ macro_rules! tuples {
 tuples!((A:a), (A:a, B:b), (A:a, B:b, C:c), (A:a, B:b, C:c, D:d));
 
 impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
-    /// Render once every required input is current in this view.
-    pub fn show<I: Inputs>(&mut self, inputs: I, render: impl FnOnce(&mut Ui, I::Values<'view>)) {
-        self.show_with(
+    /// Request computed inputs and render when every input is current in this view.
+    /// Show a placeholder while an input is pending or has failed.
+    pub fn show_when_ready<I: Inputs>(
+        &mut self,
+        inputs: I,
+        render: impl FnOnce(&mut Ui, I::Values<'view>),
+    ) {
+        self.show_when_ready_with(
             inputs,
             self.ui.spacing().interact_size.y,
             |ui, state| state.show(ui),
@@ -111,8 +116,9 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
         );
     }
 
-    /// Set a reserved minimum height and customize pending/failed presentation.
-    pub fn show_with<I: Inputs>(
+    /// Request computed inputs and render when every input is current in this view.
+    /// Set a minimum height and provide a placeholder for pending or failed inputs.
+    pub fn show_when_ready_with<I: Inputs>(
         &mut self,
         inputs: I,
         height: f32,
@@ -123,12 +129,13 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
             .show_inputs(self.ui, inputs, height, placeholder, render);
     }
 
-    pub fn observe<T: Value>(
+    /// Configure how a computed result will be displayed. Showing the widget requests it.
+    pub fn result_widget<T: Value>(
         &mut self,
         node: Node<T>,
-    ) -> ObservedNode<'_, 'ui, 'frame, 'view, M, T> {
+    ) -> ResultWidget<'_, 'ui, 'frame, 'view, M, T> {
         let label = self.label(node);
-        ObservedNode {
+        ResultWidget {
             gw: self,
             node,
             label,
@@ -137,8 +144,9 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
         }
     }
 
-    pub fn value<T: Value + Display>(&mut self, node: Node<T>) {
-        self.observe(node).show();
+    /// Request a computed result and display its current state from this view.
+    pub fn show_result<T: Value + Display>(&mut self, node: Node<T>) {
+        self.result_widget(node).show();
     }
 }
 
@@ -162,9 +170,10 @@ impl<'view, M: ModelDefinition> Frame<'view, M> {
     }
 }
 
-/// Display options for a computed value. The default shows a current result
-/// only. Historical values can be enabled and are visibly marked.
-pub struct ObservedNode<'a, 'ui, 'frame, 'view, M: ModelDefinition, T> {
+/// Display options for a computed result. Use [`show`](Self::show) or
+/// [`show_formatted`](Self::show_formatted) to request and display the result.
+#[must_use = "call show or show_formatted to render the result widget"]
+pub struct ResultWidget<'a, 'ui, 'frame, 'view, M: ModelDefinition, T> {
     gw: &'a mut ModelUi<'ui, 'frame, 'view, M>,
     node: Node<T>,
     label: &'a str,
@@ -172,7 +181,7 @@ pub struct ObservedNode<'a, 'ui, 'frame, 'view, M: ModelDefinition, T> {
     historical: bool,
 }
 
-impl<'a, M: ModelDefinition, T: Value> ObservedNode<'a, '_, '_, '_, M, T> {
+impl<'a, M: ModelDefinition, T: Value> ResultWidget<'a, '_, '_, '_, M, T> {
     pub fn label(mut self, label: &'a str) -> Self {
         self.label = label;
         self
@@ -183,12 +192,14 @@ impl<'a, M: ModelDefinition, T: Value> ObservedNode<'a, '_, '_, '_, M, T> {
         self
     }
 
-    pub fn historical(mut self) -> Self {
+    /// Show a visibly marked previous result when a current value is unavailable.
+    pub fn with_last_known(mut self) -> Self {
         self.historical = true;
         self
     }
 
-    pub fn format(self, display: impl Fn(&T) -> String) {
+    /// Request the result and render its value using the formatter when available.
+    pub fn show_formatted(self, display: impl Fn(&T) -> String) {
         self.gw.frame.value_with(
             self.gw.ui,
             self.placement,
@@ -203,6 +214,6 @@ impl<'a, M: ModelDefinition, T: Value> ObservedNode<'a, '_, '_, '_, M, T> {
     where
         T: Display,
     {
-        self.format(ToString::to_string);
+        self.show_formatted(ToString::to_string);
     }
 }

@@ -153,7 +153,7 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
         )
     }
 
-    /// Traverse in captured order with a stable module scope for each row.
+    /// Traverse in captured order with a stable module scope for each entry.
     pub fn each<C>(
         &mut self,
         collection: &'view ModuleCollection<C>,
@@ -181,8 +181,9 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
         })
     }
 
-    pub fn command(&mut self, stage: impl FnOnce(&mut Commands<M>)) {
-        self.frame.command(stage);
+    /// Queue commands against this view for the host to commit after rendering.
+    pub fn stage_commands(&mut self, stage: impl FnOnce(&mut Commands<M>)) {
+        self.frame.stage_commands(stage);
     }
 
     pub fn edit_config(&mut self, edit: impl FnOnce(&mut M::Config) -> Result<()> + Send + 'static)
@@ -193,7 +194,7 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
     }
 
     pub(crate) fn reject(&mut self, error: graphwright_session::core::Error) {
-        self.command(|commands| commands.reject(error));
+        self.stage_commands(|commands| commands.reject(error));
     }
 
     pub fn notice(&self) -> Option<&Notice> {
@@ -249,7 +250,7 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
         if response.clicked()
             && let Some(factory) = self.files.new.clone()
         {
-            self.command(|commands| commands.new_model(move |engine| factory(engine)));
+            self.stage_commands(|commands| commands.new_model(move |engine| factory(engine)));
         }
         response
     }
@@ -265,7 +266,7 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
             .add_enabled(!path.is_empty(), egui::Button::new(label));
         if response.clicked() {
             let restore = self.files.open.clone();
-            self.command(|commands| match restore {
+            self.stage_commands(|commands| match restore {
                 Some(restore) => {
                     commands.open_with(path, move |engine, saved| restore(engine, saved))
                 }
@@ -284,20 +285,21 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
             .ui
             .add_enabled(!path.is_empty(), egui::Button::new(label));
         if response.clicked() {
-            self.command(|commands| commands.save(path));
+            self.stage_commands(|commands| commands.save(path));
         }
         response
     }
 
-    /// Invalidate the projected targets. Empty projections disable the control.
+    /// Stage invalidation of the projected targets so they can be evaluated on demand.
+    /// Empty projections disable the control.
     pub fn refresh_button<T: Value>(&mut self, label: &str, targets: &Projection<T>) -> Response {
         let response = self
             .ui
             .add_enabled(targets.iter().len() > 0, egui::Button::new(label));
         if response.clicked() {
-            self.command(|commands| {
+            self.stage_commands(|commands| {
                 for (_, target) in targets.iter() {
-                    commands.refresh(target);
+                    commands.invalidate(target);
                 }
             });
         }

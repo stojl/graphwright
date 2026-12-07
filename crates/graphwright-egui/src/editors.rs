@@ -21,7 +21,11 @@ pub struct ParamEditor<'a, 'ui, 'frame, 'view, M: ModelDefinition, T> {
 }
 
 impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
-    pub fn bind<T: Value>(&mut self, param: Param<T>) -> ParamEditor<'_, 'ui, 'frame, 'view, M, T> {
+    /// Configure an editor for a parameter. A terminal method renders it.
+    pub fn param_editor<T: Value>(
+        &mut self,
+        param: Param<T>,
+    ) -> ParamEditor<'_, 'ui, 'frame, 'view, M, T> {
         let label = self.label(param.node());
         ParamEditor {
             gw: self,
@@ -31,12 +35,13 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
         }
     }
 
-    pub fn param<T: DefaultEditor>(&mut self, param: Param<T>) -> Option<Response> {
-        self.bind(param).show()
+    /// Show the parameter's default editor and return its native response when available.
+    pub fn edit_param<T: DefaultEditor>(&mut self, param: Param<T>) -> Option<Response> {
+        self.param_editor(param).show()
     }
 
     /// Show a selected tuple of owned parameters using their default editors.
-    pub fn params(&mut self, params: impl Params) {
+    pub fn edit_params(&mut self, params: impl Params) {
         params.render(self);
     }
 
@@ -164,7 +169,7 @@ impl DefaultEditor for bool {
                     .push_id(binding.id(), |ui| ui.checkbox(&mut value, ""))
                     .inner;
                 if response.changed() {
-                    binding.apply(value);
+                    binding.stage_write(value);
                 }
                 (
                     response,
@@ -229,9 +234,9 @@ impl DefaultEditor for Vec<String> {
                             binding.discard();
                         } else if apply.clicked() {
                             if conflict {
-                                binding.reapply(values);
+                                binding.stage_overwrite(values);
                             } else {
-                                binding.apply(values);
+                                binding.stage_write(values);
                             }
                         }
                         apply
@@ -263,7 +268,7 @@ macro_rules! forms {
         impl<$($type: DefaultEditor),+> sealed::Params for ($(Param<$type>,)+) {}
         impl<$($type: DefaultEditor),+> Params for ($(Param<$type>,)+) {
             fn render<M: ModelDefinition>(self, gw: &mut ModelUi<'_, '_, '_, M>) {
-                $(gw.param(self.$index);)+
+                $(gw.edit_param(self.$index);)+
             }
         }
     )+};

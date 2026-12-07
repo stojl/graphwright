@@ -53,9 +53,9 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
     let render = |ui: &mut Ui, expect_position, focus_editor: bool, discard: bool| {
         host.show(ui, |gw| {
             let model = gw.model();
-            let collection =
-                gw.collection(&model.groups, source())
-                    .editable("Add group", str::to_owned, || 1);
+            let collection = gw
+                .collection(&model.groups, source())
+                .with_standard_controls("Add group", str::to_owned, || 1);
             collection.show(gw, |gw, entry, actions| {
                 if entry.key() != "a" {
                     return;
@@ -64,7 +64,7 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
                 assert_eq!(row_id.replace(Some(id)).unwrap_or(id), id);
                 let param = entry.module().size;
                 let response = gw
-                    .bind(param)
+                    .param_editor(param)
                     .edit(|ui, binding| {
                         let id = binding.id();
                         if editor_id.get().is_none() {
@@ -80,7 +80,7 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
                         ui.add(egui::TextEdit::singleline(&mut text).id(id))
                     })
                     .unwrap();
-                gw.bind(param)
+                gw.param_editor(param)
                     .placement("another editor")
                     .edit(|ui, binding| {
                         assert_ne!(Some(binding.id()), editor_id.get());
@@ -189,7 +189,7 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
             ));
             let groups = &gw.model().groups;
             gw.collection(groups, source())
-                .show_member(gw, "a", |gw, _, actions| actions.rename(gw, "Renamed"))
+                .with_entry(gw, "a", |gw, _, actions| actions.rename(gw, "Renamed"))
                 .unwrap();
         });
     });
@@ -207,7 +207,7 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
         host.show(ui, |gw| {
             let groups = &gw.model().groups;
             gw.collection(groups, source())
-                .show_member(gw, "b", |gw, _, actions| actions.remove(gw))
+                .with_entry(gw, "b", |gw, _, actions| actions.remove(gw))
                 .unwrap();
         });
     });
@@ -231,7 +231,7 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
         assert!(stale.entries().next().is_none());
         assert!(
             stale
-                .show_member(&mut gw, "a", |_, _, _| panic!("foreign member"))
+                .with_entry(&mut gw, "a", |_, _, _| panic!("foreign member"))
                 .is_none()
         );
         assert!(matches!(
@@ -291,10 +291,10 @@ fn tuple_inputs_and_projected_controls_share_captured_demand() -> Result<()> {
             if (response.clicked() || refresh_response.clicked())
                 && let Some(value) = edit_budget.get()
             {
-                gw.bind(model.budget)
-                    .edit(|_, binding| binding.apply(value));
+                gw.param_editor(model.budget)
+                    .edit(|_, binding| binding.stage_write(value));
             }
-            gw.show_with(
+            gw.show_when_ready_with(
                 (model.choices, model.count, model.budget, model.choices),
                 32.0,
                 |_, placeholder| {
@@ -439,7 +439,7 @@ fn total(values: &[&u32]) -> u32 {
 }
 
 #[test]
-fn selected_member_uses_the_same_scope_and_actions_as_rows_with_selective_demand() -> Result<()> {
+fn selected_entry_shares_the_traversal_scope_and_requests_results_on_render() -> Result<()> {
     let (updates_tx, updates) = mpsc::channel();
     let engine = Engine::new();
     let groups = KeyedList::try_from_entries([("a", "Alpha", 2), ("b", "Beta", 7)])?;
@@ -483,17 +483,21 @@ fn selected_member_uses_the_same_scope_and_actions_as_rows_with_selective_demand
         assert_eq!(groups.entry("b").unwrap().position(), 1);
         assert!(
             groups
-                .show_member(gw, "missing", |_, _, _| panic!("unexpected callback"))
+                .with_entry(gw, "missing", |_, _, _| panic!("unexpected callback"))
                 .is_none()
         );
         assert_eq!(gw.ui.next_auto_id(), before);
+        {
+            let _widget = gw.result_widget(gw.model().total);
+        }
         assert!(gw.frame.demand.is_empty());
-        let answer = groups.show_member(gw, "b", |gw, entry, actions| {
+        let answer = groups.with_entry(gw, "b", |gw, entry, actions| {
             assert_eq!(entry.key(), "b");
             assert!(actions.can_move(-1));
             assert!(!actions.can_move(1));
             row_id.set(Some(gw.ui.unique_id()));
-            gw.observe(entry.module().allocation).format(u32::to_string);
+            gw.result_widget(entry.module().allocation)
+                .show_formatted(u32::to_string);
             42
         });
         assert_eq!(answer, Some(42));
@@ -523,12 +527,13 @@ fn selected_member_uses_the_same_scope_and_actions_as_rows_with_selective_demand
 
     run(&session.view(), 0.01, &mut |gw| {
         let groups = gw.collection(&gw.model().groups, source());
-        groups.rows(gw, |gw, entry, _| {
+        groups.for_each_entry(gw, |gw, entry, _| {
             if entry.key() == "b" {
                 assert_eq!(Some(gw.ui.unique_id()), row_id.get());
             }
         });
-        gw.observe(gw.model().total).format(u32::to_string);
+        gw.result_widget(gw.model().total)
+            .show_formatted(u32::to_string);
     })?;
     assert_eq!(wait(view.model().total)?, 9);
     assert_eq!(ALLOCATED.load(Ordering::SeqCst), (1 << 2) | (1 << 7));
@@ -536,14 +541,14 @@ fn selected_member_uses_the_same_scope_and_actions_as_rows_with_selective_demand
     run(&session.view(), 0.02, &mut |gw| {
         let groups = gw.collection(&gw.model().groups, source());
         groups
-            .show_member(gw, "b", |gw, _, actions| actions.move_by(gw, -1))
+            .with_entry(gw, "b", |gw, _, actions| actions.move_by(gw, -1))
             .unwrap();
     })?;
     let moved = session.view();
     run(&moved, 0.03, &mut |gw| {
         let groups = gw.collection(&gw.model().groups, source());
         groups
-            .show_member(gw, "b", |gw, entry, actions| {
+            .with_entry(gw, "b", |gw, entry, actions| {
                 assert_eq!(entry.position(), 0);
                 assert_eq!(Some(gw.ui.unique_id()), row_id.get());
                 actions.rename(gw, "Renamed");
@@ -553,7 +558,7 @@ fn selected_member_uses_the_same_scope_and_actions_as_rows_with_selective_demand
     run(&session.view(), 0.04, &mut |gw| {
         let groups = gw.collection(&gw.model().groups, source());
         groups
-            .show_member(gw, "b", |gw, entry, actions| {
+            .with_entry(gw, "b", |gw, entry, actions| {
                 assert_eq!(entry.name(), "Renamed");
                 assert_eq!(Some(gw.ui.unique_id()), row_id.get());
                 actions.remove(gw);
@@ -564,7 +569,7 @@ fn selected_member_uses_the_same_scope_and_actions_as_rows_with_selective_demand
         let groups = gw.collection(&gw.model().groups, source());
         assert!(
             groups
-                .show_member(gw, "b", |_, _, _| panic!("removed"))
+                .with_entry(gw, "b", |_, _, _| panic!("removed"))
                 .is_none()
         );
         assert_eq!(groups.entries().next().unwrap().key(), "a");
@@ -605,7 +610,7 @@ fn selective_collection_checks_captured_view_and_configuration_source() -> Resul
         let mut gw = ModelUi::new(ui, &mut frame, None, &files);
         assert!(
             collection
-                .show_member(&mut gw, "a", |_, _, _| panic!("stale"))
+                .with_entry(&mut gw, "a", |_, _, _| panic!("stale"))
                 .is_none()
         );
         assert!(matches!(frame.finish(&session), Err(Error::Conflict(_))));
@@ -622,7 +627,7 @@ fn selective_collection_checks_captured_view_and_configuration_source() -> Resul
         let collection = gw.collection(&gw.model().groups, wrong_source);
         assert_eq!(collection.entries().next().unwrap().name(), "Alpha");
         collection
-            .show_member(&mut gw, "a", |gw, entry, actions| {
+            .with_entry(&mut gw, "a", |gw, entry, actions| {
                 assert_eq!(entry.key(), "a");
                 assert!(!actions.remove_button(gw, "Remove").enabled());
                 actions.remove(gw);

@@ -299,11 +299,11 @@ fn nested_layouts_capture_edits_and_demand_across_passes() -> Result<()> {
                                 let response = gw.ui.button("Apply and add group");
                                 if response.clicked() {
                                     assert!(gw.frame.demand.is_empty());
-                                    gw.value(model.count);
+                                    gw.show_result(model.count);
                                     assert!(!gw.frame.demand.is_empty());
-                                    gw.bind(model.budget).edit(|_, editor| {
+                                    gw.param_editor(model.budget).edit(|_, editor| {
                                         editor.set_draft(1450_u32);
-                                        editor.apply(1450);
+                                        editor.stage_write(1450);
                                     });
                                     let calls = calls.clone();
                                     gw.edit_config(move |groups| {
@@ -356,7 +356,7 @@ fn nested_layouts_capture_edits_and_demand_across_passes() -> Result<()> {
                 |gw| {
                     assert!(std::ptr::eq(gw.view(), captured));
                     assert_eq!(captured.token(), committed.token());
-                    gw.value(captured.model().count);
+                    gw.show_result(captured.model().count);
                     1450
                 },
             );
@@ -388,9 +388,9 @@ fn conflicting_native_drafts_survive_and_rejected_frame_still_requests_results()
                 let mut editor = pass.bind_at(ui, placement, view.model().budget).unwrap();
                 assert_eq!(editor.committed(), &1200);
                 editor.set_draft(edited);
-                editor.apply(edited);
+                editor.stage_write(edited);
             }
-            pass.observe(view.model().choices).unwrap();
+            pass.request_result(view.model().choices).unwrap();
         });
     });
     let read = reads.recv_timeout(TIMEOUT).unwrap();
@@ -406,7 +406,7 @@ fn conflicting_native_drafts_survive_and_rejected_frame_still_requests_results()
                     .error()
                     .is_some_and(|error| error.contains("Multiple editors"))
             );
-            first.apply(1400);
+            first.stage_write(1400);
         });
     });
     let _ = ctx.run_ui(input(500.0, 0.02, vec![]), |ui| {
@@ -415,7 +415,7 @@ fn conflicting_native_drafts_survive_and_rejected_frame_still_requests_results()
             assert_eq!(second.committed(), &1400);
             assert_eq!(second.draft::<u32>(), Some(&1800));
             assert!(second.conflicted());
-            second.reapply(1800);
+            second.stage_overwrite(1800);
         });
     });
     let saved = host.session().view();

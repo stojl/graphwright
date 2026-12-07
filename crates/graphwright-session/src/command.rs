@@ -15,19 +15,23 @@ type Save<M> = Box<dyn FnOnce(&Session<M>, &View<M>) -> Result<String> + Send>;
 
 struct Changes<M: ModelDefinition> {
     writes: BTreeMap<NodeId, Apply<M>>,
-    refresh: BTreeMap<NodeId, Apply<M>>,
+    invalidations: BTreeMap<NodeId, Apply<M>>,
 }
 
 impl<M: ModelDefinition> Changes<M> {
     fn apply(self, base: &Scenario<M>, tx: &mut Transaction<M>) -> Result<()> {
-        for edit in self.writes.into_values().chain(self.refresh.into_values()) {
+        for edit in self
+            .writes
+            .into_values()
+            .chain(self.invalidations.into_values())
+        {
             edit(base, tx)?;
         }
         Ok(())
     }
 
     fn any(&self) -> bool {
-        !self.writes.is_empty() || !self.refresh.is_empty()
+        !self.writes.is_empty() || !self.invalidations.is_empty()
     }
 }
 
@@ -55,7 +59,7 @@ impl<M: ModelDefinition> Commands<M> {
             base: view.scenario().clone(),
             changes: Changes {
                 writes: BTreeMap::new(),
-                refresh: BTreeMap::new(),
+                invalidations: BTreeMap::new(),
             },
             structure: None,
             file: None,
@@ -107,13 +111,14 @@ impl<M: ModelDefinition> Commands<M> {
         );
     }
 
-    pub fn refresh<T: Value>(&mut self, node: Node<T>) {
+    /// Stage invalidation so the next demand for this node can evaluate it afresh.
+    pub fn invalidate<T: Value>(&mut self, node: Node<T>) {
         let id = match self.base.graph().node_id(node) {
             Ok(id) => id.clone(),
             Err(error) => return self.reject(error),
         };
         self.changes
-            .refresh
+            .invalidations
             .entry(id)
             .or_insert_with(|| Box::new(move |base, tx| tx.invalidate(tx.refresh(base, node)?)));
     }

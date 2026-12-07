@@ -686,7 +686,7 @@ fn frame_commands_save_one_validated_candidate_and_publish_errors_independently(
         },
         |tx| tx.set(tx.model().group_size.unwrap(), 7),
     );
-    commands.refresh(remote);
+    commands.invalidate(remote);
     commands.save(&file.0);
     let accepted = session.commit(commands)?;
     assert!(accepted.file.unwrap().is_ok());

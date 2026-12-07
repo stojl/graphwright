@@ -312,7 +312,7 @@ fn default_text_editor_rejects_invalid_headcount_and_commits_a_corrected_draft()
     };
     let _ = ctx.run_ui(Default::default(), |ui| {
         host.show(ui, |gw| {
-            gw.bind(headcount(gw.model())).edit(|ui, binding| {
+            gw.param_editor(headcount(gw.model())).edit(|ui, binding| {
                 binding.set_draft("0".to_owned());
                 ui.memory_mut(|memory| memory.request_focus(binding.id().with("text")));
             });
@@ -332,7 +332,7 @@ fn default_text_editor_rejects_invalid_headcount_and_commits_a_corrected_draft()
             },
             |ui| {
                 host.show(ui, |gw| {
-                    gw.param(headcount(gw.model()));
+                    gw.edit_param(headcount(gw.model()));
                 })
             },
         );
@@ -342,7 +342,7 @@ fn default_text_editor_rejects_invalid_headcount_and_commits_a_corrected_draft()
     let _ = ctx.run_ui(Default::default(), |ui| {
         host.show(ui, |gw| {
             assert!(gw.notice().is_some_and(|notice| notice.error));
-            gw.bind(headcount(gw.model())).edit(|ui, binding| {
+            gw.param_editor(headcount(gw.model())).edit(|ui, binding| {
                 assert_eq!(binding.draft::<String>().map(String::as_str), Some("0"));
                 assert_eq!(binding.committed().get(), 8);
                 assert!(
@@ -378,10 +378,14 @@ fn nested_group_editors_with_the_same_local_key_have_distinct_widget_ids() -> Re
         widgets.clear();
         host.show(ui, |gw| {
             gw.each(&gw.model().companies, |gw, company| {
-                gw.collection(&company.module().groups, company_groups(company.key()))
-                    .editable("Add group", str::to_owned, GroupConfig::for_added_group)
-                    .show_member(gw, "field", |gw, group, _| {
-                        widgets.push(gw.param(group.module().headcount).unwrap().id);
+                gw.collection(&company.module().groups, group_config_source(company.key()))
+                    .with_standard_controls(
+                        "Add group",
+                        str::to_owned,
+                        GroupConfig::for_added_group,
+                    )
+                    .show_entry(gw, "field", |gw, group, _| {
+                        widgets.push(gw.edit_param(group.module().headcount).unwrap().id);
                     })
                     .unwrap();
             });
