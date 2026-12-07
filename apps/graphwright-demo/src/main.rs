@@ -189,7 +189,18 @@ fn company_card<'view>(gw: &mut ModelUi<'_, '_, 'view, Plan>, entry: ModuleEntry
             for member in groups.entries() {
                 let selected = key == member.key();
                 let clicked = gw.scope(member.module_id(), |gw| {
-                    gw.ui.selectable_label(selected, member.name()).clicked()
+                    if !selected {
+                        // Keep the frame's space when its fill and stroke are hidden.
+                        let inactive = &mut gw.ui.style_mut().visuals.widgets.inactive;
+                        inactive.weak_bg_fill = Color32::TRANSPARENT;
+                        inactive.bg_stroke.color = Color32::TRANSPARENT;
+                    }
+                    gw.ui
+                        .add(
+                            egui::Button::selectable(selected, member.name())
+                                .frame_when_inactive(true),
+                        )
+                        .clicked()
                 });
                 if clicked && !selected {
                     key = member.key();

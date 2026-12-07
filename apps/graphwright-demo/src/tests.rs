@@ -395,6 +395,7 @@ fn nested_group_editors_with_the_same_local_key_have_distinct_widget_ids() -> Re
 #[test]
 fn group_tabs_render_one_editor_and_follow_the_selected_key() -> Result<()> {
     let ctx = egui::Context::default();
+    configure_style(&ctx);
     let host = Host::<Plan>::configured(Directory::new(Duration::ZERO).engine()?, Config::default)
         .build(&ctx)?;
     let render = |events| {
@@ -436,6 +437,11 @@ fn group_tabs_render_one_editor_and_follow_the_selected_key() -> Result<()> {
     assert_eq!(field.len(), 2);
     assert_eq!(office.len(), 1);
     assert!(office[0].x > field[0].x);
+
+    let hovered = render(vec![egui::Event::PointerMoved(office[0])]);
+    assert_eq!(labels(&hovered, "Field team"), field);
+    assert_eq!(labels(&hovered, "Office team"), office);
+
     let view = host.session().view();
     let office_allocation = view
         .model()
