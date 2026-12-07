@@ -243,27 +243,51 @@ impl<M> ModuleCollection<M> {
         &'a self,
         graph: &'a Graph,
     ) -> Result<impl ExactSizeIterator<Item = ModuleEntry<'a, M>> + DoubleEndedIterator + 'a> {
+        let members = self.compiled_members(graph)?;
+        Ok(members
+            .iter()
+            .take(self.len())
+            .enumerate()
+            .map(move |(position, id)| self.entry_at(graph, position, id)))
+    }
+
+    /// Look up a compiled member by stable key, returning `None` if it is absent.
+    ///
+    /// Returns a foreign-handle error when the collection belongs to a
+    /// different graph revision.
+    pub fn entry<'a>(&'a self, graph: &'a Graph, key: &str) -> Result<Option<ModuleEntry<'a, M>>> {
+        let members = self.compiled_members(graph)?;
+        Ok(self
+            .index
+            .get(key)
+            .map(|&position| self.entry_at(graph, position, &members[position])))
+    }
+
+    fn compiled_members<'a>(&self, graph: &'a Graph) -> Result<&'a [ModuleId]> {
         if self.owner != graph.revision_id() {
             return Err(crate::Error::ForeignHandle {
                 expected: graph.revision_id(),
                 actual: self.owner,
             });
         }
-        let modules = &graph.description().modules;
-        let ids = modules[&self.id]
+        Ok(graph.description().modules[&self.id]
             .members
-            .as_ref()
-            .expect("compiled collection");
-        Ok(self
-            .iter()
-            .zip(ids)
-            .enumerate()
-            .map(move |(position, ((_, module), id))| ModuleEntry {
-                position,
-                module,
-                id,
-                metadata: &modules[id],
-            }))
+            .as_deref()
+            .expect("compiled collection"))
+    }
+
+    fn entry_at<'a>(
+        &'a self,
+        graph: &'a Graph,
+        position: usize,
+        id: &'a ModuleId,
+    ) -> ModuleEntry<'a, M> {
+        ModuleEntry {
+            position,
+            module: &self.members[position].1,
+            id,
+            metadata: &graph.description().modules[id],
+        }
     }
 
     pub fn project<T: Value>(&self, select: impl Fn(&M) -> Node<T>) -> Projection<T> {

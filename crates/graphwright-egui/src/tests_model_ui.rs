@@ -11,6 +11,7 @@ struct Config {
 module! {
     Group(config initial: u32) {
         pub param size: u32 = initial;
+        pub node allocation: u32 = allocation(size);
     }
 }
 
@@ -19,6 +20,7 @@ module! {
         pub module groups = for entry in config.groups {
             entry.collection_key() => Group(entry.into_value())
         };
+        pub node total: u32 = total(groups[*].allocation);
     }
 }
 
@@ -99,7 +101,10 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
                 }
                 assert_eq!(response.has_focus(), focus_editor);
                 assert_eq!(actions.can_move(-1), expect_position == 1);
-                assert_eq!(actions.can_move(1), expect_position == 0);
+                assert_eq!(
+                    actions.can_move(1),
+                    expect_position + 1 < model.groups.len()
+                );
                 actions.reorder_on_focus(gw, Some(&response));
                 if discard {
                     gw.ui
@@ -184,11 +189,8 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
             ));
             let groups = &gw.model().groups;
             gw.collection(groups, source())
-                .rows(gw, |gw, entry, actions| {
-                    if entry.key() == "a" {
-                        actions.rename(gw, "Renamed");
-                    }
-                });
+                .show_member(gw, "a", |gw, _, actions| actions.rename(gw, "Renamed"))
+                .unwrap();
         });
     });
     let renamed = host.session().view();
@@ -205,21 +207,19 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
         host.show(ui, |gw| {
             let groups = &gw.model().groups;
             gw.collection(groups, source())
-                .rows(gw, |gw, entry, actions| {
-                    if entry.key() == "b" {
-                        actions.remove(gw);
-                    }
-                });
+                .show_member(gw, "b", |gw, _, actions| actions.remove(gw))
+                .unwrap();
         });
     });
     assert_eq!(host.session().view().model().groups.len(), 1);
+    let _ = ctx.run_ui(input(500.0, 0.10, vec![]), |ui| render(ui, 0, true, false));
     let active = host.session().view();
     let mut bindings = Bindings::default();
     let files = host::FileActions {
         new: None,
         open: None,
     };
-    let _ = ctx.run_ui(input(500.0, 0.10, vec![]), |ui| {
+    let _ = ctx.run_ui(input(500.0, 0.11, vec![]), |ui| {
         let mut frame = bindings.frame(&active);
         let mut gw = ModelUi::new(ui, &mut frame, None, &files);
         let stale = gw.collection(&moved.model().groups, source());
@@ -227,6 +227,12 @@ fn structural_controls_preserve_focused_draft_and_reject_wrong_candidate() -> Re
             !stale
                 .add_button(&mut gw, "Add", str::to_owned, || 1)
                 .enabled()
+        );
+        assert!(stale.entries().next().is_none());
+        assert!(
+            stale
+                .show_member(&mut gw, "a", |_, _, _| panic!("foreign member"))
+                .is_none()
         );
         assert!(matches!(
             frame.finish(host.session()),
@@ -418,5 +424,212 @@ fn tuple_inputs_and_projected_controls_share_captured_demand() -> Result<()> {
     draw(0.15, release);
     assert!(matches!(&*outcome.borrow(), Err(Error::Conflict(_))));
     assert_eq!(session.view().token(), latest.token());
+    Ok(())
+}
+
+static ALLOCATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn allocation(size: &u32) -> u32 {
+    ALLOCATED.fetch_or(1 << size, Ordering::SeqCst);
+    *size
+}
+
+fn total(values: &[&u32]) -> u32 {
+    values.iter().map(|value| **value).sum()
+}
+
+#[test]
+fn selected_member_uses_the_same_scope_and_actions_as_rows_with_selective_demand() -> Result<()> {
+    let (updates_tx, updates) = mpsc::channel();
+    let engine = Engine::new();
+    let groups = KeyedList::try_from_entries([("a", "Alpha", 2), ("b", "Beta", 7)])?;
+    let initial = engine.create::<CollectionModel>(Config {
+        groups,
+        unrelated: KeyedList::default(),
+    })?;
+    let session = Session::new(engine, initial, move || {
+        let _ = updates_tx.send(());
+    })?;
+    let ctx = egui::Context::default();
+    let files = host::FileActions {
+        new: None,
+        open: None,
+    };
+    let mut bindings = Bindings::default();
+    let mut run =
+        |view: &session::View<CollectionModel>,
+         time,
+         draw: &mut dyn FnMut(&mut ModelUi<'_, '_, '_, CollectionModel>)| {
+            let mut result = Ok(());
+            let _ = ctx.run_ui(input(500.0, time, vec![]), |ui| {
+                let mut frame = bindings.frame(view);
+                draw(&mut ModelUi::new(ui, &mut frame, None, &files));
+                result = frame.finish(&session);
+            });
+            result
+        };
+    let view = session.view();
+    let row_id = Cell::new(None);
+    run(&view, 0.0, &mut |gw| {
+        let groups = gw.collection(&gw.model().groups, source());
+        let before = gw.ui.next_auto_id();
+        assert_eq!(
+            groups
+                .entries()
+                .map(|entry| (entry.key(), entry.name()))
+                .collect::<Vec<_>>(),
+            [("a", "Alpha"), ("b", "Beta")],
+        );
+        assert_eq!(groups.entry("b").unwrap().position(), 1);
+        assert!(
+            groups
+                .show_member(gw, "missing", |_, _, _| panic!("unexpected callback"))
+                .is_none()
+        );
+        assert_eq!(gw.ui.next_auto_id(), before);
+        assert!(gw.frame.demand.is_empty());
+        let answer = groups.show_member(gw, "b", |gw, entry, actions| {
+            assert_eq!(entry.key(), "b");
+            assert!(actions.can_move(-1));
+            assert!(!actions.can_move(1));
+            row_id.set(Some(gw.ui.unique_id()));
+            gw.observe(entry.module().allocation).format(u32::to_string);
+            42
+        });
+        assert_eq!(answer, Some(42));
+    })?;
+
+    let wait = |target: Node<u32>| -> Result<u32> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let view = session.view();
+            if let Some(value) = view.result(target)?.current() {
+                return Ok(*value);
+            }
+            updates
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+        }
+    };
+    assert_eq!(wait(view.model().groups.get("b")?.allocation)?, 7);
+    assert_eq!(ALLOCATED.load(Ordering::SeqCst), 1 << 7);
+    assert!(matches!(
+        session
+            .view()
+            .result(view.model().groups.get("a")?.allocation)?
+            .status,
+        Status::Missing
+    ));
+
+    run(&session.view(), 0.01, &mut |gw| {
+        let groups = gw.collection(&gw.model().groups, source());
+        groups.rows(gw, |gw, entry, _| {
+            if entry.key() == "b" {
+                assert_eq!(Some(gw.ui.unique_id()), row_id.get());
+            }
+        });
+        gw.observe(gw.model().total).format(u32::to_string);
+    })?;
+    assert_eq!(wait(view.model().total)?, 9);
+    assert_eq!(ALLOCATED.load(Ordering::SeqCst), (1 << 2) | (1 << 7));
+
+    run(&session.view(), 0.02, &mut |gw| {
+        let groups = gw.collection(&gw.model().groups, source());
+        groups
+            .show_member(gw, "b", |gw, _, actions| actions.move_by(gw, -1))
+            .unwrap();
+    })?;
+    let moved = session.view();
+    run(&moved, 0.03, &mut |gw| {
+        let groups = gw.collection(&gw.model().groups, source());
+        groups
+            .show_member(gw, "b", |gw, entry, actions| {
+                assert_eq!(entry.position(), 0);
+                assert_eq!(Some(gw.ui.unique_id()), row_id.get());
+                actions.rename(gw, "Renamed");
+            })
+            .unwrap();
+    })?;
+    run(&session.view(), 0.04, &mut |gw| {
+        let groups = gw.collection(&gw.model().groups, source());
+        groups
+            .show_member(gw, "b", |gw, entry, actions| {
+                assert_eq!(entry.name(), "Renamed");
+                assert_eq!(Some(gw.ui.unique_id()), row_id.get());
+                actions.remove(gw);
+            })
+            .unwrap();
+    })?;
+    run(&session.view(), 0.05, &mut |gw| {
+        let groups = gw.collection(&gw.model().groups, source());
+        assert!(
+            groups
+                .show_member(gw, "b", |_, _, _| panic!("removed"))
+                .is_none()
+        );
+        assert_eq!(groups.entries().next().unwrap().key(), "a");
+    })?;
+    Ok(())
+}
+
+#[test]
+fn selective_collection_checks_captured_view_and_configuration_source() -> Result<()> {
+    let groups = KeyedList::try_from_entries([("a", "Alpha", 2)])?;
+    let engine = Engine::new();
+    let scenario = engine.create::<CollectionModel>(Config {
+        groups,
+        unrelated: KeyedList::default(),
+    })?;
+    let session = Session::new(engine, scenario, || {})?;
+    let original = session.view();
+    let size = original.model().groups.get("a")?.size;
+    session.edit(original.token(), |tx| tx.set(size, 3))?;
+    let changed = session.view();
+    assert_eq!(original.token().graph, changed.token().graph);
+    assert_ne!(original.token(), changed.token());
+
+    let ctx = egui::Context::default();
+    let files = host::FileActions {
+        new: None,
+        open: None,
+    };
+    let mut bindings = Bindings::default();
+    let mut original_bindings = Bindings::default();
+    let _ = ctx.run_ui(input(500.0, 0.0, vec![]), |ui| {
+        let collection = {
+            let mut frame = original_bindings.frame(&original);
+            let mut gw = ModelUi::new(ui, &mut frame, None, &files);
+            gw.collection(&gw.model().groups, source())
+        };
+        let mut frame = bindings.frame(&changed);
+        let mut gw = ModelUi::new(ui, &mut frame, None, &files);
+        assert!(
+            collection
+                .show_member(&mut gw, "a", |_, _, _| panic!("stale"))
+                .is_none()
+        );
+        assert!(matches!(frame.finish(&session), Err(Error::Conflict(_))));
+    });
+
+    let _ = ctx.run_ui(input(500.0, 0.01, vec![]), |ui| {
+        let mut frame = bindings.frame(&changed);
+        let mut gw = ModelUi::new(ui, &mut frame, None, &files);
+        let wrong_source = ConfigCollection::new(
+            (),
+            |config: &Config, _| Ok(&config.unrelated),
+            |config, _| Ok(&mut config.unrelated),
+        );
+        let collection = gw.collection(&gw.model().groups, wrong_source);
+        assert_eq!(collection.entries().next().unwrap().name(), "Alpha");
+        collection
+            .show_member(&mut gw, "a", |gw, entry, actions| {
+                assert_eq!(entry.key(), "a");
+                assert!(!actions.remove_button(gw, "Remove").enabled());
+                actions.remove(gw);
+            })
+            .unwrap();
+        assert!(matches!(frame.finish(&session), Err(Error::Conflict(_))));
+    });
+    assert_eq!(session.view().token(), changed.token());
     Ok(())
 }

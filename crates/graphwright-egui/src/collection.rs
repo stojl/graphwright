@@ -31,9 +31,10 @@ impl<C, T, P: Clone> Clone for ConfigCollection<C, T, P> {
     }
 }
 
-/// A verified association between a captured collection and its source.
+/// A captured collection with structural actions for its checked source.
 pub struct EditableCollection<'view, M: ModelDefinition, C, T, P> {
     collection: &'view ModuleCollection<C>,
+    graph: Option<&'view Graph>,
     token: ViewToken,
     source: ConfigCollection<M::Config, T, P>,
     available: bool,
@@ -48,9 +49,12 @@ impl<'view, M: ModelDefinition> ModelUi<'_, '_, 'view, M> {
         source: ConfigCollection<M::Config, T, P>,
     ) -> EditableCollection<'view, M, C, T, P> {
         let scenario = self.view.scenario();
-        let checked = collection.entries(scenario.graph()).and_then(|_| {
+        let graph = scenario.graph();
+        let checked_graph = collection.entries(graph).map(drop);
+        let captured_graph = checked_graph.is_ok().then_some(graph);
+        let checked = checked_graph.and_then(|_| {
             let list = (source.read)(scenario.config(), &source.path)?;
-            check_source(scenario.graph(), collection.module_id(), members(list))
+            check_source(graph, collection.module_id(), members(list))
         });
         let available = checked.is_ok();
         if let Err(error) = checked
@@ -62,10 +66,26 @@ impl<'view, M: ModelDefinition> ModelUi<'_, '_, 'view, M> {
         }
         EditableCollection {
             collection,
+            graph: captured_graph,
             token: self.view.token(),
             source,
             available,
         }
+    }
+}
+
+impl<'view, M: ModelDefinition, C, T, P> EditableCollection<'view, M, C, T, P> {
+    /// Read entries in captured collection order without creating widgets or demand.
+    pub fn entries(&self) -> impl DoubleEndedIterator<Item = ModuleEntry<'view, C>> + '_ {
+        self.graph
+            .into_iter()
+            .flat_map(|graph| self.collection.entries(graph).expect("validated graph"))
+    }
+
+    /// Read a captured entry by stable key without creating widgets or demand.
+    pub fn entry(&self, key: &str) -> Option<ModuleEntry<'view, C>> {
+        self.graph
+            .and_then(|graph| self.collection.entry(graph, key).expect("validated graph"))
     }
 }
 
@@ -123,30 +143,65 @@ where
     pub fn rows(
         &self,
         gw: &mut ModelUi<'_, '_, 'view, M>,
-        mut render: impl FnMut(
-            &mut ModelUi<'_, '_, 'view, M>,
-            ModuleEntry<'view, C>,
-            RowActions<'_, 'view, M, C, T, P>,
-        ),
+        mut render: impl FnMut(&mut ModelUi<'_, '_, 'view, M>, ModuleEntry<'view, C>, RowActions<'_, M>),
     ) {
-        gw.each(self.collection, |gw, entry| {
-            let actions = RowActions {
-                collection: self,
-                key: entry.key(),
-                position: entry.position(),
-            };
-            render(gw, entry, actions);
-        });
+        if self.matches_view(gw) {
+            for entry in self.entries() {
+                self.render_entry(gw, entry, &mut render);
+            }
+        }
     }
 
-    fn accepts(&self, gw: &mut ModelUi<'_, '_, '_, M>) -> bool {
+    /// Render one member in its stable widget scope and return the callback result.
+    ///
+    /// An absent key returns `None` without creating a scope. A different
+    /// view token rejects the render through the command notice.
+    /// Use distinct parent UI IDs to show the same member in multiple places.
+    pub fn show_member<R>(
+        &self,
+        gw: &mut ModelUi<'_, '_, 'view, M>,
+        key: &str,
+        render: impl FnOnce(
+            &mut ModelUi<'_, '_, 'view, M>,
+            ModuleEntry<'view, C>,
+            RowActions<'_, M>,
+        ) -> R,
+    ) -> Option<R> {
+        if !self.matches_view(gw) {
+            return None;
+        }
+        let entry = self.entry(key)?;
+        Some(self.render_entry(gw, entry, render))
+    }
+
+    fn render_entry<R>(
+        &self,
+        gw: &mut ModelUi<'_, '_, 'view, M>,
+        entry: ModuleEntry<'view, C>,
+        render: impl FnOnce(
+            &mut ModelUi<'_, '_, 'view, M>,
+            ModuleEntry<'view, C>,
+            RowActions<'_, M>,
+        ) -> R,
+    ) -> R {
+        let actions = RowActions {
+            source: self,
+            key: entry.key(),
+            position: entry.position(),
+            len: self.collection.len(),
+            available: self.available,
+        };
+        gw.scope(entry.module_id(), |gw| render(gw, entry, actions))
+    }
+
+    fn matches_view(&self, gw: &mut ModelUi<'_, '_, '_, M>) -> bool {
         if self.token != gw.view().token() {
             gw.reject(Error::Conflict(
                 "The collection view has changed. Try the action again.".into(),
             ));
             return false;
         }
-        self.available
+        true
     }
 
     fn stage(
@@ -154,7 +209,7 @@ where
         gw: &mut ModelUi<'_, '_, '_, M>,
         edit: impl FnOnce(&mut KeyedList<T>) -> Result<()> + Send + 'static,
     ) {
-        if !self.accepts(gw) {
+        if !self.matches_view(gw) || !self.available {
             return;
         }
         let source = self.source.clone();
@@ -230,11 +285,7 @@ where
     pub fn show(
         &self,
         gw: &mut ModelUi<'_, '_, 'view, M>,
-        render: impl FnMut(
-            &mut ModelUi<'_, '_, 'view, M>,
-            ModuleEntry<'view, C>,
-            RowActions<'_, 'view, M, C, T, P>,
-        ),
+        render: impl FnMut(&mut ModelUi<'_, '_, 'view, M>, ModuleEntry<'view, C>, RowActions<'_, M>),
     ) {
         self.add_button(gw);
         self.show_rows(gw, render);
@@ -245,54 +296,117 @@ where
     pub fn show_rows(
         &self,
         gw: &mut ModelUi<'_, '_, 'view, M>,
-        mut render: impl FnMut(
-            &mut ModelUi<'_, '_, 'view, M>,
-            ModuleEntry<'view, C>,
-            RowActions<'_, 'view, M, C, T, P>,
-        ),
+        mut render: impl FnMut(&mut ModelUi<'_, '_, 'view, M>, ModuleEntry<'view, C>, RowActions<'_, M>),
     ) {
-        if self.collection.collection.is_empty() {
-            gw.ui.weak(self.empty_text);
+        if self.collection.collection.is_empty() && self.collection.graph.is_some() {
+            if self.collection.matches_view(gw) {
+                gw.ui.weak(self.empty_text);
+            }
+            return;
         }
         self.collection.rows(gw, |gw, entry, actions| {
-            gw.ui.separator();
-            gw.horizontal(|gw| {
-                gw.ui.strong(entry.name());
-                gw.with_layout(Layout::right_to_left(Align::Center), |gw| {
-                    actions.remove_button(gw, "Remove");
-                    actions
-                        .move_button(gw, "Down", 1)
-                        .on_hover_text(self.move_hints[1]);
-                    actions
-                        .move_button(gw, "Up", -1)
-                        .on_hover_text(self.move_hints[0]);
-                });
-            });
+            self.row_heading(gw, entry.name(), &actions);
             render(gw, entry, actions);
+        });
+    }
+
+    /// Read entries in captured collection order without creating widgets or demand.
+    pub fn entries(&self) -> impl DoubleEndedIterator<Item = ModuleEntry<'view, C>> + '_ {
+        self.collection.entries()
+    }
+
+    /// Read a captured entry by stable key without creating widgets or demand.
+    pub fn entry(&self, key: &str) -> Option<ModuleEntry<'view, C>> {
+        self.collection.entry(key)
+    }
+
+    /// Show the standard heading and controls for one member before rendering
+    /// its custom content, using the same scope as [`show_rows`](Self::show_rows).
+    ///
+    /// Returns `None` on a missing key or rejected view. The caller handles
+    /// selection and any empty state.
+    pub fn show_member<R>(
+        &self,
+        gw: &mut ModelUi<'_, '_, 'view, M>,
+        key: &str,
+        render: impl FnOnce(
+            &mut ModelUi<'_, '_, 'view, M>,
+            ModuleEntry<'view, C>,
+            RowActions<'_, M>,
+        ) -> R,
+    ) -> Option<R> {
+        self.collection.show_member(gw, key, |gw, entry, actions| {
+            self.row_heading(gw, entry.name(), &actions);
+            render(gw, entry, actions)
+        })
+    }
+
+    fn row_heading(
+        &self,
+        gw: &mut ModelUi<'_, '_, 'view, M>,
+        name: &str,
+        actions: &RowActions<'_, M>,
+    ) {
+        gw.ui.separator();
+        gw.horizontal(|gw| {
+            gw.ui.strong(name);
+            gw.with_layout(Layout::right_to_left(Align::Center), |gw| {
+                actions.remove_button(gw, "Remove");
+                actions
+                    .move_button(gw, "Down", 1)
+                    .on_hover_text(self.move_hints[1]);
+                actions
+                    .move_button(gw, "Up", -1)
+                    .on_hover_text(self.move_hints[0]);
+            });
         });
     }
 }
 
-/// Structural actions for one captured row.
-pub struct RowActions<'a, 'view, M: ModelDefinition, C, T, P> {
-    collection: &'a EditableCollection<'view, M, C, T, P>,
-    key: &'view str,
-    position: usize,
+enum RowEdit {
+    Move(isize),
+    Remove,
+    Rename(String),
 }
 
-impl<M, C, T, P> RowActions<'_, '_, M, C, T, P>
+trait RowSource<M: ModelDefinition> {
+    fn stage_row(&self, gw: &mut ModelUi<'_, '_, '_, M>, key: &str, edit: RowEdit);
+}
+
+impl<M, C, T, P> RowSource<M> for EditableCollection<'_, M, C, T, P>
 where
     M: ModelDefinition,
     M::Config: Clone + Send + Sync + 'static,
     P: Clone + Send + 'static,
     T: Send + 'static,
 {
+    fn stage_row(&self, gw: &mut ModelUi<'_, '_, '_, M>, key: &str, edit: RowEdit) {
+        let key = key.to_owned();
+        self.stage(gw, move |list| match edit {
+            RowEdit::Move(offset) => list.move_by(&key, offset),
+            RowEdit::Remove => list.remove(&key).map(drop),
+            RowEdit::Rename(name) => list.rename(&key, name),
+        });
+    }
+}
+
+/// Structural actions for one captured row, addressed by its stable key.
+pub struct RowActions<'a, M: ModelDefinition> {
+    source: &'a dyn RowSource<M>,
+    key: &'a str,
+    position: usize,
+    len: usize,
+    available: bool,
+}
+
+impl<M: ModelDefinition> RowActions<'_, M> {
+    /// Check a movement offset in the full captured collection order.
     pub fn can_move(&self, offset: isize) -> bool {
-        self.collection.available
+        self.available
             && self
                 .position
                 .checked_add_signed(offset)
-                .is_some_and(|index| index < self.collection.collection.len())
+                .is_some_and(|index| index < self.len)
     }
 
     /// Stage Alt+Up or Alt+Down only while the supplied editor has focus.
@@ -312,22 +426,16 @@ where
     }
 
     pub fn move_by(&self, gw: &mut ModelUi<'_, '_, '_, M>, offset: isize) {
-        let key = self.key.to_owned();
-        self.collection
-            .stage(gw, move |list| list.move_by(&key, offset));
+        self.source.stage_row(gw, self.key, RowEdit::Move(offset));
     }
 
     pub fn remove(&self, gw: &mut ModelUi<'_, '_, '_, M>) {
-        let key = self.key.to_owned();
-        self.collection
-            .stage(gw, move |list| list.remove(&key).map(drop));
+        self.source.stage_row(gw, self.key, RowEdit::Remove);
     }
 
     pub fn rename(&self, gw: &mut ModelUi<'_, '_, '_, M>, name: impl Into<String>) {
-        let key = self.key.to_owned();
-        let name = name.into();
-        self.collection
-            .stage(gw, move |list| list.rename(&key, name));
+        self.source
+            .stage_row(gw, self.key, RowEdit::Rename(name.into()));
     }
 
     pub fn move_button(
@@ -346,7 +454,7 @@ where
     pub fn remove_button(&self, gw: &mut ModelUi<'_, '_, '_, M>, label: &str) -> Response {
         let response = gw
             .ui
-            .add_enabled(self.collection.available, Button::new(label).small());
+            .add_enabled(self.available, Button::new(label).small());
         if response.clicked() {
             self.remove(gw);
         }

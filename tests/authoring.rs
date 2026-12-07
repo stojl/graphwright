@@ -152,9 +152,25 @@ fn keyed_configuration_round_trips_order_and_exposes_captured_metadata() -> Resu
     );
     assert_eq!(entries[1].module_id(), entries[1].module().module_id());
     assert_eq!(scenario.get(entries[1].module().value)?, &1);
+    let found = collection.entry(scenario.graph(), "a")?.unwrap();
+    assert_eq!(
+        (
+            found.key(),
+            found.name(),
+            found.position(),
+            found.module_id()
+        ),
+        ("a", "Renamed", 1, entries[1].module_id())
+    );
+    assert!(std::ptr::eq(found.module(), entries[1].module()));
+    assert!(collection.entry(scenario.graph(), "missing")?.is_none());
     let foreign = engine.create::<Members>(scenario.config().clone())?;
     assert!(matches!(
         collection.entries(foreign.graph()),
+        Err(Error::ForeignHandle { .. })
+    ));
+    assert!(matches!(
+        collection.entry(foreign.graph(), "a"),
         Err(Error::ForeignHandle { .. })
     ));
     Ok(())

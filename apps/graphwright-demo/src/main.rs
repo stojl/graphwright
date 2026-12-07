@@ -7,11 +7,11 @@ mod model;
 mod tests;
 
 use directory::{Directory, DirectoryMode};
-use domain::{Budget, Headcount};
+use domain::{Budget, DepartmentId, Headcount};
 use eframe::egui::{self, Color32, RichText, Stroke};
-use graphwright::ModuleEntry;
-use graphwright_egui::{ConfigCollection, Host, ModelUi};
-use model::{Company, Config, GroupConfig, Plan};
+use graphwright::{ModuleEntry, Node};
+use graphwright_egui::{ConfigCollection, Host, ModelUi, RowActions};
+use model::{Company, Config, Group, GroupConfig, Plan};
 use std::time::Duration;
 
 graphwright_egui::text_editors!(Headcount, Budget, domain::CompanyId,);
@@ -155,7 +155,6 @@ fn company_card<'view>(gw: &mut ModelUi<'_, '_, 'view, Plan>, entry: ModuleEntry
                 |key| format!("Group {}", &key[..6]),
                 GroupConfig::for_added_group,
             )
-            .empty_text("No groups")
             .move_hints(
                 "Move group up. Alt+Up while editing headcount.",
                 "Move group down. Alt+Down while editing headcount.",
@@ -169,18 +168,60 @@ fn company_card<'view>(gw: &mut ModelUi<'_, '_, 'view, Plan>, entry: ModuleEntry
         });
         gw.param(company.code);
         gw.ui.add_space(6.0);
-        groups.show_rows(gw, |gw, entry, row| {
-            let group = entry.module();
-            let input = gw.param(group.headcount);
-            row.reorder_on_focus(gw, input.as_ref());
-            gw.bind(group.department).select_from(company.departments);
-            gw.observe(group.allocation)
-                .historical()
-                .format(|value| format!("${value}"));
-            gw.ui.add_space(4.0);
+        let selection_id = gw.ui.make_persistent_id((
+            gw.view().token().generation,
+            entry.module_id(),
+            "active-group",
+        ));
+        let saved = gw.ui.data(|data| data.get_temp::<String>(selection_id));
+        let active = saved
+            .as_deref()
+            .and_then(|key| groups.entry(key))
+            .or_else(|| groups.entries().next());
+        let Some(active) = active else {
+            gw.ui.data_mut(|data| data.remove::<String>(selection_id));
+            gw.ui.weak("No groups");
+            return;
+        };
+        let mut key = active.key();
+
+        gw.horizontal_wrapped(|gw| {
+            for member in groups.entries() {
+                let selected = key == member.key();
+                let clicked = gw.scope(member.module_id(), |gw| {
+                    gw.ui.selectable_label(selected, member.name()).clicked()
+                });
+                if clicked && !selected {
+                    key = member.key();
+                    gw.ui.ctx().request_repaint();
+                }
+            }
         });
+
+        groups.show_member(gw, key, |gw, entry, row| {
+            group_editor(gw, entry.module(), row, company.departments);
+        });
+        if saved.as_deref() != Some(key) {
+            gw.ui
+                .data_mut(|data| data.insert_temp(selection_id, key.to_owned()));
+        }
     });
     gw.ui.add_space(8.0);
+}
+
+fn group_editor(
+    gw: &mut ModelUi<Plan>,
+    group: &Group,
+    row: RowActions<'_, Plan>,
+    departments: Node<Vec<DepartmentId>>,
+) {
+    let input = gw.param(group.headcount);
+    row.reorder_on_focus(gw, input.as_ref());
+    gw.bind(group.department).select_from(departments);
+    gw.observe(group.allocation)
+        .historical()
+        .format(|value| format!("${value}"));
+    gw.ui.add_space(4.0);
 }
 
 fn configure_style(ctx: &egui::Context) {

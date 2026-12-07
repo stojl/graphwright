@@ -56,7 +56,7 @@ Declare defaults on model parameters with `param name: Type = expression;`. Use 
 cargo run --locked -p graphwright-demo
 ```
 
-The workforce plan demo binds two editors to the same budget and renders companies and groups from the current model. Apply an edit with **Apply** or **Enter**. Save and reopen a plan by entering its JSON file path. The file is a standard Graphwright scenario artifact.
+The workforce plan demo binds two editors to the same budget and shows each company's groups as tabs. Select a tab to edit that group and request its allocation. Apply an edit with **Apply** or **Enter**. Save and reopen a plan by entering its JSON file path. The file is a standard Graphwright scenario artifact.
 
 The directory simulator starts with **Standard** choices. Select **Updated** and click **Refresh** to retire the `operations` choice, or select **Offline** and refresh to simulate a failed lookup. The editor keeps the saved department visible throughout and changes it when you choose a new department.
 
@@ -72,7 +72,8 @@ Construct a host once with `Host::<Model>::configured(engine, Config::default)` 
 - Use `gw.value(node)` or `gw.observe(node).format(display)` for a single result. Use `gw.show((node, param), |ui, (value, input)| { … })` for a presentation that needs several current values. Historical values can be enabled explicitly for a single output.
 - Use `gw.bind(handle).select_from(choices)` to read verified choices from a node. Use `Projection` with `refresh_button` and `retry_button` to act on a set of targets. A frame that changes the revision drops captured retry intents, then the next frame collects demand for the new revision.
 - Use `KeyedList` for ordered configuration with persistent keys. Bind `ConfigCollection` with read and write accessors that select the same list. Call `collection.editable("Add group", name_for_key, new_group).show(gw, render_row)` for the standard add, remove and reorder controls. Use the editor's `add_button` and `show_rows` to place the add button in a separate heading. A custom row can opt a specific editor into Alt+Up and Alt+Down via `row.reorder_on_focus(gw, response.as_ref())`.
-- Use `EditableCollection::rows` and `RowActions` to draw custom collection controls. Generic actions check keys, names, and order against the captured and candidate graph. Use domain commands for filtered or generated collections.
+- Use `EditableCollection::rows` and `RowActions` to draw custom collection controls. Generic actions check keys, names, and order against the captured and candidate graph. Use domain commands when the compiled collection has a different membership or order from its configuration list.
+- Use `entries()` for ordered member names and keys, `entry(key)` to validate a selection, and `show_member(gw, key, render)` to render one editor. These methods work on an `EditableCollection` or its standard `CollectionEditor`. Reusable editors can take `RowActions<'_, Model>` for structural edits and keyboard shortcuts. The application owns selection and fallback behavior.
 
 See the [minimal example](apps/graphwright-demo/examples/minimal.rs) and the [Phase 2 implementation report](docs/ui-boilerplate-phase-2.md).
 

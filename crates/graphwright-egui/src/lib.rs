@@ -88,10 +88,13 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
     ) -> R {
         let salt = Id::new((self.view.token().generation, module));
         let id = ui.make_persistent_id(salt);
-        // Keep push_id's persistent ID and use it for the child UI itself.
-        // This keeps native widget IDs independent of the row's position.
-        ui.scope_builder(UiBuilder::new().id(id), |ui| render(ui, self))
-            .inner
+        // The layout slot follows the position. The inner UI and its widgets
+        // follow the module, so deleting a preceding row preserves their IDs.
+        ui.scope(|slot| {
+            slot.scope_builder(UiBuilder::new().id(id), |ui| render(ui, self))
+                .inner
+        })
+        .inner
     }
 
     /// Declare typed demand and inspect the state from this frame's snapshot.

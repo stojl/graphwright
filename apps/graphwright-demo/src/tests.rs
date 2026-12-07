@@ -380,15 +380,162 @@ fn nested_group_editors_with_the_same_local_key_have_distinct_widget_ids() -> Re
             gw.each(&gw.model().companies, |gw, company| {
                 gw.collection(&company.module().groups, company_groups(company.key()))
                     .editable("Add group", str::to_owned, GroupConfig::for_added_group)
-                    .show(gw, |gw, group, _| {
-                        if group.key() == "field" {
-                            widgets.push(gw.param(group.module().headcount).unwrap().id);
-                        }
-                    });
+                    .show_member(gw, "field", |gw, group, _| {
+                        widgets.push(gw.param(group.module().headcount).unwrap().id);
+                    })
+                    .unwrap();
             });
         });
     });
     assert_eq!(widgets.len(), 2);
     assert_ne!(widgets[0], widgets[1]);
+    Ok(())
+}
+
+#[test]
+fn group_tabs_render_one_editor_and_follow_the_selected_key() -> Result<()> {
+    let ctx = egui::Context::default();
+    let host = Host::<Plan>::configured(Directory::new(Duration::ZERO).engine()?, Config::default)
+        .build(&ctx)?;
+    let render = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080.0, 850.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| host.show(ui, plan),
+        )
+    };
+    let labels = |output: &egui::FullOutput, label: &str| {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let edit_groups = |edit: fn(&mut graphwright::KeyedList<GroupConfig>) -> Result<()>| {
+        let view = host.session().view();
+        let mut commands = view.commands();
+        commands
+            .edit_config(move |config| edit(&mut config.companies.get_mut("northwind")?.groups));
+        host.session().commit(commands).map(drop)
+    };
+
+    let initial = render(vec![]);
+    let field = labels(&initial, "Field team");
+    let office = labels(&initial, "Office team");
+    assert_eq!(field.len(), 2);
+    assert_eq!(office.len(), 1);
+    assert!(office[0].x > field[0].x);
+    let view = host.session().view();
+    let office_allocation = view
+        .model()
+        .companies
+        .get("northwind")?
+        .groups
+        .get("office")?
+        .allocation;
+    assert!(matches!(
+        view.result(office_allocation)?.status,
+        graphwright_egui::session::Status::Missing
+    ));
+
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos: office[0],
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = render(vec![egui::Event::PointerMoved(office[0]), pointer(true)]);
+    let selected = render(vec![pointer(false)]);
+    assert_eq!(labels(&selected, "Field team").len(), 1);
+    assert_eq!(labels(&selected, "Office team").len(), 2);
+    assert!(!matches!(
+        host.session().view().result(office_allocation)?.status,
+        graphwright_egui::session::Status::Missing
+    ));
+
+    edit_groups(|groups| groups.rename("office", "Operations"))?;
+    let renamed = render(vec![]);
+    assert_eq!(labels(&renamed, "Operations").len(), 2);
+    assert!(labels(&renamed, "Office team").is_empty());
+
+    edit_groups(|groups| groups.move_by("office", -1))?;
+    let reordered = render(vec![]);
+    let operations = labels(&reordered, "Operations");
+    assert_eq!(operations.len(), 2);
+    assert!(operations[0].x < labels(&reordered, "Field team")[0].x);
+
+    edit_groups(|groups| groups.remove("office").map(drop))?;
+    let fallback = render(vec![]);
+    assert_eq!(labels(&fallback, "Field team").len(), 2);
+    assert!(labels(&fallback, "Operations").is_empty());
+    edit_groups(|groups| groups.remove("field").map(drop))?;
+    let empty = render(vec![]);
+    assert_eq!(labels(&empty, "No groups").len(), 1);
+    assert_eq!(labels(&empty, "Service team").len(), 2);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn removing_first_group_does_not_hide_unstable_widgets_elsewhere() -> Result<()> {
+    let ctx = egui::Context::default();
+    configure_style(&ctx);
+    assert!(ctx.global_style().debug.warn_if_rect_changes_id);
+    let host = Host::<Plan>::configured(Directory::new(Duration::ZERO).engine()?, Config::default)
+        .build(&ctx)?;
+    let unstable_rect = egui::Rect::from_min_size(egui::pos2(5.0, 5.0), egui::vec2(20.0, 20.0));
+    let render = |probe_id| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080.0, 850.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.interact(unstable_rect, probe_id, egui::Sense::click());
+                host.show(ui, plan);
+            },
+        )
+    };
+    let _ = render(egui::Id::new("probe before"));
+    let view = host.session().view();
+    let mut commands = view.commands();
+    commands.edit_config(|config| {
+        config
+            .companies
+            .get_mut("northwind")?
+            .groups
+            .remove("field")?;
+        Ok(())
+    });
+    host.session().commit(commands)?;
+    let after = render(egui::Id::new("probe after"));
+    let outlined: Vec<_> = after
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if shape.clip_rect == egui::Rect::EVERYTHING
+                    && rect.stroke == Stroke::new(2.0_f32, Color32::RED) =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outlined, [unstable_rect]);
     Ok(())
 }
