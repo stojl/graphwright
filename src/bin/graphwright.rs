@@ -1,6 +1,6 @@
 use graphwright::{
-    Error, Result,
-    audit::Alignment,
+    Error, NodeId, Result,
+    audit::{Alignment, RunComparison},
     engine::Snapshot,
     graph::{Description, Inspection},
     persistence::{Checkpoint, read_json, write_json},
@@ -10,12 +10,13 @@ use std::{collections::BTreeSet, fs::File, io, process::ExitCode};
 
 const USAGE: &str = "Usage
   graphwright inspect ARTIFACT [PATH]
+  graphwright inspect ARTIFACT --limit N
   graphwright impact ARTIFACT NODE_PATH
   graphwright diff BASELINE_SNAPSHOT CANDIDATE_SNAPSHOT [--module PATH] [--align-stable-keys]
   graphwright graph ARTIFACT [--format dot] [--collapse MODULE_PATH]...
 
 ARTIFACT is a Graphwright topology, execution snapshot, or checkpoint JSON file.
-Omit PATH to inspect the whole topology.";
+Omit PATH to inspect the whole topology. Use --limit for a bounded summary.";
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -69,6 +70,8 @@ fn inspect(file: &str, path: Option<&str>) -> Result<()> {
         inspection: Inspection<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         execution: Option<&'a graphwright::engine::NodeRecord>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        consumers: Option<BTreeSet<NodeId>>,
     }
 
     let artifact = Artifact::load(file)?;
@@ -79,21 +82,41 @@ fn inspect(file: &str, path: Option<&str>) -> Result<()> {
             let inspection = topology
                 .inspect(path)
                 .ok_or_else(|| unknown("path", path))?;
-            let execution = match &inspection {
-                Inspection::Node { id, .. } => {
-                    artifact.snapshot().and_then(|run| run.records.get(*id))
-                }
-                Inspection::Port { port, .. } => artifact
-                    .snapshot()
-                    .and_then(|run| run.records.get(&port.resolved)),
+            let id = match &inspection {
+                Inspection::Node { id, .. } => Some(*id),
+                Inspection::Port { port, .. } => Some(&port.resolved),
                 _ => None,
             };
             output(&View {
                 inspection,
-                execution,
+                execution: id.and_then(|id| artifact.snapshot()?.records.get(id)),
+                consumers: id.map(|id| topology.consumers(id)).transpose()?,
             })
         }
     }
+}
+
+fn summary(file: &str, limit: &str) -> Result<()> {
+    let limit = limit
+        .parse::<usize>()
+        .map_err(|_| Error::Query("expected a nonnegative node limit".into()))?;
+    let artifact = Artifact::load(file)?;
+    let graph = artifact.topology()?;
+    let evidence = artifact.snapshot();
+    let nodes: Vec<_> = graph
+        .nodes
+        .iter()
+        .take(limit)
+        .map(|(id, node)| {
+            serde_json::json!({
+                "id": id, "path": node.path, "type": node.rust_type, "schema": node.schema,
+                "outcome": evidence.and_then(|run| run.records.get(id)).map(|row| row.outcome),
+            })
+        })
+        .collect();
+    output(&serde_json::json!({
+        "node_count": graph.nodes.len(), "module_count": graph.modules.len(), "nodes": nodes,
+    }))
 }
 
 fn impact(file: &str, path: &str) -> Result<()> {
@@ -115,6 +138,9 @@ fn impact(file: &str, path: &str) -> Result<()> {
 fn diff(baseline: &str, candidate: &str, mut options: &[&str]) -> Result<()> {
     let baseline: Snapshot = read_json(io::BufReader::new(File::open(baseline)?))?;
     let candidate: Snapshot = read_json(io::BufReader::new(File::open(candidate)?))?;
+    if options.is_empty() && baseline.saved_model.is_some() && candidate.saved_model.is_some() {
+        return output(&baseline.compare_run(&candidate, RunComparison::default())?);
+    }
     let mut module = None;
     let mut alignment = Alignment::Lineage;
     while !options.is_empty() {
@@ -181,6 +207,7 @@ fn run(args: &[&str]) -> Result<()> {
         }
         ["inspect", file] => inspect(file, None),
         ["inspect", file, path] => inspect(file, Some(path)),
+        ["inspect", file, "--limit", limit] => summary(file, limit),
         ["impact", file, path] => impact(file, path),
         ["diff", baseline, candidate, options @ ..] => diff(baseline, candidate, options),
         ["graph", file, options @ ..] => graph(file, options),

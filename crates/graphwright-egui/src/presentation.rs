@@ -2,7 +2,7 @@ use crate::{Bindings, Frame};
 use egui::{Id, Label, Response, RichText, Ui};
 use graphwright_session::{
     Activity, ResultView, Status, ViewToken,
-    core::{ModelDefinition, Node, Param, Result, Value, engine::ResultState},
+    core::{ModelDefinition, Node, Param, Value, engine::ResultState},
 };
 use std::{collections::HashMap, fmt::Display, hash::Hash, str::FromStr, time::Duration};
 
@@ -36,7 +36,7 @@ impl Busy {
         }
     }
 
-    fn visible<T>(&mut self, ui: &Ui, id: Id, result: &ResultView<'_, T>) -> bool {
+    pub(super) fn visible<T>(&mut self, ui: &Ui, id: Id, result: &ResultView<'_, T>) -> bool {
         if result.activity() == Activity::Settled {
             self.controls.remove(&id);
             return false;
@@ -71,13 +71,13 @@ impl Bindings {
 
 #[derive(Default)]
 pub(super) struct Feedback {
-    text: String,
+    pub(super) text: String,
     error: bool,
     busy: bool,
 }
 
 impl Feedback {
-    fn from_result<T>(result: &ResultView<'_, T>, busy: bool, historical: bool) -> Self {
+    pub(super) fn from_result<T>(result: &ResultView<'_, T>, busy: bool, historical: bool) -> Self {
         let (message, error) = match &result.status {
             Status::Missing | Status::Waiting | Status::Running => ("Loading".to_owned(), false),
             Status::Ready(_) => (String::new(), false),
@@ -182,14 +182,6 @@ pub enum TextCommit {
 }
 
 impl<'a, M: ModelDefinition> Frame<'a, M> {
-    pub fn text<T>(&mut self, ui: &mut Ui, label: &str, param: Param<T>) -> Option<Response>
-    where
-        T: Value + Display + FromStr,
-        T::Err: Display,
-    {
-        self.text_at(ui, (), label, param)
-    }
-
     /// Apply or Enter stages an ordinary draft. A conflicting draft requires
     /// the explicit Reapply action.
     pub fn text_at<T>(
@@ -306,16 +298,6 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
         )
     }
 
-    pub fn value<T: Value>(
-        &mut self,
-        ui: &mut Ui,
-        label: &str,
-        node: Node<T>,
-        format: impl Fn(&T) -> String,
-    ) {
-        self.value_at(ui, (), label, node, format);
-    }
-
     pub fn value_at<T: Value>(
         &mut self,
         ui: &mut Ui,
@@ -364,120 +346,5 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
             .on_hover_text(text);
             ((), feedback)
         });
-    }
-
-    pub fn selector<T: Value + Clone + Display + PartialEq>(
-        &mut self,
-        ui: &mut Ui,
-        label: &str,
-        param: Param<T>,
-        choices: Node<Vec<T>>,
-    ) -> Option<Response> {
-        self.selector_at(ui, (), label, param, choices)
-    }
-
-    /// The stored value remains visible for pending, failed and changed choices.
-    pub fn selector_at<T: Value + Clone + Display + PartialEq>(
-        &mut self,
-        ui: &mut Ui,
-        placement: impl Hash,
-        label: &str,
-        param: Param<T>,
-        choices: Node<Vec<T>>,
-    ) -> Option<Response> {
-        let place = ui.make_persistent_id((
-            "selector",
-            self.view.scenario().graph().node_id(param).ok(),
-            &placement,
-        ));
-        let result = self.request_result(choices);
-        let (current_choices, feedback) = match &result {
-            Ok(result) => {
-                let busy = self.bindings.busy.visible(ui, place, result);
-                (
-                    result.current().map(Vec::as_slice),
-                    Feedback::from_result(result, busy, true),
-                )
-            }
-            Err(error) => (None, Feedback::error(error)),
-        };
-        self.select(ui, placement, label, param, current_choices, feedback)
-    }
-
-    pub(super) fn select<T: Value + Clone + Display + PartialEq>(
-        &mut self,
-        ui: &mut Ui,
-        placement: impl Hash,
-        label: &str,
-        param: Param<T>,
-        current_choices: Option<&[T]>,
-        mut feedback: Feedback,
-    ) -> Option<Response> {
-        let width = ui.spacing().combo_width;
-        let mut binding = match self.bind_at(ui, placement, param) {
-            Ok(binding) => binding,
-            Err(error) => return field(ui, label, width, |_| (None, Feedback::error(error))),
-        };
-        let current = binding.committed();
-        if let Some(choices) = current_choices {
-            if choices.is_empty() {
-                feedback.text = "No choices available".into();
-            } else if !choices.contains(current) {
-                feedback.text = "Selection unavailable".into();
-            }
-        }
-        if let Some(error) = binding.error() {
-            feedback = Feedback::error(error);
-        }
-        let selected = current.to_string();
-        field(ui, label, width, |ui| {
-            let response = ui
-                .add_enabled_ui(
-                    current_choices.is_some_and(|choices| !choices.is_empty()),
-                    |ui| {
-                        egui::ComboBox::from_id_salt(binding.id())
-                            .width(width)
-                            .truncate()
-                            .selected_text(&selected)
-                            .show_ui(ui, |ui| {
-                                for choice in current_choices.unwrap_or_default() {
-                                    if ui
-                                        .selectable_label(choice == current, choice.to_string())
-                                        .clicked()
-                                        && choice != current
-                                    {
-                                        binding.stage_write(choice.clone());
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text(&selected)
-                            .on_disabled_hover_text(&selected)
-                    },
-                )
-                .inner;
-            (Some(response), feedback)
-        })
-    }
-
-    /// Observe both inputs from this captured view and present the section
-    /// only when both values are verified for it.
-    pub fn content2<A: Value, B: Value>(
-        &mut self,
-        ui: &mut Ui,
-        height: f32,
-        inputs: (Node<A>, Node<B>),
-        content: impl FnOnce(&mut Ui, &A, &B),
-    ) -> Result<()> {
-        self.view.scenario().graph().node_id(inputs.0)?;
-        self.view.scenario().graph().node_id(inputs.1)?;
-        self.show_inputs(
-            ui,
-            inputs,
-            height,
-            |ui, state| state.show(ui),
-            |ui, (a, b)| content(ui, a, b),
-        );
-        Ok(())
     }
 }

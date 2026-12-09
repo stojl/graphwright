@@ -8,6 +8,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{cell::Cell, collections::BTreeMap, path::PathBuf, sync::Arc};
 
 type Apply<M> = Box<dyn FnOnce(&Scenario<M>, &mut Transaction<M>) -> Result<()> + Send>;
+type Check<M> = Box<dyn FnOnce(&Transaction<M>) -> Result<()> + Send>;
 type Structure<M> =
     Box<dyn FnOnce(&Engine, &Scenario<M>, Changes<M>) -> Result<Scenario<M>> + Send>;
 type Replace<M> = Box<dyn FnOnce(&Engine) -> Result<Scenario<M>> + Send>;
@@ -16,6 +17,7 @@ type Save<M> = Box<dyn FnOnce(&Session<M>, &View<M>) -> Result<String> + Send>;
 struct Changes<M: ModelDefinition> {
     writes: BTreeMap<NodeId, Apply<M>>,
     invalidations: BTreeMap<NodeId, Apply<M>>,
+    checks: Vec<Check<M>>,
 }
 
 impl<M: ModelDefinition> Changes<M> {
@@ -26,6 +28,9 @@ impl<M: ModelDefinition> Changes<M> {
             .chain(self.invalidations.into_values())
         {
             edit(base, tx)?;
+        }
+        for check in self.checks {
+            check(tx)?;
         }
         Ok(())
     }
@@ -60,6 +65,7 @@ impl<M: ModelDefinition> Commands<M> {
             changes: Changes {
                 writes: BTreeMap::new(),
                 invalidations: BTreeMap::new(),
+                checks: Vec::new(),
             },
             structure: None,
             file: None,
@@ -78,6 +84,12 @@ impl<M: ModelDefinition> Commands<M> {
             || self.structure.is_some()
             || self.file.is_some()
             || self.error.is_some()
+    }
+
+    /// Validate the complete candidate after staged writes and structural
+    /// edits. Checks alone do not submit an edit or change the active view.
+    pub fn check(&mut self, validate: impl FnOnce(&Transaction<M>) -> Result<()> + Send + 'static) {
+        self.changes.checks.push(Box::new(validate));
     }
 
     /// Stage a value based on the given committed occurrence. A draft can

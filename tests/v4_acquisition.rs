@@ -378,7 +378,7 @@ fn nested_model_roundtrip_refresh_and_eviction_preserve_recorded_observations() 
         .with(total)
         .with(a_new.employees)
         .with(c.employees);
-    let before = engine.evaluate_targets(&rebuilt, targets.clone())?;
+    let before = engine.evaluate(&rebuilt, targets.clone())?;
     assert_eq!(*before.get(total)?, 510);
     assert_eq!(reader.reads().last(), Some(&(3, 2026)));
     assert_eq!(reader.reads().len(), 6);
@@ -397,7 +397,7 @@ fn nested_model_roundtrip_refresh_and_eviction_preserve_recorded_observations() 
     assert_eq!(reader.reads().len(), 6);
     assert_eq!(reader.computations(), (6, 6));
     let refreshed = engine.edit(&inactive, |tx| tx.set(north.enabled, true))?;
-    let after = engine.evaluate_targets(&refreshed, targets.clone())?;
+    let after = engine.evaluate(&refreshed, targets.clone())?;
     let after_record = after.record(a_new.employees)?.clone();
     assert_eq!(*after.get(total)?, 540);
     assert_eq!(after.get(c.employees)?.0, 200);
@@ -421,7 +421,7 @@ fn nested_model_roundtrip_refresh_and_eviction_preserve_recorded_observations() 
     assert_eq!(reader.computations(), (9, 9));
 
     let unavailable = engine.edit(&refreshed, |tx| tx.set(a_new.date, 2028))?;
-    let failed = engine.evaluate_targets(&unavailable, targets.clone())?;
+    let failed = engine.evaluate(&unavailable, targets.clone())?;
     assert_eq!(failed.record(a_new.employees)?.outcome, Outcome::Failed);
     assert_eq!(
         failed.record(total)?.blocked_by,
@@ -441,7 +441,7 @@ fn nested_model_roundtrip_refresh_and_eviction_preserve_recorded_observations() 
     }
     assert_eq!(reader.reads().len(), 11);
     reader.insert(1, 2027, 110);
-    let post_eviction = engine.evaluate_targets(&refreshed, targets)?;
+    let post_eviction = engine.evaluate(&refreshed, targets)?;
     assert_eq!(*post_eviction.get(total)?, 580);
     assert_eq!(reader.reads().len(), 13);
     assert_eq!(reader.computations(), (12, 12));
@@ -657,7 +657,7 @@ fn model_saves_hold_parameter_state_and_restore_into_a_cold_cache_namespace() ->
     let model = base.model();
     let a = model.groups.get("a")?;
     let b = model.groups.get("b")?;
-    engine.evaluate_targets(
+    engine.evaluate(
         &base,
         Targets::new().with(a.liability).with(a.index).with(b.index),
     )?;
@@ -747,7 +747,7 @@ fn model_saves_hold_parameter_state_and_restore_into_a_cold_cache_namespace() ->
     assert_eq!(reader.index_reads(), 2);
 
     let a_restored = restored.model().groups.get("a")?;
-    let run = engine.evaluate_targets(
+    let run = engine.evaluate(
         &restored,
         Targets::new()
             .with(a_restored.liability)
@@ -755,7 +755,7 @@ fn model_saves_hold_parameter_state_and_restore_into_a_cold_cache_namespace() ->
     )?;
     assert_eq!(*run.get(a_restored.liability)?, 590);
     assert_eq!(run.record(a_restored.index)?.outcome, Outcome::Evaluated);
-    let warm = engine.evaluate_targets(
+    let warm = engine.evaluate(
         &restored,
         Targets::new()
             .with(a_restored.liability)
@@ -779,7 +779,7 @@ fn explicit_invalidation_preserves_base_siblings_and_unrelated_branches() -> Res
     let a = model.groups.get("a")?;
     let b = model.groups.get("b")?;
     let targets = Targets::new().with(model.total).with(model.fallback);
-    let original = engine.evaluate_targets(&base, targets.clone())?;
+    let original = engine.evaluate(&base, targets.clone())?;
     let source_id = base.graph().node_id(a.employees)?;
     let fallback_id = base.graph().node_id(model.fallback)?;
     let generation = |run: &graphwright::Execution| {
@@ -789,7 +789,7 @@ fn explicit_invalidation_preserves_base_siblings_and_unrelated_branches() -> Res
             .unwrap()
     };
     reader.insert(1, 2026, 80);
-    let warm = engine.evaluate_targets(&base, targets.clone())?;
+    let warm = engine.evaluate(&base, targets.clone())?;
     assert_eq!(*warm.get(model.total)?, 280);
     assert_eq!(warm.record(a.employees)?.outcome, Outcome::Reused);
     assert_eq!(reader.reads().len(), 2);
@@ -817,7 +817,7 @@ fn explicit_invalidation_preserves_base_siblings_and_unrelated_branches() -> Res
     })?;
     let sibling = engine.edit(&base, |tx| tx.invalidate_id(source_id))?;
     assert_eq!(reader.reads().len(), 2);
-    let fresh = engine.evaluate_targets(&refreshed, targets.clone())?;
+    let fresh = engine.evaluate(&refreshed, targets.clone())?;
     assert_eq!(*fresh.get(model.total)?, 340);
     assert_ne!(generation(&fresh), generation(&original));
     assert!(original.compare(&fresh)?.nodes[source_id].invalidation_changed);
@@ -827,27 +827,27 @@ fn explicit_invalidation_preserves_base_siblings_and_unrelated_branches() -> Res
     assert_eq!(fresh.record(b.employees)?.outcome, Outcome::Reused);
     assert_eq!(fresh.record(b.liability)?.outcome, Outcome::Reused);
     assert_eq!(fresh.record(model.fallback)?.outcome, Outcome::Reused);
-    let warm_again = engine.evaluate_targets(&refreshed, targets.clone())?;
+    let warm_again = engine.evaluate(&refreshed, targets.clone())?;
     assert_eq!(warm_again.record(a.employees)?.outcome, Outcome::Reused);
     assert_eq!(generation(&warm_again), generation(&fresh));
     assert_eq!(reader.reads().len(), 3);
 
     reader.insert(1, 2026, 90);
-    let other = engine.evaluate_targets(&sibling, targets.clone())?;
+    let other = engine.evaluate(&sibling, targets.clone())?;
     assert_eq!(*other.get(model.total)?, 360);
     assert_ne!(generation(&other), generation(&fresh));
     let repeated = engine.edit(&refreshed, |tx| tx.invalidate(a.employees))?;
-    let again = engine.evaluate_targets(&repeated, targets.clone())?;
+    let again = engine.evaluate(&repeated, targets.clone())?;
     assert_eq!(again.record(a.employees)?.outcome, Outcome::Evaluated);
     assert_ne!(generation(&again), generation(&other));
     assert_ne!(generation(&again), generation(&fresh));
-    let untouched = engine.evaluate_targets(&base, targets.clone())?;
+    let untouched = engine.evaluate(&base, targets.clone())?;
     assert_eq!(*untouched.get(model.total)?, 280);
     assert_eq!(generation(&untouched), generation(&original));
     assert_eq!(reader.reads().len(), 5);
 
     let alias = engine.edit(&refreshed, |tx| tx.invalidate(model.first_liability))?;
-    let run = engine.evaluate_targets(&alias, targets.clone())?;
+    let run = engine.evaluate(&alias, targets.clone())?;
     assert_eq!(run.record(a.liability)?.outcome, Outcome::Evaluated);
     assert_eq!(run.record(a.employees)?.outcome, Outcome::Reused);
     assert_eq!(run.record(model.total)?.outcome, Outcome::Evaluated);
@@ -895,7 +895,7 @@ fn ordinary_failures_retry_and_historical_observations_survive_eviction() -> Res
         .with(a.employees)
         .with(a.liability)
         .with(model.fallback);
-    let failed = engine.evaluate_targets(&base, targets.clone())?;
+    let failed = engine.evaluate(&base, targets.clone())?;
     assert_eq!(failed.record(a.employees)?.outcome, Outcome::Failed);
     assert_eq!(failed.record(a.liability)?.outcome, Outcome::Blocked);
     assert_eq!(
@@ -906,14 +906,14 @@ fn ordinary_failures_retry_and_historical_observations_survive_eviction() -> Res
     assert_eq!(reader.reads().len(), 1);
 
     reader.insert(1, 2026, 50);
-    let original = engine.evaluate_targets(&base, targets.clone())?;
+    let original = engine.evaluate(&base, targets.clone())?;
     assert_eq!(original.get(a.employees)?.0, 50);
     assert_eq!(*original.get(a.liability)?, 90);
     assert_eq!(original.record(model.fallback)?.outcome, Outcome::Reused);
     assert_eq!(reader.reads().len(), 2);
     let record = original.archive().records[id].clone();
     let mut bytes = Vec::new();
-    write_json(original.snapshot(), &mut bytes)?;
+    write_json(original.archive(), &mut bytes)?;
     let archive: Snapshot = read_json(bytes.as_slice())?;
     assert_eq!(archive.records[id], record);
     let evidence = engine.evaluate_with(
@@ -934,7 +934,7 @@ fn ordinary_failures_retry_and_historical_observations_survive_eviction() -> Res
     engine.clear_cache()?;
     assert_eq!(engine.cached_entry_count()?, 0);
     reader.insert(1, 2026, 80);
-    let new = engine.evaluate_targets(&base, targets)?;
+    let new = engine.evaluate(&base, targets)?;
     assert_eq!(*new.get(a.liability)?, 150);
     assert_eq!(
         new.record(a.liability)?.invalidation_generation,
@@ -950,7 +950,7 @@ fn ordinary_failures_retry_and_historical_observations_survive_eviction() -> Res
     );
     assert!(archive.archived_value(id, "i64@2").is_err());
     assert_eq!(archive.evidence_only().archived_value(id, "i64@1")?, None);
-    assert_eq!(evidence.snapshot().archived_value(id, "i64@1")?, None);
+    assert_eq!(evidence.archive().archived_value(id, "i64@1")?, None);
     let mut edited = archive.clone();
     edited.records.get_mut(id).unwrap().value = Some(serde_json::json!(150));
     assert!(edited.archived_value(id, "i64@1").is_err());
@@ -991,7 +991,7 @@ fn reusable_receivers_are_agnostic_about_dependency_origin() -> Result<()> {
         .with(model.from_param.result)
         .with(model.from_const.result)
         .with(model.from_node.result);
-    let run = engine.evaluate_targets(&base, targets.clone())?;
+    let run = engine.evaluate(&base, targets.clone())?;
     assert_eq!(*run.get(model.from_param.result)?, 68);
     assert_eq!(*run.get(model.from_const.result)?, 68);
     assert_eq!(*run.get(model.from_node.result)?, 68);
@@ -1000,7 +1000,7 @@ fn reusable_receivers_are_agnostic_about_dependency_origin() -> Result<()> {
         base.graph().node_id(model.shared)?
     );
     let local = engine.edit(&base, |tx| tx.set(model.from_param.local, 10))?;
-    let amended = engine.evaluate_targets(&local, targets)?;
+    let amended = engine.evaluate(&local, targets)?;
     assert_eq!(*amended.get(model.from_param.result)?, 70);
     assert_eq!(
         amended.record(model.from_const.result)?.outcome,
@@ -1048,7 +1048,7 @@ fn independently_declared_schemas_need_no_archive_codec() -> Result<()> {
     let run = engine.evaluate(&loaded, handle)?;
     assert_eq!(run.get(handle)?.0, 42);
     let id = loaded.graph().node_id(handle)?;
-    assert_eq!(run.snapshot().archived_value(id, "fallback@1")?, None);
+    assert_eq!(run.archive().archived_value(id, "fallback@1")?, None);
     Ok(())
 }
 

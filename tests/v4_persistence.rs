@@ -747,8 +747,8 @@ fn explicit_cross_parent_split_and_merge_record_structure_and_original_sources()
     let param = state.graph().rebind_param::<i64>(&merged)?;
     assert_eq!(*state.get(param)?, 12);
     let run = engine.run_all(&state)?;
-    assert_eq!(run.snapshot().identity_migrations.len(), 2);
-    assert_eq!(run.snapshot().migrations, [(1, 2), (2, 3)]);
+    assert_eq!(run.archive().identity_migrations.len(), 2);
+    assert_eq!(run.archive().migrations, [(1, 2), (2, 3)]);
     let provenance = &run.record(param)?.source_history;
     let transformed_sources: std::collections::BTreeSet<_> = provenance
         .iter()
@@ -766,7 +766,7 @@ fn explicit_cross_parent_split_and_merge_record_structure_and_original_sources()
         direct.scenario.param_migration_history.as_ref().unwrap()[&merged],
         combined.scenario.param_migration_history.as_ref().unwrap()[&merged]
     );
-    assert_eq!(run.snapshot().identity_migrations[0].params[&old].len(), 2);
+    assert_eq!(run.archive().identity_migrations[0].params[&old].len(), 2);
     assert_eq!(provenance.last().unwrap().kind, SourceKind::Restore);
     assert_eq!(engine.save(&original)?.params, saved.params);
     Ok(())

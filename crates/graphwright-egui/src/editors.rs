@@ -4,7 +4,7 @@ use crate::{
 };
 use egui::{Id, Response, Ui};
 use graphwright_session::core::{ModelDefinition, Node, Param, Value};
-use std::{fmt::Display, hash::Hash, str::FromStr};
+use std::{collections::HashSet, fmt::Display, hash::Hash, str::FromStr};
 
 /// Opt in to a default egui editor for a value type. Domain types may delegate
 /// to the text editor or render an arbitrary native widget over their binding.
@@ -60,7 +60,7 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
     }
 }
 
-impl<'a, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, '_, M, T> {
+impl<'a, 'view, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, 'view, M, T> {
     pub fn label(mut self, label: &'a str) -> Self {
         self.label = label;
         self
@@ -97,28 +97,125 @@ impl<'a, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, '_, M, T> {
             .text_with(self.gw.ui, self.placement, self.label, self.param, commit)
     }
 
-    /// Render a selector using only verified choices from the captured view.
-    pub fn select_from(self, choices: Node<Vec<T>>) -> Option<Response>
+    /// Select a stable ID from records in a current graph result. The
+    /// parameter stores only the ID. Labels can change independently.
+    pub fn select_from<C: Value>(
+        mut self,
+        choices: Node<Vec<C>>,
+        id: impl Fn(&C) -> T,
+        label: impl Fn(&C) -> String,
+    ) -> Option<Response>
     where
-        T: Clone + Display + PartialEq,
+        T: Display + Eq + Hash,
     {
-        self.gw
-            .frame
-            .selector_at(self.gw.ui, self.placement, self.label, self.param, choices)
+        let (choices, feedback) = self.choice_result(choices);
+        self.render_choices(choices, feedback, id, label, |value| {
+            Some(value.to_string())
+        })
     }
 
+    /// Select from explicitly supplied variants, including unit enums.
     pub fn select(self, choices: &[T]) -> Option<Response>
     where
-        T: Clone + Display + PartialEq,
+        T: Clone + Display + Eq + Hash,
     {
-        self.gw.frame.select(
-            self.gw.ui,
-            self.placement,
-            self.label,
-            self.param,
+        self.render_choices(
             Some(choices),
             Feedback::default(),
+            Clone::clone,
+            ToString::to_string,
+            |value| Some(value.to_string()),
         )
+    }
+
+    fn choice_result<C: Value>(&mut self, choices: Node<Vec<C>>) -> (Option<&'view [C]>, Feedback) {
+        let place = self.gw.ui.make_persistent_id((
+            "selector",
+            self.gw.view.scenario().graph().node_id(self.param).ok(),
+            self.placement,
+        ));
+        let frame = &mut self.gw.frame;
+        match frame.request_result(choices) {
+            Ok(result) => {
+                let busy = frame.bindings.busy.visible(self.gw.ui, place, &result);
+                (
+                    result.current().map(Vec::as_slice),
+                    Feedback::from_result(&result, busy, false),
+                )
+            }
+            Err(error) => (None, Feedback::error(error)),
+        }
+    }
+
+    fn render_choices<C>(
+        self,
+        choices: Option<&[C]>,
+        mut feedback: Feedback,
+        id: impl Fn(&C) -> T,
+        label: impl Fn(&C) -> String,
+        display: impl Fn(&T) -> Option<String>,
+    ) -> Option<Response>
+    where
+        T: Eq + Hash,
+    {
+        let width = self.gw.ui.spacing().combo_width;
+        let mut binding = match self
+            .gw
+            .frame
+            .bind_at(self.gw.ui, self.placement, self.param)
+        {
+            Ok(binding) => binding,
+            Err(error) => {
+                return field(self.gw.ui, self.label, width, |_| {
+                    (None, Feedback::error(error))
+                });
+            }
+        };
+        let current = binding.committed();
+        let mut selected = display(current);
+        let mut entries = Vec::new();
+        if let Some(choices) = choices {
+            let keys: Vec<_> = choices.iter().map(&id).collect();
+            let unique: HashSet<_> = keys.iter().collect();
+            if unique.len() != keys.len() {
+                feedback = Feedback::error("Duplicate choice IDs");
+            } else {
+                if keys.is_empty() {
+                    feedback.text = "No choices available".into();
+                } else if let Some(index) = keys.iter().position(|key| key == current) {
+                    selected = Some(label(&choices[index]));
+                } else if selected.is_some() {
+                    feedback.text = "Selection unavailable".into();
+                }
+                entries = keys.into_iter().zip(choices).collect();
+            }
+        }
+        if let Some(error) = binding.error() {
+            feedback = Feedback::error(error);
+        }
+        let selected = selected.as_deref().unwrap_or("Select an option");
+        field(self.gw.ui, self.label, width, |ui| {
+            let response = ui
+                .add_enabled_ui(!entries.is_empty(), |ui| {
+                    egui::ComboBox::from_id_salt(binding.id())
+                        .width(width)
+                        .truncate()
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for (key, choice) in entries {
+                                let active = &key == current;
+                                if ui.selectable_label(active, label(choice)).clicked() && !active {
+                                    binding.stage_write(key);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(selected)
+                        .on_disabled_hover_text(selected)
+                })
+                .inner;
+            (Some(response), feedback)
+        })
     }
 
     /// Supply a custom widget using the same draft store and edit commands.
@@ -135,6 +232,28 @@ impl<'a, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, '_, M, T> {
                 None
             }
         }
+    }
+}
+
+impl<'view, M: ModelDefinition, T: Value + Display + Eq + Hash>
+    ParamEditor<'_, '_, '_, 'view, M, Option<T>>
+{
+    /// Select an ID for an optional parameter. A committed `None` displays
+    /// a placeholder. Applications clear the selection with an explicit edit.
+    pub fn select_optional_from<C: Value>(
+        mut self,
+        choices: Node<Vec<C>>,
+        id: impl Fn(&C) -> T,
+        label: impl Fn(&C) -> String,
+    ) -> Option<Response> {
+        let (choices, feedback) = self.choice_result(choices);
+        self.render_choices(
+            choices,
+            feedback,
+            |choice| Some(id(choice)),
+            label,
+            |value| value.as_ref().map(ToString::to_string),
+        )
     }
 }
 

@@ -12,6 +12,10 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+const TEST_FILES: host::FileActions<TestModel> = host::FileActions {
+    new: None,
+    open: None,
+};
 
 type Reply = Sender<std::result::Result<Vec<String>, &'static str>>;
 struct Reader(Sender<Reply>);
@@ -20,9 +24,31 @@ struct TestModel {
     budget: Param<u32>,
     input: Param<u32>,
     selected: Param<String>,
+    optional: Param<Option<String>>,
+    mode: Param<Mode>,
+    parent: Param<u32>,
     choices: Node<Vec<String>>,
     count: Node<usize>,
     groups: Vec<(ModuleId, Param<u32>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+enum Mode {
+    #[serde(rename = "draft")]
+    Draft,
+    #[serde(rename = "approved")]
+    Approved,
+}
+
+impl Value for Mode {}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Draft => "Draft",
+            Self::Approved => "Approved",
+        })
+    }
 }
 
 impl ModelDefinition for TestModel {
@@ -30,6 +56,8 @@ impl ModelDefinition for TestModel {
 
     fn build(builder: &mut GraphBuilder, config: Self::Config) -> Result<Self> {
         let root = builder.root("sample", "sample", "egui-layout-test")?;
+        builder.register::<Mode>("test-mode@1")?;
+        builder.register::<Option<String>>("test-choice@1")?;
         let budget = builder.param(&root, "budget", "budget", Some(1200), Default::default())?;
         let input = builder.param(&root, "input", "input", Some(3), Default::default())?;
         let selected = builder.param(
@@ -41,9 +69,18 @@ impl ModelDefinition for TestModel {
         )?;
         let choices =
             builder.reserve(&root, "choices", "choices", NodeOptions::new("choices@1"))?;
+        let parent = builder.param(&root, "parent", "parent", Some(1_u32), Default::default())?;
+        let optional = builder.param(
+            &root,
+            "optional",
+            "optional",
+            Some(None),
+            Default::default(),
+        )?;
+        let mode = builder.param(&root, "mode", "mode", Some(Mode::Draft), Default::default())?;
         let count = builder.reserve(&root, "count", "count", NodeOptions::new("count@1"))?;
         let reader = builder.context().resource::<Reader>()?;
-        builder.try_define(choices, (), move || {
+        builder.try_define(choices, (parent,), move |_: &u32| {
             let (send, receive) = mpsc::channel();
             reader.0.send(send).map_err(|_| "reader disconnected")?;
             receive
@@ -63,11 +100,266 @@ impl ModelDefinition for TestModel {
             budget,
             input,
             selected,
+            optional,
+            mode,
+            parent,
             choices,
             count,
             groups,
         })
     }
+}
+
+#[test]
+fn choices_and_static_enum_restore_through_one_transaction_and_reject_stale_results() -> Result<()>
+{
+    let (reads_tx, reads) = mpsc::channel();
+    let (updates_tx, updates) = mpsc::channel();
+    let engine = Engine::with_context(
+        ExecutionContext::new().with_resource(Reader(reads_tx), "layout-reader@1")?,
+    );
+    let initial = engine.create::<TestModel>(Vec::new())?;
+    let session = Session::new(engine, initial, move || {
+        let _ = updates_tx.send(());
+    })?;
+    let ctx = egui::Context::default();
+    let mut bindings = Bindings::default();
+    let mut time = 0.0;
+    let mut render = || {
+        let view = session.view();
+        let model = view.model();
+        let mut enabled = false;
+        time += 0.1;
+        let output = ctx.run_ui(input(650.0, time, vec![]), |ui| {
+            let mut frame = bindings.frame(&view);
+            let mut gw = ModelUi::new(ui, &mut frame, None, &TEST_FILES);
+            let id = |row: &String| row.split_once('|').unwrap().0.to_owned();
+            let label = |row: &String| row.split_once('|').unwrap().1.to_owned();
+            gw.param_editor(model.mode)
+                .select(&[Mode::Draft, Mode::Approved]);
+            for placement in [0, 1] {
+                enabled = gw
+                    .param_editor(model.optional)
+                    .placement(placement)
+                    .select_optional_from(model.choices, id, label)
+                    .unwrap()
+                    .enabled();
+            }
+            gw.show_result(model.count);
+            frame.finish(&session).unwrap();
+        });
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    Some(text.galley.text().to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (enabled, labels)
+    };
+    assert!(!render().0);
+    reads
+        .recv_timeout(TIMEOUT)
+        .unwrap()
+        .send(Ok(vec!["operations|Operations".into()]))
+        .unwrap();
+    let ready = until(&session, &updates, |status| {
+        matches!(status, Status::Ready(_))
+    });
+    assert!(render().1.contains(&"Select an option".into()));
+
+    let mut commands = ready.commands();
+    let model = ready.model();
+    commands.set(
+        model.mode,
+        ready.scenario().param_version(model.mode)?,
+        Mode::Approved,
+    );
+    commands.check(|tx| {
+        tx.get(tx.model().optional)?
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(|| Error::State("approval needs a selection".into()))
+    });
+    assert!(session.commit(commands).is_err());
+    assert_eq!(session.view().token(), ready.token());
+
+    let mut commands = ready.commands();
+    commands.set(
+        model.mode,
+        ready.scenario().param_version(model.mode)?,
+        Mode::Approved,
+    );
+    commands.set(
+        model.optional,
+        ready.scenario().param_version(model.optional)?,
+        Some("operations".into()),
+    );
+    commands.check(|tx| {
+        assert!(matches!(tx.get(tx.model().mode)?, Mode::Approved));
+        assert_eq!(tx.get(tx.model().optional)?.as_deref(), Some("operations"));
+        Ok(())
+    });
+    let temp = std::env::temp_dir().join(format!(
+        "graphwright-choices-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let file = Scratch(temp);
+    commands.save(&file.0);
+    session.commit(commands)?.file.unwrap()?;
+    let (_, labels) = render();
+    assert!(labels.contains(&"Approved".to_owned()));
+    assert_eq!(
+        labels.iter().filter(|label| *label == "Operations").count(),
+        2
+    );
+    assert!(std::fs::read_to_string(&file.0)?.contains(r#""value": "approved""#));
+
+    let active = session.view();
+    session.edit(active.token(), |tx| tx.set(tx.model().parent, 2))?;
+    assert!(!render().0);
+    let obsolete = reads.recv_timeout(TIMEOUT).unwrap();
+    let active = session.view();
+    session.edit(active.token(), |tx| {
+        tx.set(tx.model().parent, 3)?;
+        tx.set(tx.model().optional, None)?;
+        tx.set(tx.model().mode, Mode::Draft)
+    })?;
+    assert!(
+        session
+            .view()
+            .get(session.view().model().optional)?
+            .is_none()
+    );
+    session.open(session.view().token(), &file.0)?;
+    let restored = session.view();
+    assert_eq!(restored.get(restored.model().parent)?, &1);
+    assert_eq!(
+        restored.get(restored.model().optional)?.as_deref(),
+        Some("operations")
+    );
+    let (_, labels) = render();
+    assert!(labels.contains(&"Approved".to_owned()));
+    assert_eq!(
+        labels.iter().filter(|label| *label == "operations").count(),
+        2
+    );
+    let restored_read = reads.recv_timeout(TIMEOUT).unwrap();
+    obsolete
+        .send(Ok(vec!["operations|Obsolete".into()]))
+        .unwrap();
+    restored_read.send(Ok(vec!["other|Other".into()])).unwrap();
+    let current = until(
+        &session,
+        &updates,
+        |status| matches!(status, Status::Ready(rows) if rows.as_slice() == ["other|Other"]),
+    );
+    let (enabled, labels) = render();
+    assert!(enabled);
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|label| *label == "Selection unavailable")
+            .count(),
+        2
+    );
+    assert_eq!(
+        current.get(current.model().optional)?.as_deref(),
+        Some("operations")
+    );
+    assert!(!labels.contains(&"Obsolete".into()));
+    loop {
+        let view = session.view();
+        if view.result(view.model().count)?.current() == Some(&1) {
+            break;
+        }
+        updates.recv_timeout(TIMEOUT).unwrap();
+    }
+    assert!(render().1.contains(&"1".into()));
+
+    session.edit(session.view().token(), |tx| {
+        tx.invalidate(tx.model().choices)
+    })?;
+    assert!(!render().0);
+    reads
+        .recv_timeout(TIMEOUT)
+        .unwrap()
+        .send(Ok(vec![
+            "other|Other".into(),
+            "operations|Operations renamed".into(),
+        ]))
+        .unwrap();
+    until(&session, &updates, |status| {
+        matches!(status, Status::Ready(_))
+    });
+    let (enabled, labels) = render();
+    assert!(enabled);
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|label| *label == "Operations renamed")
+            .count(),
+        2
+    );
+
+    for (rows, expected) in [
+        (vec![], "No choices available"),
+        (
+            vec![
+                "operations|Operations".into(),
+                "operations|Duplicate".into(),
+            ],
+            "Duplicate choice IDs",
+        ),
+    ] {
+        session.edit(session.view().token(), |tx| {
+            tx.invalidate(tx.model().choices)
+        })?;
+        assert!(!render().0);
+        reads.recv_timeout(TIMEOUT).unwrap().send(Ok(rows)).unwrap();
+        until(&session, &updates, |status| {
+            matches!(status, Status::Ready(_))
+        });
+        let (enabled, labels) = render();
+        assert!(!enabled);
+        assert!(labels.contains(&expected.to_owned()));
+    }
+    session.edit(session.view().token(), |tx| {
+        tx.invalidate(tx.model().choices)
+    })?;
+    assert!(!render().0);
+    reads
+        .recv_timeout(TIMEOUT)
+        .unwrap()
+        .send(Err("offline"))
+        .unwrap();
+    let failed = until(&session, &updates, |status| {
+        matches!(status, Status::Failed { .. })
+    });
+    let (enabled, labels) = render();
+    assert!(!enabled);
+    assert!(labels.iter().any(|label| label.contains("offline")));
+    assert_eq!(
+        failed.get(failed.model().optional)?.as_deref(),
+        Some("operations")
+    );
+    assert_eq!(failed.token().generation, restored.token().generation);
+    assert!(matches!(reads.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    Ok(())
 }
 
 #[test]
@@ -132,15 +424,13 @@ fn layout(ctx: &egui::Context, bindings: &mut Bindings, view: &View<TestModel>) 
             frame.text_at(ui, "sidebar", "Headcount", model.input);
             positions[1] = ui.cursor().min;
         });
-        frame.selector_at(
-            ui,
-            "department",
-            "Department",
-            model.selected,
-            model.choices,
-        );
+        ModelUi::new(ui, &mut frame, None, &TEST_FILES)
+            .param_editor(model.selected)
+            .placement("department")
+            .label("Department")
+            .select_from(model.choices, Clone::clone, ToString::to_string);
         positions[2] = ui.cursor().min;
-        frame.value(ui, "Group allocation", model.count, ToString::to_string);
+        frame.value_at(ui, (), "Group allocation", model.count, ToString::to_string);
         positions[3] = ui.cursor().min;
     });
     positions
@@ -522,7 +812,7 @@ fn cosmetic_spinner_waits_for_the_clock_and_settled_demand_is_quiet() -> Result<
         let view = session.view();
         let output = ctx.run_ui(input(500.0, time, vec![]), |ui| {
             let mut frame = bindings.frame(&view);
-            frame.value(ui, "Choices", view.model().choices, |items| {
+            frame.value_at(ui, (), "Choices", view.model().choices, |items| {
                 items.join(", ")
             });
             frame.finish(&session).unwrap();
@@ -641,26 +931,26 @@ fn selector_slider_and_coherent_section_keep_geometry_across_layouts() -> Result
                             ui.add(egui::Slider::new(&mut proposal, 1..=99).fixed_decimals(0))
                         })
                         .inner;
-                    let selector = frame
-                        .selector(ui, "Department", model.selected, model.choices)
+                    let selector = ModelUi::new(ui, frame, None, &TEST_FILES)
+                        .param_editor(model.selected)
+                        .label("Department")
+                        .select_from(model.choices, Clone::clone, ToString::to_string)
                         .unwrap();
                     assert_eq!(selector.enabled(), matches!(index, 2 | 6));
                     [slider.rect, selector.rect]
                 };
                 let section = |ui: &mut Ui, frame: &mut Frame<'_, TestModel>| {
                     let mut coherent = false;
-                    frame
-                        .content2(
-                            ui,
-                            30.0,
-                            (model.choices, model.count),
-                            |ui, choices, count| {
-                                coherent = true;
-                                assert_eq!(choices.len(), *count);
-                                ui.label("Coherent choices and count");
-                            },
-                        )
-                        .unwrap();
+                    ModelUi::new(ui, frame, None, &TEST_FILES).show_when_ready_with(
+                        (model.choices, model.count),
+                        30.0,
+                        |ui, state| state.show(ui),
+                        |ui, (choices, count)| {
+                            coherent = true;
+                            assert_eq!(choices.len(), *count);
+                            ui.label("Coherent choices and count");
+                        },
+                    );
                     assert_eq!(coherent, matches!(index, 2 | 6));
                     ui.label("Next field").rect
                 };

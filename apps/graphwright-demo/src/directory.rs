@@ -1,4 +1,4 @@
-use crate::domain::{CompanyId, DepartmentId};
+use crate::domain::{CompanyId, Department, DepartmentId};
 use graphwright::{Engine, ExecutionContext, Result};
 use std::{
     sync::{Arc, Mutex},
@@ -35,21 +35,40 @@ impl Directory {
         *self.mode.lock().expect("directory mode lock poisoned") = mode;
     }
 
-    pub fn departments(
-        &self,
-        company: &CompanyId,
-    ) -> std::result::Result<Vec<DepartmentId>, String> {
+    pub fn departments(&self, company: &CompanyId) -> std::result::Result<Vec<Department>, String> {
         let mode = self.mode();
         thread::sleep(self.delay);
         let ids = match (mode, company.as_str()) {
             (DirectoryMode::Offline, _) => return Err("The directory is offline.".into()),
-            (DirectoryMode::Standard, "northwind") => ["operations", "finance", "people"],
-            (DirectoryMode::Standard, "atlas") => ["operations", "research", "support"],
-            (DirectoryMode::Updated, "northwind") => ["engineering", "finance", "people"],
-            (DirectoryMode::Updated, "atlas") => ["engineering", "research", "support"],
+            (DirectoryMode::Standard, "northwind") => [
+                ("operations", "Operations"),
+                ("finance", "Finance"),
+                ("people", "People"),
+            ],
+            (DirectoryMode::Standard, "atlas") => [
+                ("operations", "Operations"),
+                ("research", "Research"),
+                ("support", "Support"),
+            ],
+            (DirectoryMode::Updated, "northwind") => [
+                ("engineering", "Engineering"),
+                ("finance", "Finance"),
+                ("people", "People"),
+            ],
+            (DirectoryMode::Updated, "atlas") => [
+                ("engineering", "Engineering"),
+                ("research", "Research"),
+                ("support", "Support"),
+            ],
             (_, company) => return Err(format!("Company {company:?} was not found.")),
         };
-        Ok(ids.into_iter().map(DepartmentId::from).collect())
+        Ok(ids
+            .into_iter()
+            .map(|(id, name)| Department {
+                id: DepartmentId::from(id),
+                name: name.into(),
+            })
+            .collect())
     }
 
     pub fn engine(&self) -> Result<Engine> {

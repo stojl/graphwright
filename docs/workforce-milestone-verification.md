@@ -1,6 +1,6 @@
 # Workforce milestone verification
 
-The comparison uses baseline revision `4ca7f7b` and the workforce milestone worktree on the same x86-64 Linux host with Rust 1.100.1 and egui 0.34.3. Native captures are from the actual 1080 × 850 eframe window on X11. [Milestone plan](graphwright-improvement-plan.md) · [UI design](../graphwright-ui-api-design-v3.md) · [Research](research/related-projects.md)
+The comparison uses baseline revision `4ca7f7b` and the workforce milestone worktree on the same x86-64 Linux host with Rust 1.100.1 and egui 0.34.3. Native captures are from the actual 1080 × 850 eframe window on X11. [Milestone plan](graphwright-improvement-plan.md) · [UI design](https://github.com/stojl/graphwright/blob/11ea526352b6f1d02067c4e2a4e1e2148d14bd0d/graphwright-ui-api-design-v3.md) · [Research](research/related-projects.md)
 
 ## Exit checks
 

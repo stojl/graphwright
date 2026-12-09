@@ -274,7 +274,7 @@ fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result
             .as_ref()
             .unwrap()
             .execution,
-        original.snapshot().id
+        original.archive().id
     );
     let changed = engine.edit(&base, |tx| tx.set(tx.model().amount, 10))?;
     let next = engine.evaluate(&changed, node)?;
@@ -719,8 +719,8 @@ fn structural_branches_and_conditionals_match_clean_execution_over_a_seeded_sequ
         };
         let incremental = evaluate(&engine)?;
         let clean = evaluate(&Engine::with_cache_capacity(0))?;
-        for (id, actual) in &incremental.snapshot().records {
-            let expected = &clean.snapshot().records[id];
+        for (id, actual) in &incremental.archive().records {
+            let expected = &clean.archive().records[id];
             let outcome = if actual.outcome == Outcome::Reused {
                 Outcome::Evaluated
             } else {

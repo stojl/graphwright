@@ -898,6 +898,15 @@ impl Graph {
         Ok(&self.description().nodes[self.node_id(node)?].dependencies)
     }
 
+    /// Return the immediate potential consumers of this handle.
+    pub fn consumers<T: Value>(
+        &self,
+        node: impl Into<Node<T>>,
+    ) -> Result<impl Iterator<Item = &NodeId>> {
+        let id = self.node_id(node)?;
+        Ok(self.0.consumers.get(id).into_iter().flatten())
+    }
+
     /// Return all transitive consumers of a node, excluding the node itself.
     pub fn downstream<T: Value>(&self, node: impl Into<Node<T>>) -> Result<BTreeSet<NodeId>> {
         let id = self.node_id(node)?;

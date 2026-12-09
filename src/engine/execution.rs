@@ -9,7 +9,7 @@ use super::{
 use crate::identity::occurrence;
 use crate::{
     Graph, ModuleId, Node, NodeId, Result, Value,
-    audit::{self, Alignment, Report},
+    audit::{self, Alignment, Report, RunComparison},
     graph::{
         Computation, ComputedValue, Description, Diagnostic, GraphRevision, GraphRevisionId,
         OperationFailure, OperationSignature,
@@ -29,8 +29,6 @@ use uuid::Uuid;
 #[derive(Clone, Debug)]
 pub enum RunRequest {
     All,
-    /// Run nodes marked as outputs and their ancestors.
-    Outputs,
     Nodes(Vec<NodeId>),
 }
 
@@ -68,12 +66,15 @@ pub enum Outcome {
 
 /// Content retention for the completed execution. All demanded nodes keep their
 /// outcome and provenance regardless of this policy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Retention {
     #[default]
     Targets,
     All,
     Evidence,
+    /// Also retain these values when observed during evaluation. This never
+    /// adds targets or forces an unselected conditional branch.
+    Selected(BTreeSet<NodeId>),
 }
 
 /// State of a typed result in a completed execution.
@@ -177,6 +178,9 @@ pub struct Snapshot {
     pub started_at: SystemTime,
     pub duration: Duration,
     pub engine_version: String,
+    /// Present on runs tied to a specific saved model revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_model: Option<super::SavedRun>,
     /// Whether a live run published when it completed. Standalone runs have no publication.
     pub published: Option<bool>,
     pub settings: ExecutionSettings,
@@ -298,7 +302,7 @@ impl Snapshot {
         self.verified_value(id)
     }
 
-    fn verified_value(&self, id: &NodeId) -> Result<Option<&Json>> {
+    pub(crate) fn verified_value(&self, id: &NodeId) -> Result<Option<&Json>> {
         let record = self
             .records
             .get(id)
@@ -352,6 +356,92 @@ impl Snapshot {
         self.compare_with(candidate, None, Alignment::Lineage)
     }
 
+    /// Compare selected targets and their observed dependencies against an
+    /// explicitly chosen baseline of the same original saved model revision.
+    pub fn compare_run(&self, candidate: &Self, policy: RunComparison<'_>) -> Result<Report> {
+        let (baseline, current) = self
+            .saved_model
+            .as_ref()
+            .zip(candidate.saved_model.as_ref())
+            .filter(|(old, new)| old.source_revision == new.source_revision)
+            .ok_or_else(|| {
+                query("run comparison requires the same original saved model revision")
+            })?;
+        if current.baseline.is_some_and(|id| id != self.id) {
+            return Err(query("candidate run references a different baseline"));
+        }
+        let empty = BTreeMap::new();
+        let (targets, mappings) = if current.baseline.is_some() {
+            (current.targets.clone(), &current.node_mappings)
+        } else {
+            (
+                baseline.targets.union(&current.targets).cloned().collect(),
+                &empty,
+            )
+        };
+        super::history::validate_mappings(&self.graph.nodes, &candidate.graph.nodes, mappings)?;
+        super::history::validate_targets(
+            &self.graph.nodes,
+            &candidate.graph.nodes,
+            mappings,
+            &targets,
+        )?;
+        audit::compare_run(
+            self,
+            candidate,
+            audit::Selected { targets, mappings },
+            |old, new| self.compare_run_value(candidate, old, new, &policy),
+        )
+    }
+
+    fn compare_run_value(
+        &self,
+        candidate: &Self,
+        old: &NodeId,
+        new: &NodeId,
+        policy: &RunComparison<'_>,
+    ) -> Result<Option<ValueComparison>> {
+        let Some((before, after)) = self
+            .verified_value(old)?
+            .zip(candidate.verified_value(new)?)
+        else {
+            return Ok(None);
+        };
+        let schema = candidate.graph.nodes[new].schema.as_deref();
+        let builtin = schema.and_then(Registry::builtin_comparison);
+        let comparison = policy
+            .graph
+            .and_then(|graph| compatible_comparison(graph, candidate, new))
+            .or(builtin);
+        let raw = || serde_json::json!({ "baseline": before, "candidate": after });
+        let Some((codec, compare)) = comparison else {
+            return Ok(Some(if before == after {
+                ValueComparison::Equal
+            } else {
+                ValueComparison::Different(raw())
+            }));
+        };
+        let before = codec.decode(before)?;
+        let after = codec.decode(after)?;
+        let result = compare(&before, &after)?;
+        if let Some(tolerance) = policy.float_tolerance
+            && matches!(result, ValueComparison::Different(_))
+        {
+            let float = |value: &Erased| match schema {
+                Some("f64@1") => value.downcast_ref::<f64>().copied(),
+                Some("f32@1") => value.downcast_ref::<f32>().copied().map(f64::from),
+                _ => None,
+            };
+            if float(&before)
+                .zip(float(&after))
+                .is_some_and(|(a, b)| tolerance.matches(a, b))
+            {
+                return Ok(Some(ValueComparison::WithinTolerance(raw())));
+            }
+        }
+        Ok(Some(result))
+    }
+
     pub fn compare_module(&self, candidate: &Self, module: &ModuleId) -> Result<Report> {
         self.compare_with(candidate, Some(module), Alignment::Lineage)
     }
@@ -362,7 +452,7 @@ impl Snapshot {
         module: Option<&ModuleId>,
         alignment: Alignment,
     ) -> Result<Report> {
-        audit::compare(self, candidate, module, alignment, |id| {
+        audit::compare(self, candidate, module, alignment, |id, _| {
             let comparison = candidate.graph.nodes[id]
                 .schema
                 .as_deref()
@@ -389,7 +479,7 @@ impl Snapshot {
         module: Option<&ModuleId>,
         alignment: Alignment,
     ) -> Result<Report> {
-        audit::compare(self, candidate, module, alignment, |id| {
+        audit::compare(self, candidate, module, alignment, |id, _| {
             self.compare_encoded(candidate, id, compatible_comparison(graph, candidate, id))
         })
     }
@@ -557,12 +647,6 @@ impl Execution {
         self.archive_snapshot()
     }
 
-    /// Materialize the portable execution archive. See [`Self::evidence`] for
-    /// inspection without encoding.
-    pub fn snapshot(&self) -> &Snapshot {
-        self.archive()
-    }
-
     fn archive_snapshot(&self) -> &Arc<Snapshot> {
         self.archive.get_or_init(|| {
             let mut snapshot = (*self.observed).clone();
@@ -670,15 +754,32 @@ impl Execution {
     }
 
     pub fn get<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&T> {
+        downcast(self.retained_value(node)?)
+    }
+
+    /// Share a retained result independently of the execution without copying
+    /// its contents.
+    pub fn shared<T: Value>(&self, node: impl Into<Node<T>>) -> Result<Arc<T>> {
+        self.retained_value(node)?
+            .clone()
+            .downcast::<T>()
+            .map_err(|_| query("retained result type mismatch"))
+    }
+
+    fn retained_value<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&Erased> {
         let id = self.graph.node_id(node)?;
-        let value = self
-            .values
+        self.values
             .get(id)
             .ok_or_else(|| crate::Error::ResultUnavailable {
                 path: self.graph.description().nodes[id].path.clone(),
                 state: self.result_state(id),
-            })?;
-        downcast(value)
+            })
+    }
+
+    pub(super) fn set_saved_model(&mut self, model: super::SavedRun) {
+        Arc::get_mut(&mut self.observed)
+            .expect("record the saved model before sharing the execution")
+            .saved_model = Some(model);
     }
 
     /// Return the original domain error for a failed fallible node.
@@ -708,7 +809,7 @@ impl Execution {
     ) -> Result<Report> {
         let baseline = self.comparison_evidence();
         let next = candidate.comparison_evidence();
-        audit::compare(&baseline, &next, module, alignment, |id| {
+        audit::compare(&baseline, &next, module, alignment, |id, _| {
             let before_type = self.graph.compiled(id).type_id;
             let after_type = candidate.graph.compiled(id).type_id;
             if before_type == after_type
@@ -776,12 +877,6 @@ impl Prepared {
         let desc = graph.description();
         let targets = match request {
             RunRequest::All => graph.order().to_vec(),
-            RunRequest::Outputs => graph
-                .order()
-                .iter()
-                .filter(|id| desc.nodes[*id].output)
-                .cloned()
-                .collect(),
             RunRequest::Nodes(nodes) => {
                 if let Some(id) = nodes.iter().find(|id| !desc.nodes.contains_key(*id)) {
                     return Err(query(format!("unknown node {id}")));
@@ -831,6 +926,7 @@ impl Prepared {
                 started_at: SystemTime::now(),
                 duration: Duration::ZERO,
                 engine_version: env!("CARGO_PKG_VERSION").into(),
+                saved_model: None,
                 published: None,
                 settings: self.settings,
                 requested: self.targets.clone(),
@@ -869,9 +965,12 @@ impl Prepared {
         }
         run.snapshot.unavailable_producers = run.snapshot.external_producer_ids();
         match self.retention {
-            Retention::Targets => {
+            Retention::Targets | Retention::Selected(_) => {
                 let targets: BTreeSet<_> = self.targets.iter().collect();
-                run.values.retain(|id, _| targets.contains(id));
+                run.values.retain(|id, _| {
+                    targets.contains(id)
+                        || matches!(&self.retention, Retention::Selected(ids) if ids.contains(id))
+                });
             }
             Retention::All => {}
             Retention::Evidence => run.values.clear(),

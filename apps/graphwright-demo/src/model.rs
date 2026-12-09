@@ -1,15 +1,17 @@
 use crate::{
     directory::Directory,
-    domain::{Budget, CompanyId, DepartmentId, Headcount},
+    domain::{Budget, CompanyId, Department, DepartmentId, Headcount},
 };
 use graphwright::{KeyedList, module};
 use serde::{Deserialize, Serialize};
 
 module! {
     #[graph(definition = "workforce-group@1", module_schema_version = 2)]
-    pub Group(budget: Budget, config spec: GroupConfig) {
+    pub Group(budget: Budget, departments: Vec<Department>, config spec: GroupConfig) {
         pub param headcount: Headcount = spec.initial_headcount;
         pub param department: DepartmentId = DepartmentId::from("operations");
+        #[graph(label = "Directory record")]
+        pub try node resolved_department: Department = resolve_department(department, departments);
         #[graph(label = "Group allocation")]
         pub node allocation: u64 = allocate(headcount, budget);
     }
@@ -21,9 +23,9 @@ module! {
         #[graph(label = "Company code")]
         pub param code: CompanyId = spec.initial_code;
         #[graph(resource = Directory)]
-        pub try node departments: Vec<DepartmentId> = Directory::departments(code);
+        pub try node departments: Vec<Department> = Directory::departments(code);
         pub module groups = for entry in spec.groups {
-            entry.collection_key() => Group(budget, entry.into_value())
+            entry.collection_key() => Group(budget, departments, entry.into_value())
         };
     }
 }
@@ -36,6 +38,7 @@ module! {
         register Budget;
         register CompanyId;
         register DepartmentId;
+        register Department;
         #[graph(label = "Budget / employee")]
         pub param budget_per_employee @ "budget": Budget =
             Budget::new(1200).expect("valid workforce budget");
@@ -47,6 +50,24 @@ module! {
 
 fn allocate(headcount: &Headcount, budget: &Budget) -> u64 {
     u64::from(headcount.get()) * u64::from(budget.get())
+}
+
+#[allow(
+    clippy::ptr_arg,
+    reason = "graph dependencies use the exact declared type"
+)]
+fn resolve_department(
+    id: &DepartmentId,
+    departments: &Vec<Department>,
+) -> std::result::Result<Department, String> {
+    let mut matching = departments.iter().filter(|department| &department.id == id);
+    let department = matching
+        .next()
+        .ok_or_else(|| format!("Department {id} is unavailable."))?;
+    if matching.next().is_some() {
+        return Err(format!("Department {id} appears twice in the directory."));
+    }
+    Ok(department.clone())
 }
 
 #[derive(Clone, Serialize, Deserialize)]

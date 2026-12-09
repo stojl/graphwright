@@ -130,7 +130,7 @@ fn seeded_streams_are_stable_across_order_insertion_and_demand() -> Result<()> {
     let a_again = reordered.model().streams.get("A")?.draws;
     let b_again = reordered.model().streams.get("B")?.draws;
     let new = Engine::with_cache_capacity(0);
-    let reverse = new.evaluate_targets(&reordered, Targets::new().with(b_again).with(a_again))?;
+    let reverse = new.evaluate(&reordered, Targets::new().with(b_again).with(a_again))?;
     assert_eq!(reverse.get(a_again)?, a_first.get(a)?);
     assert_eq!(reverse.get(b_again)?, b_second.get(b)?);
     let changed = engine.edit(&reordered, |tx| tx.set(tx.model().seed, 1730))?;

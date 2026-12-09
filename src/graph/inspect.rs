@@ -69,6 +69,19 @@ impl Description {
             .is_some_and(|node| self.contains_module(module, &node.module))
     }
 
+    /// Immediate potential consumers in a saved or in-memory description.
+    pub fn consumers(&self, node: &NodeId) -> Result<BTreeSet<NodeId>> {
+        if !self.nodes.contains_key(node) {
+            return Err(query(format!("unknown node {node}")));
+        }
+        Ok(self
+            .nodes
+            .iter()
+            .filter(|(_, description)| description.dependencies.contains(node))
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
     /// Transitive downstream impact, excluding the starting node.
     pub fn impact(&self, node: &NodeId) -> Result<BTreeSet<NodeId>> {
         if !self.nodes.contains_key(node) {

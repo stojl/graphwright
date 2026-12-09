@@ -308,7 +308,7 @@ fn reuse_checks_structure_order_constants_operations_resources_and_conditional_a
             .with(reordered.model().pair),
         &verifier.finish(),
     )?;
-    let clean = Engine::with_cache_capacity(0).evaluate_targets(
+    let clean = Engine::with_cache_capacity(0).evaluate(
         &reordered,
         Targets::new()
             .with(reordered.model().ordered)

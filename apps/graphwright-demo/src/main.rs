@@ -7,7 +7,7 @@ mod model;
 mod tests;
 
 use directory::{Directory, DirectoryMode};
-use domain::{Budget, DepartmentId, Headcount};
+use domain::{Budget, Department, Headcount};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use graphwright::{ModuleCollection, ModuleEntry, ModuleId, Node, Result};
 use graphwright_egui::{ConfigCollection, EntryActions, Host, ModelUi};
@@ -240,11 +240,16 @@ fn group_editor(
     gw: &mut ModelUi<Plan>,
     group: &Group,
     actions: EntryActions<'_, Plan>,
-    departments: Node<Vec<DepartmentId>>,
+    departments: Node<Vec<Department>>,
 ) {
     let input = gw.edit_param(group.headcount);
     actions.reorder_on_focus(gw, input.as_ref());
-    gw.param_editor(group.department).select_from(departments);
+    gw.param_editor(group.department).select_from(
+        departments,
+        |department| department.id.clone(),
+        |department| department.name.clone(),
+    );
+    gw.show_result(group.resolved_department);
     gw.result_widget(group.allocation)
         .with_last_known()
         .show_formatted(|value| format!("${value}"));

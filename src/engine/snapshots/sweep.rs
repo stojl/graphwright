@@ -54,7 +54,7 @@ impl Engine {
                         let evaluation =
                             self.edit(base, |tx| change(tx, case)).and_then(|scenario| {
                                 let execution =
-                                    self.evaluate_targets(&scenario, targets(scenario.model()))?;
+                                    self.evaluate(&scenario, targets(scenario.model()))?;
                                 Ok(SweepEvaluation {
                                     scenario,
                                     execution,

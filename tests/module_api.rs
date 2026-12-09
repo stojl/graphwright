@@ -496,7 +496,7 @@ fn result_is_a_value_without_try() -> Result<()> {
     let (graph, model) = Graph::build(ResultAsValue::build)?;
     let execution = run_all(&graph, &ParamState::with_defaults(&graph)?)?;
     assert_eq!(execution.get(model.result)?, &Err("domain value".into()));
-    assert!(!execution.snapshot().has_failures());
+    assert!(!execution.archive().has_failures());
     Ok(())
 }
 

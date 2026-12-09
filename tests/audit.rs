@@ -163,27 +163,27 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
         report.first_divergences(),
         &[graph.node_id(model.amount)?.clone()].into()
     );
-    let saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(baseline.snapshot())?)?;
-    assert_eq!(saved, *baseline.snapshot());
+    let saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(baseline.archive())?)?;
+    assert_eq!(saved, *baseline.archive());
     assert_eq!(
         saved.records[graph.node_id(model.null)?].value,
         Some(serde_json::Value::Null)
     );
     assert_eq!(
         saved
-            .compare_using(candidate.snapshot(), &graph, None)?
+            .compare_using(candidate.archive(), &graph, None)?
             .nodes[id]
             .status,
         Status::WithinTolerance
     );
     assert_eq!(
-        saved.compare(candidate.snapshot())?.nodes[id].status,
+        saved.compare(candidate.archive())?.nodes[id].status,
         Status::Unavailable
     );
     let mut historical = saved.clone();
     historical.format_version = 1;
     historical.check_format()?;
-    assert!(historical.compare(candidate.snapshot()).is_err());
+    assert!(historical.compare(candidate.archive()).is_err());
 
     let (serde_only, serde_only_model) = Graph::build(|g| {
         g.register::<Measurement>("measurement@1")?;
@@ -194,14 +194,14 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
     assert_eq!(run.compare(&run)?.nodes[id].status, Status::Unavailable);
     assert_eq!(
         saved
-            .compare_using(candidate.snapshot(), &serde_only, None)?
+            .compare_using(candidate.archive(), &serde_only, None)?
             .nodes[id]
             .status,
         Status::Unavailable
     );
 
     assert_eq!(
-        saved.compare(candidate.snapshot())?.nodes[graph.node_id(model.nan)?].status,
+        saved.compare(candidate.archive())?.nodes[graph.node_id(model.nan)?].status,
         Status::Equal
     );
 
@@ -297,12 +297,12 @@ fn nested_hierarchy_is_used_for_inspection_impact_and_cli() -> Result<()> {
         Temp(std::env::temp_dir().join(format!("graphwright-test-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir(&directory.0)?;
     let saved = directory.0.join("baseline.json");
-    write_json(run.snapshot(), std::fs::File::create(&saved)?)?;
+    write_json(run.archive(), std::fs::File::create(&saved)?)?;
     let mut edited = scenario;
     edited.set(north.groups.get("active")?.param, 30)?;
     let candidate = directory.0.join("candidate.json");
     write_json(
-        run_all(&graph, &edited)?.snapshot(),
+        run_all(&graph, &edited)?.archive(),
         std::fs::File::create(&candidate)?,
     )?;
     let saved = saved.to_str().unwrap();
@@ -410,8 +410,8 @@ fn saved_scenarios_and_private_intermediates_align_across_model_releases() -> Re
     let candidate = run_all(&new, &migrated)?;
     assert_eq!(*baseline.get(original.total)?, 20);
     assert_eq!(*candidate.get(updated.total)?, 30);
-    let saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(baseline.snapshot())?)?;
-    let differences = saved.compare(candidate.snapshot())?;
+    let saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(baseline.archive())?)?;
+    let differences = saved.compare(candidate.archive())?;
     let intermediate = new.description().find("adjusted").unwrap();
     assert_eq!(
         differences.first_divergences(),

@@ -298,8 +298,8 @@ fn assert_observation(
             sparse.then_some("small-sample")
         );
     }
-    for (id, cached) in &hot.snapshot().records {
-        let clean = &cold.snapshot().records[id];
+    for (id, cached) in &hot.archive().records {
+        let clean = &cold.archive().records[id];
         let outcome = if cached.outcome == Outcome::Reused {
             Outcome::Evaluated
         } else {
@@ -647,7 +647,7 @@ fn incremental_matches_clean_and_direct_evaluation_across_generated_dags() -> Re
             }
             let warm = engine.run_all(&scenario)?;
             let fresh = clean.run_all(&scenario)?;
-            assert_eq!(fresh.snapshot().count(Outcome::Reused), 0);
+            assert_eq!(fresh.archive().count(Outcome::Reused), 0);
             let graph = scenario.graph();
             let nodes = &scenario.model().nodes;
             for (index, expected) in expected_dag(&shape, source).into_iter().enumerate() {

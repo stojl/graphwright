@@ -245,6 +245,19 @@ impl<M: ModelDefinition> Scenario<M> {
 }
 
 impl ScenarioArtifact {
+    /// Content identity of this saved model, including its lineage, state,
+    /// topology and schema. Read/write round trips preserve the identity.
+    pub fn revision(&self) -> Result<String> {
+        // JSON object ordering inside application codecs is not significant.
+        // Serializing through Value also gives a canonical order for fields
+        // supplied by the artifact format.
+        let mut canonical = serde_json::to_value(self)?;
+        canonical.sort_all_objects();
+        Ok(blake3::hash(&serde_json::to_vec(&canonical)?)
+            .to_hex()
+            .to_string())
+    }
+
     /// Import the retired model-save format for restoration or an explicit
     /// schema upgrade. The import extracts parameters and persistent IDs.
     pub fn import_v1(reader: impl Read) -> Result<Self> {

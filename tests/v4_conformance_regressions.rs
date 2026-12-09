@@ -5,8 +5,7 @@ use graphwright::audit::Status;
 use graphwright::engine::{ExecutionSettings, MigrationRegistry, Outcome};
 use graphwright::graph::{Module, NodeOptions, ParamOptions};
 use graphwright::{
-    Engine, Error, Graph, GraphBuilder, LiveHistory, ModelDefinition, Node, Param, Result, Targets,
-    module,
+    Engine, Error, Graph, GraphBuilder, LiveHistory, ModelDefinition, Node, Param, Result, module,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -321,8 +320,8 @@ fn evidence_only_comparison_identifies_a_changed_param_version() -> Result<()> {
     let old = engine.create::<VersionedParam>(1)?;
     let new = engine.edit(&old, |tx| tx.set(tx.model().value, 23))?;
     let id = old.graph().node_id(old.model().value)?;
-    let before = engine.run_all(&old)?.snapshot().evidence_only();
-    let after = engine.run_all(&new)?.snapshot().evidence_only();
+    let before = engine.run_all(&old)?.archive().evidence_only();
+    let after = engine.run_all(&new)?.archive().evidence_only();
     let difference = &before.compare(&after)?.nodes[id];
     assert_eq!(difference.status, Status::Unavailable);
     assert!(difference.param_changed);
@@ -332,13 +331,13 @@ fn evidence_only_comparison_identifies_a_changed_param_version() -> Result<()> {
     assert_eq!(report.nodes[id].status, Status::Equal);
     assert_eq!(report.nodes[id].param_occurrence_changed, Some(true));
     let missing = engine.edit(&old, |tx| tx.clear(tx.model().value))?;
-    let missing = engine.run_all(&missing)?.snapshot().evidence_only();
+    let missing = engine.run_all(&missing)?.archive().evidence_only();
     assert_eq!(
         before.compare(&missing)?.nodes[id].param_occurrence_changed,
         Some(true)
     );
     let unrelated = engine.create::<VersionedParam>(1)?;
-    let unrelated = engine.run_all(&unrelated)?.snapshot().evidence_only();
+    let unrelated = engine.run_all(&unrelated)?.archive().evidence_only();
     assert!(before.compare(&unrelated).is_err());
     let aligned =
         before.compare_with(&unrelated, None, graphwright::audit::Alignment::StableKeys)?;
@@ -383,7 +382,12 @@ fn cache_reuse_is_measured_across_branch_context_and_retention_boundaries() -> R
         context: [("precision".to_owned(), serde_json::json!(precision))].into(),
     };
     let evaluate = |scenario, precision| {
-        engine.evaluate_with_settings(scenario, Targets::new().with(output), settings(precision))
+        engine.evaluate_with(
+            scenario,
+            output,
+            settings(precision),
+            graphwright::engine::Retention::Targets,
+        )
     };
     let old = evaluate(&base, 1)?;
     assert_eq!(*old.get(output)?, 12);
@@ -398,7 +402,7 @@ fn cache_reuse_is_measured_across_branch_context_and_retention_boundaries() -> R
             .as_ref()
             .unwrap()
             .execution,
-        old.snapshot().id
+        old.archive().id
     );
     assert_eq!(*evaluate(&independent, 2)?.get(output)?, 12);
     assert_eq!(CALLS.load(Ordering::Relaxed), 2);

@@ -407,7 +407,7 @@ impl<M: ModelDefinition> Transaction<M> {
 
 /// A heterogeneous request of revision-checked typed handles.
 #[derive(Clone, Default)]
-pub struct Targets(pub(crate) Vec<Target>);
+pub struct Targets(Vec<Target>);
 
 impl Targets {
     pub fn new() -> Self {
@@ -419,7 +419,7 @@ impl Targets {
         self
     }
 
-    fn resolve(self, graph: &Graph) -> Result<Vec<NodeId>> {
+    pub(super) fn resolve(self, graph: &Graph) -> Result<Vec<NodeId>> {
         let mut seen = BTreeSet::new();
         let mut ids = Vec::new();
         for target in self.0 {
@@ -431,6 +431,44 @@ impl Targets {
         Ok(ids)
     }
 }
+
+impl<T: Value> From<Node<T>> for Targets {
+    fn from(node: Node<T>) -> Self {
+        Self::new().with(node)
+    }
+}
+
+impl<T: Value> From<Param<T>> for Targets {
+    fn from(param: Param<T>) -> Self {
+        Self::from(param.node())
+    }
+}
+
+impl<T: Value> From<&crate::graph::Projection<T>> for Targets {
+    fn from(projection: &crate::graph::Projection<T>) -> Self {
+        Self(projection.iter().map(|(_, node)| node.target()).collect())
+    }
+}
+
+macro_rules! target_tuples {
+    ($(($($handle:ident : $index:tt),+)),+ $(,)?) => {$(
+        impl<$($handle: Into<Targets>),+> From<($($handle,)+)> for Targets {
+            fn from(selection: ($($handle,)+)) -> Self {
+                let mut targets = Self::new();
+                $(targets.0.extend(selection.$index.into().0);)+
+                targets
+            }
+        }
+    )+};
+}
+
+target_tuples!(
+    (A:0, B:1),
+    (A:0, B:1, C:2),
+    (A:0, B:1, C:2, D:3),
+    (A:0, B:1, C:2, D:3, E:4),
+    (A:0, B:1, C:2, D:3, E:4, F:5)
+);
 
 /// Optional optimistic publication of a typed scenario.
 pub struct Session<M: ModelDefinition> {
@@ -743,39 +781,30 @@ impl Engine {
         })
     }
 
-    pub fn evaluate<M: ModelDefinition, T: Value>(
+    /// Evaluate a handle, tuple of handles, or a programmatically built
+    /// selection in one coherent execution. Domain failures are recorded in
+    /// the execution and leave successful independent targets available.
+    pub fn evaluate<M: ModelDefinition>(
         &self,
         scenario: &Scenario<M>,
-        target: impl Into<Node<T>>,
+        targets: impl Into<Targets>,
     ) -> Result<Execution> {
-        self.evaluate_targets(scenario, Targets::new().with(target))
-    }
-
-    pub fn evaluate_targets<M: ModelDefinition>(
-        &self,
-        scenario: &Scenario<M>,
-        targets: Targets,
-    ) -> Result<Execution> {
-        self.evaluate_with_settings(scenario, targets, ExecutionSettings::default())
-    }
-
-    pub fn evaluate_with_settings<M: ModelDefinition>(
-        &self,
-        scenario: &Scenario<M>,
-        targets: Targets,
-        settings: ExecutionSettings,
-    ) -> Result<Execution> {
-        self.evaluate_with(scenario, targets, settings, Retention::Targets)
+        self.evaluate_with(
+            scenario,
+            targets,
+            ExecutionSettings::default(),
+            Retention::Targets,
+        )
     }
 
     pub fn evaluate_with<M: ModelDefinition>(
         &self,
         scenario: &Scenario<M>,
-        targets: Targets,
+        targets: impl Into<Targets>,
         settings: ExecutionSettings,
         retention: Retention,
     ) -> Result<Execution> {
-        let ids = targets.resolve(scenario.graph())?;
+        let ids = targets.into().resolve(scenario.graph())?;
         self.execute(scenario, RunRequest::Nodes(ids), settings, retention)
     }
 
@@ -870,7 +899,7 @@ impl Engine {
         Ok(())
     }
 
-    fn execute<M: ModelDefinition>(
+    pub(super) fn execute<M: ModelDefinition>(
         &self,
         scenario: &Scenario<M>,
         request: RunRequest,
@@ -894,6 +923,13 @@ impl Engine {
         retention: Retention,
         cache: Option<Arc<Cache>>,
     ) -> Result<Prepared> {
+        if let Retention::Selected(ids) = &retention
+            && let Some(id) = ids
+                .iter()
+                .find(|id| !scenario.graph.description().nodes.contains_key(*id))
+        {
+            return Err(crate::query(format!("unknown retention node {id}")));
+        }
         let mut prepared = Prepared::new(
             scenario.graph.clone(),
             scenario.params.clone(),

@@ -2,6 +2,7 @@
 
 mod context;
 mod execution;
+pub(crate) mod history;
 mod memory;
 mod reconcile;
 mod reuse;
@@ -16,6 +17,7 @@ pub use execution::{
     DependencyRevision, Execution, ExecutionSettings, NodeRecord, Observation, Outcome, Provenance,
     ResultState, Retention, RunRequest, Snapshot,
 };
+pub use history::{Rerun, RerunOptions, RunMode, SavedRun};
 pub use memory::{EngineMemoryUsage, MemoryUsage};
 pub(crate) use reconcile::Retired;
 pub use reconcile::{IdChanges, Migration, StructureChange};

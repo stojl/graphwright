@@ -166,7 +166,7 @@ fn overlapping_large_values() -> GraphResult<()> {
         assert_eq!(value[0], offset as f64);
         assert_eq!(value, b.get(*node)?);
     }
-    let warm = engine.evaluate_targets(&scenario, targets)?;
+    let warm = engine.evaluate(&scenario, targets)?;
     assert_eq!(warm.evidence().count(Outcome::Reused), SERIES_COUNT);
     assert_eq!(INVOCATIONS.load(Ordering::Relaxed), cold_invocations);
     assert_eq!(engine.cached_entry_count()?, SERIES_COUNT);

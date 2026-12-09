@@ -154,7 +154,7 @@ impl FromStr for CompanyId {
 }
 
 /// A saved choice can remain valid even if the directory no longer lists it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, PersistedValue)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, PersistedValue)]
 #[serde(transparent)]
 #[graph(schema = "workforce-department-id@1")]
 pub struct DepartmentId(String);
@@ -168,5 +168,18 @@ impl From<&str> for DepartmentId {
 impl Display for DepartmentId {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(out)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PersistedValue)]
+#[graph(schema = "workforce-department@1")]
+pub struct Department {
+    pub id: DepartmentId,
+    pub name: String,
+}
+
+impl Display for Department {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(&self.name)
     }
 }

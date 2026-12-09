@@ -107,7 +107,7 @@ fn legacy_rule_metadata_can_be_read_as_graph_and_execution_evidence() -> Result<
     assert!(output["topology"].get("validation_rules").is_none());
 
     let run = engine.run_all(&scenario)?;
-    let current = serde_json::to_value(run.snapshot())?;
+    let current = serde_json::to_value(run.archive())?;
     assert!(current.get("pending_validations").is_none());
     let mut legacy = current.clone();
     legacy["pending_validations"] = serde_json::json!(["bounds"]);
@@ -317,12 +317,12 @@ fn frontiers_follow_each_dag_even_when_their_union_is_cyclic() -> Result<()> {
         .evaluate(&old, old.model().left)?
         .compare(&engine.evaluate(&new, new.model().left)?)?;
     assert!(target_only.candidate_evidence_gaps.contains(right));
-    let mut legacy = old_run.snapshot().clone();
+    let mut legacy = old_run.archive().clone();
     legacy.lineage = None;
     assert!(legacy.compare(&legacy).is_err());
     legacy.compare_with(&legacy, None, Alignment::StableKeys)?;
     let unrelated = engine.create::<ReadinessModel>(())?;
-    let mut unrelated = engine.run_all(&unrelated)?.snapshot().clone();
+    let mut unrelated = engine.run_all(&unrelated)?.archive().clone();
     unrelated.lineage = None;
     assert!(
         legacy
@@ -389,7 +389,7 @@ fn failed_error_and_source_codecs_remain_explicit_evidence() -> Result<()> {
         Some("codec refused")
     );
     assert!(matches!(
-        run.snapshot().records[source].source_history[0].kind,
+        run.archive().records[source].source_history[0].kind,
         SourceKind::Constant(_)
     ));
     Ok(())
@@ -417,15 +417,15 @@ fn source_origins_and_external_producer_placeholders_survive_serialization() -> 
     assert_eq!(inherited.record(output)?.outcome, Outcome::Reused);
     assert_eq!(warm.record(output)?.outcome, Outcome::Reused);
     let evidence: graphwright::engine::Snapshot =
-        serde_json::from_slice(&serde_json::to_vec(&warm.snapshot().evidence_only())?)?;
+        serde_json::from_slice(&serde_json::to_vec(&warm.archive().evidence_only())?)?;
     assert_eq!(
         evidence.unavailable_producers,
-        BTreeSet::from([first.snapshot().id])
+        BTreeSet::from([first.archive().id])
     );
     let source = committed.graph().node_id(committed.model().source)?;
     assert_eq!(
         evidence.records[source].source_history[0].scenario,
-        Some(first.snapshot().scenario)
+        Some(first.archive().scenario)
     );
     assert_eq!(
         evidence.records[source].source_history[0].kind,
@@ -435,7 +435,7 @@ fn source_origins_and_external_producer_placeholders_survive_serialization() -> 
     let restored_run = engine.run_all(&restored)?;
     let history = &restored_run.record(restored.model().source)?.source_history;
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0].scenario, Some(restored_run.snapshot().scenario));
+    assert_eq!(history[0].scenario, Some(restored_run.archive().scenario));
     assert_eq!(history[0].kind, SourceKind::Restore);
     assert_ne!(
         history[0].value_revision,

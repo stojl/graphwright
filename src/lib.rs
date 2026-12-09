@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![doc = include_str!("../docs/testing.md")]
 extern crate self as graphwright;
 
 pub mod audit;

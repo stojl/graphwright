@@ -1,7 +1,7 @@
 use super::*;
 use crate::domain::{CompanyId, DepartmentId};
 use graphwright::{
-    Engine, ModelDefinition, Result, Scenario, Targets,
+    Engine, ModelDefinition, Result, Scenario,
     persistence::{ParamRecordState, ScenarioArtifact, read_json, write_json_atomic},
 };
 use graphwright_egui::session::Session;
@@ -213,16 +213,24 @@ fn assert_saved_plan(
         );
     }
     directory.set_mode(DirectoryMode::Updated);
-    let execution = engine.evaluate_targets(
+    let execution = engine.evaluate(
         restored,
-        Targets::new()
-            .with(atlas.departments)
-            .with(field.allocation),
+        (
+            atlas.departments,
+            field.allocation,
+            service.resolved_department,
+        ),
     )?;
+    let selected = restored.get(service.department)?;
     assert!(
         !execution
             .get(atlas.departments)?
-            .contains(restored.get(service.department)?)
+            .iter()
+            .any(|entry| &entry.id == selected)
+    );
+    assert_eq!(
+        execution.outcome(service.resolved_department)?,
+        graphwright::engine::ResultState::Failed
     );
     assert_eq!(
         restored.get(service.department)?,
@@ -474,21 +482,21 @@ fn group_tabs_render_one_editor_and_follow_the_selected_key() -> Result<()> {
         graphwright_egui::session::Status::Missing
     ));
 
-    edit_groups(|groups| groups.rename("office", "Operations"))?;
+    edit_groups(|groups| groups.rename("office", "Planning"))?;
     let renamed = render(vec![]);
-    assert_eq!(labels(&renamed, "Operations").len(), 2);
+    assert_eq!(labels(&renamed, "Planning").len(), 2);
     assert!(labels(&renamed, "Office team").is_empty());
 
     edit_groups(|groups| groups.move_by("office", -1))?;
     let reordered = render(vec![]);
-    let operations = labels(&reordered, "Operations");
-    assert_eq!(operations.len(), 2);
-    assert!(operations[0].x < labels(&reordered, "Field team")[0].x);
+    let planning = labels(&reordered, "Planning");
+    assert_eq!(planning.len(), 2);
+    assert!(planning[0].x < labels(&reordered, "Field team")[0].x);
 
     edit_groups(|groups| groups.remove("office").map(drop))?;
     let fallback = render(vec![]);
     assert_eq!(labels(&fallback, "Field team").len(), 2);
-    assert!(labels(&fallback, "Operations").is_empty());
+    assert!(labels(&fallback, "Planning").is_empty());
     edit_groups(|groups| groups.remove("field").map(drop))?;
     let empty = render(vec![]);
     assert_eq!(labels(&empty, "No groups").len(), 1);

@@ -109,7 +109,6 @@ module! {
             )]
             pub param solar_yield: AnnualYield = AnnualYield(Finite::try_from(1350.0).expect("finite default"));
 
-            #[graph(output = true)]
             pub try node annual_generation: AnnualGeneration = annual_generation(system_size, solar_yield);
         }
 
@@ -132,16 +131,12 @@ module! {
             )]
             pub param installation_cost: InstallationPrice = InstallationPrice(Finite::try_from(1250.0).expect("finite default"));
 
-            #[graph(output = false)]
             pub try node gross_savings: AnnualDollars = gross_savings(production.annual_generation, electricity_rate);
 
-            #[graph(output = true)]
             pub try node net_savings: AnnualDollars = net_savings(gross_savings, annual_upkeep);
 
-            #[graph(output = false)]
             pub try node upfront_cost: Dollars = upfront_cost(production.system_size, installation_cost);
 
-            #[graph(output = true)]
             pub try node simple_payback: Years = payback(upfront_cost, net_savings);
         }
     }
@@ -209,6 +204,12 @@ impl Lab {
         let report = baseline.compare(current)?;
         let baseline = baseline.archive();
         let current = current.archive();
+        let metrics = [
+            self.graph
+                .node_id(self.model.production.annual_generation)?,
+            self.graph.node_id(self.model.economics.net_savings)?,
+            self.graph.node_id(self.model.economics.simple_payback)?,
+        ];
         let nodes = self
             .graph
             .order()
@@ -221,7 +222,7 @@ impl Lab {
                     name: &node.name,
                     path: &node.path,
                     param: node.param.as_ref(),
-                    output: node.output,
+                    output: metrics.contains(&id),
                     dependencies: &node.dependencies,
                     impact: current.graph.impact(id)?,
                     baseline: baseline.records[id].value.as_ref(),

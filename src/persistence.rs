@@ -31,7 +31,24 @@ pub fn read_json<T: DeserializeOwned>(reader: impl Read) -> Result<T> {
 /// Write a JSON artifact through a sibling temporary file and atomically
 /// replace the destination after the file has been flushed.
 pub fn write_json_atomic(value: &impl Serialize, path: impl AsRef<Path>) -> Result<()> {
-    let path = path.as_ref();
+    publish_json(value, path.as_ref(), |temporary, path| {
+        std::fs::rename(temporary, path)
+    })
+}
+
+/// Atomically publish an immutable artifact. An existing destination is an
+/// error, including when another writer publishes the same name concurrently.
+pub fn write_json_new(value: &impl Serialize, path: impl AsRef<Path>) -> Result<()> {
+    publish_json(value, path.as_ref(), |temporary, path| {
+        std::fs::hard_link(temporary, path)
+    })
+}
+
+fn publish_json(
+    value: &impl Serialize,
+    path: &Path,
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     #[cfg(unix)]
     let directory = {
         let parent = path
@@ -48,7 +65,12 @@ pub fn write_json_atomic(value: &impl Serialize, path: impl AsRef<Path>) -> Resu
         write_json(value, &mut file)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temporary, path)?;
+        publish(&temporary, path)?;
+        if let Err(error) = std::fs::remove_file(&temporary)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
         #[cfg(unix)]
         directory.sync_all()?;
         Ok(())
