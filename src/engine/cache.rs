@@ -87,6 +87,8 @@ impl Hasher for StoredHash {
 /// How a computed value came about.
 pub(super) struct Origin {
     pub(super) provenance: Provenance,
+    /// The execution that first produced this version, if a cutoff kept it.
+    pub(super) unchanged_from: Option<Uuid>,
     pub(super) diagnostics: Vec<Diagnostic>,
 }
 
@@ -94,20 +96,75 @@ pub(super) struct Origin {
 pub(super) struct Cached {
     pub(super) value: Erased,
     pub(super) origin: Arc<Origin>,
+    /// Later results of this node are compared with this one.
+    pub(super) cutoff: bool,
+}
+
+impl Cached {
+    fn version(&self) -> Uuid {
+        self.origin.provenance.value_revision
+    }
 }
 
 pub(super) type Keyed<V> = HashMap<Arc<CacheKey>, V, BuildHasherDefault<StoredHash>>;
 pub(super) type Cache = Keyed<Cached>;
 
+/// Distinct earlier versions a cutoff compares a new result with.
+const CUTOFF_VERSIONS: usize = 8;
+
 /// The results of one model lineage.
 #[derive(Clone, Default)]
 pub(super) struct Partition {
     entries: Cache,
+    /// Recent versions of nodes with a cutoff, oldest first.
+    versions: HashMap<NodeId, VecDeque<Arc<CacheKey>>>,
 }
 
 impl Partition {
     pub(super) fn get(&self, key: &CacheKey) -> Option<(&Arc<CacheKey>, &Cached)> {
         self.entries.get_key_value(key)
+    }
+
+    /// Earlier results of the key's node whose version a new, equal result
+    /// could keep, newest first.
+    pub(super) fn earlier(&self, key: &CacheKey) -> Vec<Cached> {
+        self.versions
+            .get(&key.node)
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(|old| {
+                old.resource_context == key.resource_context
+                    && old.operation.output_type == key.operation.output_type
+                    && old.operation.output_schema == key.operation.output_schema
+            })
+            .map(|old| self.entries[old].clone())
+            .collect()
+    }
+
+    fn insert(&mut self, key: &Arc<CacheKey>, value: Cached) {
+        if value.cutoff {
+            let versions = self.versions.entry(key.node.clone()).or_default();
+            versions.retain(|old| self.entries[old].version() != value.version());
+            if versions.len() == CUTOFF_VERSIONS {
+                versions.pop_front();
+            }
+            versions.push_back(key.clone());
+        }
+        self.entries.insert(key.clone(), value);
+    }
+
+    fn remove(&mut self, key: &CacheKey) -> Option<Cached> {
+        let removed = self.entries.remove(key)?;
+        if removed.cutoff
+            && let Some(versions) = self.versions.get_mut(&key.node)
+        {
+            versions.retain(|old| **old != *key);
+            if versions.is_empty() {
+                self.versions.remove(&key.node);
+            }
+        }
+        Some(removed)
     }
 }
 
@@ -151,7 +208,7 @@ impl RuntimeCache {
             if partition.entries.contains_key(&key) {
                 discarded.push(value);
             } else {
-                partition.entries.insert(key.clone(), value);
+                partition.insert(&key, value);
                 self.insertion_order.push_back((lineage, key));
             }
         }
@@ -165,7 +222,7 @@ impl RuntimeCache {
                     .get_mut(&lineage)
                     .expect("cache partition exists"),
             );
-            discarded.extend(partition.entries.remove(&key));
+            discarded.extend(partition.remove(&key));
             if partition.entries.is_empty() {
                 self.partitions.remove(&lineage);
             }

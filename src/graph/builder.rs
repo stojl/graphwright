@@ -37,6 +37,7 @@ struct PendingNode {
     operation: Option<Computation>,
     configuration_signature: Option<String>,
     callable: Option<(TypeId, bool)>,
+    cutoff: Option<Interchangeable>,
 }
 
 enum Source {
@@ -684,6 +685,7 @@ impl GraphBuilder {
             operation: None,
             configuration_signature: None,
             callable: None,
+            cutoff: None,
         }))))
     }
 
@@ -714,6 +716,24 @@ impl GraphBuilder {
             return Err(build("operation binding ID must not be empty"));
         }
         self.operation_node(node.raw)?.metadata.binding = Some(binding.into());
+        Ok(())
+    }
+
+    /// Stop a change at this node when it recomputes to an equal value. The
+    /// result keeps the version of the earlier equal value, so consumers that
+    /// already observed that version are reused.
+    ///
+    /// Equal values must be interchangeable for every consumer. Beware that
+    /// `0.0 == -0.0`, and that a type may ignore some of its contents when
+    /// compared. The node itself still runs, and earlier values are only
+    /// compared while the engine's cache holds them.
+    pub fn cutoff<T: Value + PartialEq>(&mut self, node: Node<T>) -> Result<()> {
+        self.operation_node(node.raw)?.cutoff = Some(|a, b| {
+            downcast::<T>(a)
+                .ok()
+                .zip(downcast::<T>(b).ok())
+                .is_some_and(|(a, b)| a == b)
+        });
         Ok(())
     }
 
@@ -1021,6 +1041,7 @@ impl GraphBuilder {
                             operation: node.operation.clone(),
                             signature,
                             arguments: Vec::new(),
+                            cutoff: node.cutoff,
                         },
                     );
                 }

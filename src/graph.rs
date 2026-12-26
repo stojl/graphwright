@@ -791,6 +791,8 @@ pub struct ComputedValue {
 type Operation =
     dyn Fn(&[&Erased]) -> std::result::Result<ComputedValue, OperationFailure> + Send + Sync;
 type BranchSelector = dyn Fn(&Erased) -> Result<usize> + Send + Sync;
+/// Whether two values of one node are interchangeable for its consumers.
+pub(crate) type Interchangeable = fn(&Erased, &Erased) -> bool;
 
 #[derive(Clone)]
 pub(crate) enum Computation {
@@ -812,8 +814,8 @@ pub(crate) struct OperationSignature {
     module_contract: Vec<(String, u32)>,
     implementation: String,
     callable: CallableBinding,
-    output_type: TypeId,
-    output_schema: Option<String>,
+    pub(crate) output_type: TypeId,
+    pub(crate) output_schema: Option<String>,
     configuration: Option<String>,
     fallible: bool,
     conditional: bool,
@@ -877,6 +879,7 @@ pub(crate) struct CompiledNode {
     pub signature: Option<Arc<OperationSignature>>,
     /// Indices of the operation's arguments, including repeats.
     pub arguments: Vec<u32>,
+    pub cutoff: Option<Interchangeable>,
 }
 
 impl CompiledNode {

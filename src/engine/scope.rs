@@ -140,6 +140,16 @@ pub(super) enum WorkClaim<'a> {
 }
 
 impl ScopedRun<'_> {
+    /// Earlier results whose version a new, equal result could keep.
+    pub(super) fn earlier(&self, lineage: ModelLineageId, key: &CacheKey) -> Vec<Cached> {
+        let state = &self.scope.pool.0.state;
+        let state = state.lock().expect("evaluation pool lock poisoned");
+        let partition = state.cache.partition(lineage);
+        partition
+            .map(|cache| cache.earlier(key))
+            .unwrap_or_default()
+    }
+
     pub(super) fn claim(&self, lineage: ModelLineageId, key: &Arc<CacheKey>) -> WorkClaim<'_> {
         let pool = &self.scope.pool.0;
         let mut state = pool.state.lock().expect("evaluation pool lock poisoned");

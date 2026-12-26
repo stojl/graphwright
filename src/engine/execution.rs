@@ -114,6 +114,10 @@ pub struct NodeRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalidation_generation: Option<InvalidationGeneration>,
     pub provenance: Option<Provenance>,
+    /// Set when a cutoff kept the version of an earlier, equal value. Names the
+    /// execution that first produced that version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchanged_from: Option<Uuid>,
     pub duration: Duration,
     pub error: Option<String>,
     pub error_type: Option<String>,
@@ -213,6 +217,7 @@ impl Snapshot {
                             .iter()
                             .map(|observation| observation.producer),
                     )
+                    .chain(record.unchanged_from)
             })
             .chain(self.unavailable_producers.iter().copied())
             .filter(|id| *id != self.id)
@@ -566,6 +571,7 @@ impl Execution {
         match &visit.detail {
             Detail::Computed(origin) => {
                 record.provenance = Some(origin.provenance.clone());
+                record.unchanged_from = origin.unchanged_from;
                 record.diagnostics = origin.diagnostics.clone();
             }
             Detail::Param(history) => {
@@ -968,6 +974,7 @@ fn record(outcome: Outcome) -> NodeRecord {
         outcome,
         invalidation_generation: None,
         provenance: None,
+        unchanged_from: None,
         duration: Duration::ZERO,
         error: None,
         error_type: None,

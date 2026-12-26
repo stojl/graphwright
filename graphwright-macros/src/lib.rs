@@ -940,10 +940,12 @@ impl Generator {
                 ));
                 let options = options(item, &gw, implementation, output, false)?;
                 let annotations = annotations(item, &builder, slot, false)?;
+                let cutoff = cutoff(item, &builder, slot)?;
                 self.phases.declare.push(quote! {
                     let #slot = #builder.reserve::<#ty>(&#scope, #key, #name, #options)?;
                     #builder.__source_location(#slot, #source)?;
                     #annotations
+                    #cutoff
                 });
                 let define = if *fallible {
                     quote!(try_define)
@@ -1004,10 +1006,12 @@ impl Generator {
                 ));
                 let options = options(item, &gw, implementation, output, false)?;
                 let annotations = annotations(item, &builder, slot, false)?;
+                let cutoff = cutoff(item, &builder, slot)?;
                 self.phases.declare.push(quote! {
                     let #slot = #builder.reserve::<#ty>(&#scope, #key, #name, #options)?;
                     #builder.__source_location(#slot, #source)?;
                     #annotations
+                    #cutoff
                 });
                 self.phases.wire.push(quote! {
                     #builder.define_conditional(
@@ -1174,6 +1178,24 @@ fn annotations(item: &Item, builder: &Ident, target: &Ident, module: bool) -> Re
     })
 }
 
+/// Wire `#[graph(cutoff = true)]`.
+fn cutoff(item: &Item, builder: &Ident, target: &Ident) -> Result<Tokens> {
+    let Some((_, value)) = item.options.iter().find(|(option, _)| option == "cutoff") else {
+        return Ok(quote!());
+    };
+    match value {
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Bool(enabled),
+            ..
+        }) => Ok(if enabled.value {
+            quote!(#builder.cutoff(#target)?;)
+        } else {
+            quote!()
+        }),
+        _ => Err(Error::new_spanned(value, "expected `true` or `false`")),
+    }
+}
+
 fn options(
     item: &Item,
     gw: &Tokens,
@@ -1196,6 +1218,7 @@ fn options(
         }
         match ident.as_str() {
             "resource" if matches!(item.kind, Kind::Node { .. }) => {}
+            "cutoff" if matches!(item.kind, Kind::Node { .. } | Kind::Conditional { .. }) => {}
             "output" if param => {
                 return Err(Error::new(
                     field.span(),

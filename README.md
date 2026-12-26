@@ -97,6 +97,8 @@ Use an ordinary `node` or `try node` and inject a typed resource through `Execut
 
 The engine's bounded cache partitions entries by model lineage. Its key includes stable node identity, the operation signature and bindings, observed dependency versions, the conditional branch, execution settings, resource binding identity and the invalidation generation. Revisions can share compatible results when those keys still match. Independent standalone executions can duplicate work on a simultaneous miss. Interactive requests share compatible in-flight work within their active evaluation scope. [Cache and observation contract](docs/elegance-v3-alignment.md#cache-and-observations)
 
+Mark a node `#[graph(cutoff = true)]`, or call `GraphBuilder::cutoff`, to stop a change that recomputes to an equal value. The node still runs, but it keeps the version of the earlier value and its consumers are reused. The record's `unchanged_from` names the execution that first produced that version. This suits clamps, roundings, lookups and refreshed external data. It needs `PartialEq`, and equal values must be interchangeable for every consumer.
+
 ## Compose modules and test the model
 
 Use modules for namespaces, typed ports, reusable instances and ordered keyed collections. A stable key preserves a declaration's identity when its display name changes. Use `try node` for fallible operations and `match` for a lazy conditional dependency. [Module composition, structural changes and persistence](docs/advanced.md)

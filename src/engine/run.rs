@@ -346,14 +346,34 @@ impl<'a> Run<'a> {
                 return self.failed(index, branch, error, duration);
             }
         };
-        let version = occurrence();
+        let node = self.graph.node_at(index);
+        let earlier = node.cutoff.and_then(|equal| {
+            let candidates = match self.scoped {
+                Some(scoped) => scoped.earlier(self.params.lineage(), &key),
+                None => self
+                    .cache
+                    .map(|cache| cache.earlier(&key))
+                    .unwrap_or_default(),
+            };
+            candidates.into_iter().find(|old| equal(&old.value, &value))
+        });
+        let (value, version, unchanged_from) = match earlier {
+            Some(old) => {
+                let origin = &old.origin;
+                let first = origin.unchanged_from.unwrap_or(origin.provenance.execution);
+                (old.value, origin.provenance.value_revision, Some(first))
+            }
+            None => (value, occurrence(), None),
+        };
         let origin = Arc::new(Origin {
             provenance: self.provenance(index, branch, version),
+            unchanged_from,
             diagnostics,
         });
         let cached = Cached {
             value: value.clone(),
             origin: origin.clone(),
+            cutoff: node.cutoff.is_some(),
         };
         if let Some(evidence) = &mut self.evidence {
             evidence.push((index, (key.clone(), cached.clone())));
