@@ -2,6 +2,17 @@
 
 **Composable computational models in Rust.** Define computations once and reuse, inspect, test, restore and compare their results independently. Write domain functions in ordinary Rust and declare how their typed inputs connect with `module!` or `GraphBuilder`.
 
+## When to use it
+
+Graphwright suits models that people edit, save and revisit, such as forecasts, budgets, pricing or simulations with many related outputs. It fits when you want to:
+
+- change an assumption and recompute only what depends on it
+- branch a scenario and compare its results with another
+- see which inputs and which run produced a number
+- save a model, reopen it with newer code and compare it with a recorded baseline
+
+A spreadsheet is quicker for a small model that one person maintains by hand. Graphwright adds types, tests, version control and reusable modules. [Salsa](https://github.com/salsa-rs/salsa) is a better fit for compilers and language servers, where queries discover their dependencies as they run. Graphwright declares the graph up front, which gives every value a stable identity to inspect, save and compare. If you compute a result once and never revisit it, plain functions are enough.
+
 ## Define a model and read several outputs
 
 A parameter is a committed input. A node computes a typed value from declared dependencies. A module groups reusable structure. The engine evaluates a scenario, which holds immutable committed inputs and configuration, and returns an execution that owns its results and evidence.
@@ -89,13 +100,13 @@ cargo run --locked --example saved_models -- seed /tmp/ledger-corpus 10
 cargo run --locked --example saved_models -- check /tmp/ledger-corpus 4 0 0
 ```
 
-The checker bounds concurrent model loads and evaluations, writes immutable candidate runs, and emits deterministic JSON Lines ordered by model key. It reports each model revision, baseline run, target differences and migration diagnostics, then counts unchanged, changed, incomparable and failed models using `Report::verdict`. Pass absolute and relative tolerances after the worker count. Append target paths to override the baseline's default selection. The generated corpus includes a changed calculation, a missing baseline, a rejected migration and a failed external observation. [Reference measurements and API migration notes](docs/elegance-v3-alignment.md)
+The checker bounds concurrent model loads and evaluations, writes immutable candidate runs, and emits deterministic JSON Lines ordered by model key. It reports each model revision, baseline run, target differences and migration diagnostics, then counts unchanged, changed, incomparable and failed models using `Report::verdict`. Pass absolute and relative tolerances after the worker count. Append target paths to override the baseline's default selection. The generated corpus includes a changed calculation, a missing baseline, a rejected migration and a failed external observation. [Reference measurements and API migration notes](docs/reference.md)
 
 ## Inject external data and refresh it explicitly
 
 Use an ordinary `node` or `try node` and inject a typed resource through `ExecutionContext`. Declare model inputs to the operation as dependencies. Build a separate resource binding for each tenant or incompatible environment. A binding's backend and visibility semantics must stay fixed for its lifetime. Changes in live data become visible via a dependency change, an explicit `tx.invalidate(node)` or reevaluation after eviction. Keep irreversible external writes outside evaluation.
 
-The engine's bounded cache partitions entries by model lineage. Its key includes stable node identity, the operation signature and bindings, observed dependency versions, the conditional branch, execution settings, resource binding identity and the invalidation generation. Revisions can share compatible results when those keys still match. Independent standalone executions can duplicate work on a simultaneous miss. Interactive requests share compatible in-flight work within their active evaluation scope. [Cache and observation contract](docs/elegance-v3-alignment.md#cache-and-observations)
+The engine's bounded cache partitions entries by model lineage and evicts the least recently used results first. Results used by the evaluation that fills the cache are never evicted by it. Its key includes stable node identity, the operation signature and bindings, observed dependency versions, the conditional branch, execution settings, resource binding identity and the invalidation generation. Revisions can share compatible results when those keys still match. Independent standalone executions can duplicate work on a simultaneous miss. Interactive requests share compatible in-flight work within their active evaluation scope. [Cache and observation contract](docs/reference.md#cache-and-observations)
 
 Mark a node `#[graph(cutoff = true)]`, or call `GraphBuilder::cutoff`, to stop a change that recomputes to an equal value. The node still runs, but it keeps the version of the earlier value and its consumers are reused. The record's `unchanged_from` names the execution that first produced that version. This suits clamps, roundings, lookups and refreshed external data. It needs `PartialEq`, and equal values must be interchangeable for every consumer.
 

@@ -1,6 +1,6 @@
-# Graphwright v3 alignment
+# Graphwright reference
 
-[Design RFC](../graphwright-elegance-v3.md) · [Task guide](../README.md) · [Executable saved-model corpus](../examples/saved_models.rs)
+[Design RFC](archive/graphwright-elegance-v3.md) · [Task guide](../README.md) · [Executable saved-model corpus](../examples/saved_models.rs)
 
 ## API inventory
 
@@ -46,7 +46,7 @@ The minimal example and workforce app cover ordinary rendering, restoration and 
 | Restore | Reconstruct the saved topology and committed state with fresh runtime occurrences. Choose a migration if the current model uses a different schema. |
 | Historical retrieval or replay | Retrieve verified archived values. Exact replay also requires historical code and observations with a compatible application resource policy. |
 
-Cache entries live in a bounded FIFO store partitioned by lineage. A hit matches the node identity, compatible compiled operation, actual dependencies and their versions, settings, resource scope, explicit invalidation generation and conditional branch. Only a scoped worker pool coalesces in-flight requests. Standalone calls each capture available entries and may execute the same miss concurrently. Each completed execution holds one coherent value occurrence per demanded node. Domain errors are local to the failed operation and its dependents. Independent successes can be published and retained.
+Cache entries live in a bounded store partitioned by lineage. When it is full, the least recently used results are evicted first. Everything the evaluation storing new results used stays, so an evaluation of more nodes than the capacity can exceed it. A later, smaller evaluation that stores a result brings the cache back to size. A hit matches the node identity, compatible compiled operation, actual dependencies and their versions, settings, resource scope, explicit invalidation generation and conditional branch. Only a scoped worker pool coalesces in-flight requests. Standalone calls each capture available entries and may execute the same miss concurrently. Each completed execution holds one coherent value occurrence per demanded node. Domain errors are local to the failed operation and its dependents. Independent successes can be published and retained.
 
 A refresh affects new scenarios. Old executions and archived observations stay fixed. A resource binding identifies an application-supplied backend and visibility scope. Use separate contexts for different tenants. A live repository can change between calls, including within one evaluation. The application supplies any wider snapshot isolation and handles external writes outside repeatable evaluation.
 

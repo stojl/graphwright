@@ -1,6 +1,6 @@
 # Graphwright v4 alignment
 
-This document tracks the implementation against the revised [v4 design](../graphwright-api-design-v4.md).
+This document tracks the implementation against the revised [v4 design](graphwright-api-design-v4.md).
 
 ## Implementation
 
