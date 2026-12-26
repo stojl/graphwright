@@ -13,6 +13,7 @@ members = [
     "crates/graphwright-session",
     "crates/graphwright-egui",
     "apps/graphwright-demo",
+    "apps/graphwright-studio",
 ]
 resolver = "3"
 
