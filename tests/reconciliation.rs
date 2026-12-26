@@ -6,6 +6,7 @@ use graphwright::{
     module,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 fn demand(people: &f64, rate: &f64) -> f64 {
     people * rate
@@ -454,5 +455,83 @@ fn param_annotations_change_inspection_without_changing_model_contracts() -> Res
     let restored = engine.restore::<Captioned>(&saved)?;
     assert_eq!(restored.get(restored.model().amount)?, &6);
 
+    Ok(())
+}
+
+/// `outer.inner.value` and `other.value`, both reading `source` through ports.
+struct Nested;
+
+#[derive(Clone)]
+struct NestedConfig {
+    outer_version: u32,
+    through_alias: bool,
+}
+
+impl ModelDefinition for Nested {
+    type Config = NestedConfig;
+
+    fn build(builder: &mut GraphBuilder, config: NestedConfig) -> Result<Self> {
+        let root = builder.root("nested", "Nested", "nested")?;
+        let source = builder.param(&root, "source", "source", Some(1_i64), Default::default())?;
+        let alias = builder.alias::<i64>(&root, "alias", "alias", true)?;
+        builder.bind(alias, source)?;
+        let outer = builder.module(&root, "outer", "outer", "outer")?;
+        builder.module_schema_version(&outer, config.outer_version)?;
+        let inner = builder.module(&outer, "inner", "inner", "leaf")?;
+        let other = builder.module(&root, "other", "other", "leaf")?;
+        let outer_port = builder.incoming::<i64>(&outer, "port")?;
+        if config.through_alias {
+            builder.bind(outer_port, alias)?;
+        } else {
+            builder.bind(outer_port, source)?;
+        }
+        for (module, target) in [(&inner, outer_port), (&other, source.node())] {
+            let port = builder.incoming::<i64>(module, "port")?;
+            builder.bind(port, target)?;
+            let options = NodeOptions::new("value@1");
+            builder.compute(module, "value", options, (port,), |value: &i64| *value)?;
+        }
+        Ok(Self)
+    }
+}
+
+#[test]
+fn ancestor_schemas_and_outer_port_bindings_reach_nested_nodes() -> Result<()> {
+    let engine = Engine::new();
+    let base = engine.create::<Nested>(NestedConfig {
+        outer_version: 1,
+        through_alias: false,
+    })?;
+    let id = |path| base.graph().description().find(path).unwrap().clone();
+    let nested = BTreeSet::from([id("outer.inner.value")]);
+
+    let upgraded = engine.reconfigure(
+        &base,
+        |config| {
+            config.outer_version = 2;
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    let change = upgraded.structure_change().unwrap();
+    assert_eq!(change.schema_changed, nested);
+    assert!(change.rewired.is_empty());
+    // Refreshing a handle checks each node on its own and must agree.
+    for node in &change.nodes.retained {
+        let refreshed = upgraded.refresh(&base, base.graph().rebind::<i64>(node)?);
+        assert_eq!(refreshed.is_err(), change.schema_changed.contains(node));
+    }
+
+    let rebound = engine.reconfigure(
+        &base,
+        |config| {
+            config.through_alias = true;
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    let change = rebound.structure_change().unwrap();
+    assert_eq!(change.rewired, nested);
+    assert!(change.schema_changed.is_empty());
     Ok(())
 }

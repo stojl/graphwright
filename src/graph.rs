@@ -133,6 +133,8 @@ impl<T> From<Param<T>> for Node<T> {
 #[derive(Clone, Debug)]
 pub struct Module {
     owner: GraphRevisionId,
+    /// Position in declaration order.
+    index: usize,
     id: ModuleId,
     root: bool,
     path: String,
@@ -463,6 +465,17 @@ pub struct NodeDescription {
     pub conditional: bool,
 }
 
+impl NodeDescription {
+    /// Both describe the same kind of value in the same module.
+    pub(crate) fn matches_value(&self, old: &Self) -> bool {
+        self.module == old.module
+            && self.schema == old.schema
+            && (self.schema.is_some() || self.rust_type == old.rust_type)
+            && self.param.is_some() == old.param.is_some()
+            && self.constant == old.constant
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Entry {
     Module(ModuleId),
@@ -536,6 +549,14 @@ pub struct PortDescription {
     pub public: bool,
 }
 
+impl PortDescription {
+    pub(crate) fn same_binding(&self, other: &Self) -> bool {
+        self.binding == other.binding
+            && self.schema == other.schema
+            && self.rust_type == other.rust_type
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Description {
     pub revision: GraphRevision,
@@ -581,12 +602,7 @@ impl Description {
         let Some((old, new)) = previous.nodes.get(id).zip(self.nodes.get(id)) else {
             return false;
         };
-        if old.module != new.module
-            || old.schema != new.schema
-            || (old.schema.is_none() && old.rust_type != new.rust_type)
-            || old.param.is_some() != new.param.is_some()
-            || old.constant != new.constant
-        {
+        if !new.matches_value(old) {
             return false;
         }
         self.owner_ancestry_matches(&new.module, |id, new| {
@@ -667,10 +683,15 @@ impl Description {
             })
             .collect();
         let context = self.resource_context.take();
-        let encoded = serde_json::to_vec(&Fingerprint {
-            graph: self,
-            validations: serde_json::Map::new(),
-        });
+        // Hash in chunks instead of holding the whole encoded graph.
+        let mut encoded = std::io::BufWriter::with_capacity(1 << 16, blake3::Hasher::new());
+        let written = serde_json::to_writer(
+            &mut encoded,
+            &Fingerprint {
+                graph: self,
+                validations: serde_json::Map::new(),
+            },
+        );
         self.resource_context = context;
         self.revision.0 = revision;
         for (module, (label, description)) in self.modules.values_mut().zip(module_annotations) {
@@ -690,9 +711,12 @@ impl Description {
             param.label = label;
             param.description = description;
         }
-        Ok(GraphRevision(
-            blake3::hash(&encoded?).to_hex().as_str().into(),
-        ))
+        written?;
+        let hash = encoded
+            .into_inner()
+            .map_err(|error| error.into_error())?
+            .finalize();
+        Ok(GraphRevision(hash.to_hex().as_str().into()))
     }
 
     pub fn find(&self, path: &str) -> Option<&NodeId> {
@@ -809,9 +833,8 @@ enum CallableBinding {
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct OperationSignature {
-    build: String,
-    build_identity: Option<String>,
-    module_contract: Vec<(String, u32)>,
+    origin: Arc<BuildOrigin>,
+    module_contract: ModuleContract,
     implementation: String,
     callable: CallableBinding,
     pub(crate) output_type: TypeId,
@@ -822,41 +845,28 @@ pub(crate) struct OperationSignature {
     arguments: Vec<Argument>,
 }
 
-impl OperationSignature {
-    fn new(
-        build: &str,
-        build_identity: Option<&str>,
-        modules: &BTreeMap<ModuleId, ModuleDescription>,
-        node: &NodeDescription,
-        callable: CallableBinding,
-        output_type: TypeId,
-        configuration: Option<String>,
-    ) -> Self {
-        let mut current = Some(&node.module);
-        let mut module_contract = Vec::new();
-        while let Some(id) = current {
-            let module = &modules[id];
-            module_contract.push((module.definition.clone(), module.schema_version));
-            current = module.parent.as_ref();
-        }
-        Self {
-            build: build.into(),
-            build_identity: build_identity.map(str::to_owned),
-            module_contract,
-            implementation: node.implementation.clone(),
-            callable,
-            output_type,
-            output_schema: node.schema.clone(),
-            configuration,
-            fallible: node.fallible,
-            conditional: node.conditional,
-            arguments: node.arguments.clone(),
-        }
-    }
+/// The code release that every signature in a graph shares.
+#[derive(PartialEq, Eq)]
+struct BuildOrigin {
+    build: String,
+    identity: Option<String>,
+}
 
+impl BuildOrigin {
+    fn new(build: &str, identity: Option<&str>) -> Arc<Self> {
+        Arc::new(Self {
+            build: build.into(),
+            identity: identity.map(str::to_owned),
+        })
+    }
+}
+
+/// Definitions and schema versions of a module and its ancestors.
+type ModuleContract = Arc<[(String, u32)]>;
+
+impl OperationSignature {
     pub(crate) fn same_implementation(&self, candidate: &Self) -> bool {
-        self.build == candidate.build
-            && self.build_identity == candidate.build_identity
+        self.origin == candidate.origin
             && self.module_contract == candidate.module_contract
             && self.implementation == candidate.implementation
             && self.callable == candidate.callable
@@ -910,7 +920,8 @@ struct Compiled {
     nodes: Vec<CompiledNode>,
     by_slot: Vec<u32>,
     by_id: HashMap<NodeId, u32>,
-    consumers: BTreeMap<NodeId, BTreeSet<NodeId>>,
+    /// Immediate potential consumers of each node, in identity order.
+    consumers: Vec<Vec<u32>>,
     registry: crate::value::Registry,
 }
 
@@ -952,16 +963,26 @@ impl Graph {
         &self,
         node: impl Into<Node<T>>,
     ) -> Result<impl Iterator<Item = &NodeId>> {
-        let id = self.node_id(node)?;
-        Ok(self.0.consumers.get(id).into_iter().flatten())
+        let consumers = &self.0.consumers[self.node_index(node)? as usize];
+        Ok(consumers.iter().map(|&index| self.id_at(index)))
     }
 
     /// Return all transitive consumers of a node, excluding the node itself.
     pub fn downstream<T: Value>(&self, node: impl Into<Node<T>>) -> Result<BTreeSet<NodeId>> {
-        let id = self.node_id(node)?;
-        let mut affected = self.affected([id.clone()]);
-        affected.remove(id);
-        Ok(affected)
+        let index = self.node_index(node)?;
+        let mut affected = BTreeSet::new();
+        let mut stack = vec![index];
+        while let Some(index) = stack.pop() {
+            for &consumer in &self.0.consumers[index as usize] {
+                if affected.insert(consumer) {
+                    stack.push(consumer);
+                }
+            }
+        }
+        Ok(affected
+            .into_iter()
+            .map(|index| self.id_at(index).clone())
+            .collect())
     }
 
     /// Return all transitive potential dependencies, excluding the node itself.
@@ -1087,17 +1108,6 @@ impl Graph {
         self.0.registry.codecs.get(&id)
     }
 
-    pub(crate) fn affected(&self, seeds: impl IntoIterator<Item = NodeId>) -> BTreeSet<NodeId> {
-        let mut affected = BTreeSet::new();
-        let mut stack: Vec<_> = seeds.into_iter().collect();
-        while let Some(id) = stack.pop() {
-            if affected.insert(id.clone()) {
-                stack.extend(self.0.consumers.get(&id).into_iter().flatten().cloned());
-            }
-        }
-        affected
-    }
-
     pub(crate) fn required(
         &self,
         seeds: impl IntoIterator<Item = NodeId>,
@@ -1126,7 +1136,7 @@ pub(crate) fn same_bindings(a: &Description, b: &Description, ports: &[PortId]) 
             let Some((a, b)) = a.ports.get(id).zip(b.ports.get(id)) else {
                 return false;
             };
-            if a.binding != b.binding || a.schema != b.schema || a.rust_type != b.rust_type {
+            if !a.same_binding(b) {
                 return false;
             }
             if let Binding::Port(next) = &a.binding {

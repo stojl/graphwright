@@ -1,9 +1,14 @@
 use super::scenario::{ParamState, ParamValue, SourceKind};
 use crate::identity::occurrence;
-use crate::{Graph, ModuleId, NodeId, Param, Result, Value, graph::same_bindings, state};
+use crate::{
+    Graph, ModuleId, NodeId, Param, Result, Value,
+    graph::{Binding, CompiledNode, ModuleDescription, NodeDescription, PortId},
+    state,
+};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 use uuid::Uuid;
@@ -19,29 +24,138 @@ pub struct IdChanges<T: Ord> {
 
 impl<T: Ord + Clone> IdChanges<T> {
     pub(super) fn between<D: PartialEq>(previous: &BTreeMap<T, D>, next: &BTreeMap<T, D>) -> Self {
+        Self::from_aligned(&aligned(previous, next))
+    }
+
+    fn from_aligned<D: PartialEq>(entries: &[Aligned<'_, T, D>]) -> Self {
+        let ids = |select: fn(&Aligned<'_, T, D>) -> bool| {
+            let selected = entries.iter().filter(|entry| select(entry));
+            selected.map(|entry| entry.id.clone()).collect()
+        };
         Self {
-            retained: next
-                .keys()
-                .filter(|id| previous.contains_key(*id))
-                .cloned()
-                .collect(),
-            added: next
-                .keys()
-                .filter(|id| !previous.contains_key(*id))
-                .cloned()
-                .collect(),
-            removed: previous
-                .keys()
-                .filter(|id| !next.contains_key(*id))
-                .cloned()
-                .collect(),
-            changed: next
-                .iter()
-                .filter(|(id, v)| previous.get(*id).is_some_and(|p| p != *v))
-                .map(|(id, _)| id.clone())
-                .collect(),
+            retained: ids(|entry| entry.old.is_some() && entry.new.is_some()),
+            added: ids(|entry| entry.old.is_none()),
+            removed: ids(|entry| entry.new.is_none()),
+            changed: ids(|entry| {
+                entry.old.is_some() && entry.new.is_some() && entry.old != entry.new
+            }),
         }
     }
+}
+
+/// One identity with its entries on both sides of an edit.
+struct Aligned<'a, K, D> {
+    id: &'a K,
+    old: Option<&'a D>,
+    new: Option<&'a D>,
+}
+
+/// Pair up two maps by key, in key order.
+fn aligned<'a, K: Ord, D>(
+    old: &'a BTreeMap<K, D>,
+    new: &'a BTreeMap<K, D>,
+) -> Vec<Aligned<'a, K, D>> {
+    let (mut old, mut new) = (old.iter().peekable(), new.iter().peekable());
+    let mut entries = Vec::with_capacity(old.len().max(new.len()));
+    loop {
+        let order = match (old.peek(), new.peek()) {
+            (Some((a, _)), Some((b, _))) => a.cmp(b),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => return entries,
+        };
+        let before = old.next_if(|_| order.is_le());
+        let after = new.next_if(|_| order.is_ge());
+        let (id, _) = before.or(after).expect("one side has an entry");
+        entries.push(Aligned {
+            id,
+            old: before.map(|(_, entry)| entry),
+            new: after.map(|(_, entry)| entry),
+        });
+    }
+}
+
+/// A node present in both graphs, with every fact the edit derives from the pair.
+pub(super) struct RetainedNode<'a> {
+    pub(super) id: &'a NodeId,
+    old: &'a NodeDescription,
+    new: &'a NodeDescription,
+    before: &'a CompiledNode,
+    after: &'a CompiledNode,
+    /// Values and invalidations carry over.
+    pub(super) compatible: bool,
+    /// Its incoming ports resolve through identical bindings.
+    same_bindings: bool,
+}
+
+/// Pair the retained nodes of two graphs. This gives the same answers as
+/// [Graph::compatible_node] and [crate::graph::same_bindings] for each node,
+/// but inspects every module and port only once.
+fn retained_nodes<'a>(
+    previous: &'a Graph,
+    next: &'a Graph,
+    nodes: &[Aligned<'a, NodeId, NodeDescription>],
+    modules: &[Aligned<'a, ModuleId, ModuleDescription>],
+) -> Vec<RetainedNode<'a>> {
+    let (old, new) = (previous.description(), next.description());
+    let mut same_contract = HashSet::new();
+    // A module's identity extends its parent's, so parents come first.
+    for module in modules {
+        if let (Some(before), Some(after)) = (module.old, module.new)
+            && after.matches_contract(
+                &before.definition,
+                before.schema_version,
+                before.parent.as_ref(),
+                before.members.is_some(),
+            )
+            && after
+                .parent
+                .as_ref()
+                .is_none_or(|parent| same_contract.contains(parent))
+        {
+            same_contract.insert(module.id);
+        }
+    }
+    let rebound: HashSet<_> = aligned(&old.ports, &new.ports)
+        .iter()
+        .filter(|port| {
+            port.old
+                .is_some_and(|before| port.new.is_none_or(|after| !before.same_binding(after)))
+        })
+        .map(|port| port.id)
+        .collect();
+    let same_bindings = |ports: &[PortId]| {
+        rebound.is_empty()
+            || ports.iter().all(|mut port| {
+                loop {
+                    if rebound.contains(port) {
+                        return false;
+                    }
+                    match &old.ports[port].binding {
+                        Binding::Port(next) => port = next,
+                        Binding::Node(_) => return true,
+                    }
+                }
+            })
+    };
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let (id, old, new) = (node.id, node.old?, node.new?);
+            let (before, after) = (previous.compiled(id), next.compiled(id));
+            Some(RetainedNode {
+                id,
+                old,
+                new,
+                before,
+                after,
+                compatible: new.matches_value(old)
+                    && same_contract.contains(&new.module)
+                    && before.type_id == after.type_id,
+                same_bindings: same_bindings(&old.incoming),
+            })
+        })
+        .collect()
 }
 
 /// A param whose value occurrence differs between two scenarios.
@@ -312,8 +426,11 @@ pub(super) fn prepare(
     let old = previous.description();
     let new = next.description();
     let resource_context_changed = old.resource_context != new.resource_context;
-    let mut nodes = IdChanges::between(&old.nodes, &new.nodes);
-    let modules = IdChanges::between(&old.modules, &new.modules);
+    let aligned_nodes = aligned(&old.nodes, &new.nodes);
+    let aligned_modules = aligned(&old.modules, &new.modules);
+    let retained = retained_nodes(previous, next, &aligned_nodes, &aligned_modules);
+    let mut nodes = IdChanges::from_aligned(&aligned_nodes);
+    let modules = IdChanges::from_aligned(&aligned_modules);
     if let Some(id) = modules.retained.iter().find(|id| {
         let previous = &old.modules[*id];
         let candidate = &new.modules[*id];
@@ -366,19 +483,21 @@ pub(super) fn prepare(
     retired.modules.retain(|id| !restored_modules.contains(id));
     retired.modules.extend(modules.removed.iter().cloned());
 
-    let mut values = BTreeMap::new();
-    let mut dirty = nodes.added.clone();
+    let mut values = Vec::new();
     let mut unresolved = BTreeSet::new();
-    for (id, descriptor) in &new.nodes {
-        let prior = old.nodes.get(id);
+    let mut pairs = retained.iter();
+    for node in &aligned_nodes {
+        let (id, prior) = (node.id, node.old);
+        let Some(descriptor) = node.new else {
+            continue;
+        };
+        let pair = prior.map(|_| pairs.next().expect("retained node is paired"));
         if descriptor.param.is_some() {
             let value = if let Some(value) = migration.values.remove(id) {
-                dirty.insert(id.clone());
                 value
-            } else if next.compatible_node(previous, id) {
+            } else if pair.is_some_and(|pair| pair.compatible) {
                 scenario.values().get(id).cloned()
             } else if prior.is_some() {
-                dirty.insert(id.clone());
                 unresolved.insert(id.clone());
                 None
             } else {
@@ -387,9 +506,9 @@ pub(super) fn prepare(
                 })
             };
             if let Some(value) = value {
-                values.insert(id.clone(), value);
+                values.push((id.clone(), value));
             }
-        } else if let Some(prior) = prior {
+        } else if let Some((prior, pair)) = prior.zip(pair) {
             if prior.param.is_some() && !migration.dropped_params.contains(id) {
                 return Err(state(format!(
                     "param {} becomes a computation and requires an explicit migration",
@@ -402,16 +521,19 @@ pub(super) fn prepare(
                     descriptor.path
                 )));
             }
-            if !same_computation(previous, next, id) {
+            if resource_context_changed || !pair.same_computation() {
                 nodes.changed.insert(id.clone());
-                dirty.insert(id.clone());
             }
         }
     }
 
-    let mut next_scenario =
-        ParamState::attached(next.clone(), values, revision, scenario.lineage());
-    next_scenario.inherit_generations(scenario, previous, next, &restored_nodes);
+    let mut next_scenario = ParamState::attached(
+        next.clone(),
+        values.into_iter().collect(),
+        revision,
+        scenario.lineage(),
+    );
+    next_scenario.inherit_generations(scenario, &retained, &restored_nodes);
     let initialized = initialize(&mut next_scenario)?;
     if let Some(id) = unresolved.difference(&initialized).next() {
         return Err(state(format!(
@@ -425,47 +547,40 @@ pub(super) fn prepare(
         }
     }
     let values = next_scenario.values();
-    let params: BTreeSet<_> = values
-        .keys()
-        .chain(scenario.values().keys())
-        .filter(|id| {
-            values.get(*id).map(|value| value.revision)
-                != scenario.values().get(*id).map(|value| value.revision)
+    let params = aligned(scenario.values(), values)
+        .iter()
+        .map(|param| ParamChange {
+            id: param.id.clone(),
+            previous: param.old.map(|value| value.revision),
+            current: param.new.map(|value| value.revision),
         })
-        .cloned()
+        .filter(|change| change.previous != change.current)
         .collect();
-    dirty.extend(
-        params
-            .iter()
-            .filter(|id| new.nodes.contains_key(*id))
-            .cloned(),
-    );
     let mut rewired = BTreeSet::new();
     let mut schema_changed = BTreeSet::new();
     let mut implementation_changed = BTreeSet::new();
     let mut refreshed_constants = BTreeSet::new();
-    for id in &nodes.retained {
-        let (before, after) = (&old.nodes[id], &new.nodes[id]);
-        let (before_node, after_node) = (previous.compiled(id), next.compiled(id));
-        if before.arguments != after.arguments
-            || before.incoming != after.incoming
-            || !same_bindings(old, new, &before.incoming)
+    for node in &retained {
+        if node.old.arguments != node.new.arguments
+            || node.old.incoming != node.new.incoming
+            || !node.same_bindings
         {
-            rewired.insert(id.clone());
+            rewired.insert(node.id.clone());
         }
-        if !next.compatible_node(previous, id) {
-            schema_changed.insert(id.clone());
+        if !node.compatible {
+            schema_changed.insert(node.id.clone());
         }
-        if let Some((before, after)) = before_node
+        if let Some((before, after)) = node
+            .before
             .signature
             .as_ref()
-            .zip(after_node.signature.as_ref())
+            .zip(node.after.signature.as_ref())
             && !before.same_implementation(after)
         {
-            implementation_changed.insert(id.clone());
+            implementation_changed.insert(node.id.clone());
         }
-        if before.constant && after.constant {
-            refreshed_constants.insert(id.clone());
+        if node.old.constant && node.new.constant {
+            refreshed_constants.insert(node.id.clone());
         }
     }
     let metadata_only = nodes
@@ -498,14 +613,7 @@ pub(super) fn prepare(
     let change = StructureChange {
         nodes,
         modules,
-        params: params
-            .into_iter()
-            .map(|id| ParamChange {
-                previous: scenario.values().get(&id).map(|value| value.revision),
-                current: values.get(&id).map(|value| value.revision),
-                id,
-            })
-            .collect(),
+        params,
         remapped_params: migration.remapped_params,
         dropped_params: migration.dropped_params,
         restored_nodes,
@@ -525,15 +633,18 @@ pub(super) fn prepare(
     })
 }
 
-fn same_computation(previous: &Graph, candidate: &Graph, id: &NodeId) -> bool {
-    let (a, b) = (previous.description(), candidate.description());
-    let (old, new) = (&a.nodes[id], &b.nodes[id]);
-    let (old_node, new_node) = (previous.compiled(id), candidate.compiled(id));
-    old.param.is_none()
-        && !old.constant
-        && !new.constant
-        && a.resource_context == b.resource_context
-        && old_node.signature == new_node.signature
-        && old.incoming == new.incoming
-        && same_bindings(a, b, &old.incoming)
+impl RetainedNode<'_> {
+    pub(super) fn after_is_source(&self) -> bool {
+        self.new.param.is_some() || self.new.constant
+    }
+
+    /// Both sides compute the value in the same way, given the same resources.
+    fn same_computation(&self) -> bool {
+        self.old.param.is_none()
+            && !self.old.constant
+            && !self.new.constant
+            && self.before.signature == self.after.signature
+            && self.old.incoming == self.new.incoming
+            && self.same_bindings
+    }
 }

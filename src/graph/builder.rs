@@ -7,7 +7,7 @@ use crate::{
     build,
     value::{ErasedCodec, Registry, downcast},
 };
-use std::any::type_name;
+use std::{any::type_name, cmp::Reverse, collections::BinaryHeap};
 
 fn child_id(parent: &str, kind: char, key: &str) -> String {
     format!("{parent}/{kind}{}:{key}", key.len())
@@ -30,6 +30,8 @@ fn child_path(parent: &str, name: &str) -> String {
 
 struct PendingNode {
     id: NodeId,
+    /// Position of the owning module.
+    module: usize,
     metadata: NodeDescription,
     default: Option<Erased>,
     constant: Option<Erased>,
@@ -38,6 +40,16 @@ struct PendingNode {
     configuration_signature: Option<String>,
     callable: Option<(TypeId, bool)>,
     cutoff: Option<Interchangeable>,
+}
+
+struct PendingModule {
+    id: ModuleId,
+    metadata: ModuleDescription,
+    parent: Option<usize>,
+    /// Positions of a collection's members, in order.
+    members: Vec<usize>,
+    keys: BTreeSet<String>,
+    ports: BTreeSet<String>,
 }
 
 enum Source {
@@ -111,10 +123,8 @@ impl Default for BuildLimits {
 pub struct GraphBuilder {
     owner: GraphRevisionId,
     context: crate::ExecutionContext,
-    root: Option<ModuleId>,
-    modules: BTreeMap<ModuleId, ModuleDescription>,
-    module_keys: BTreeMap<ModuleId, BTreeSet<String>>,
-    port_names: BTreeMap<ModuleId, BTreeSet<String>>,
+    /// Modules in declaration order, so parents precede their children.
+    modules: Vec<PendingModule>,
     entries: Vec<TypedEntry>,
     registry: Registry,
     types: Vec<fn(&mut Registry) -> Result<()>>,
@@ -138,10 +148,7 @@ impl GraphBuilder {
         Self {
             owner: GraphRevisionId(occurrence()),
             context,
-            root: None,
-            modules: BTreeMap::new(),
-            module_keys: BTreeMap::new(),
-            port_names: BTreeMap::new(),
+            modules: Vec::new(),
             entries: Vec::new(),
             registry: Registry::default(),
             types: Vec::new(),
@@ -157,7 +164,7 @@ impl GraphBuilder {
     }
 
     pub fn set_limits(&mut self, limits: BuildLimits) -> Result<()> {
-        if self.root.is_some() {
+        if !self.modules.is_empty() {
             return Err(build("configure graph limits before declaring the root"));
         }
         self.limits = limits;
@@ -211,22 +218,22 @@ impl GraphBuilder {
     #[doc(hidden)]
     pub fn __check_template(&self, module: &Module) -> Result<()> {
         let instance = self.check_module(module)?;
-        let mut parent = instance.parent.as_ref();
-        while let Some(id) = parent {
-            let ancestor = &self.modules[id];
-            if ancestor.definition == instance.definition {
+        let mut parent = instance.parent;
+        while let Some(index) = parent {
+            let ancestor = &self.modules[index];
+            if ancestor.metadata.definition == instance.metadata.definition {
                 return Err(build(format!(
                     "recursive module instantiation at {}",
-                    instance.path
+                    instance.metadata.path
                 )));
             }
-            parent = ancestor.parent.as_ref();
+            parent = ancestor.parent;
         }
         Ok(())
     }
 
     pub fn root(&mut self, key: &str, name: &str, definition: &str) -> Result<Module> {
-        if self.root.is_some() {
+        if !self.modules.is_empty() {
             return Err(build("graph already has a root module"));
         }
         check_names(key, name)?;
@@ -236,29 +243,34 @@ impl GraphBuilder {
             return Err(build("module definition identity must be nonempty"));
         }
         let id = ModuleId::new(child_id("", 'm', key));
-        self.modules.insert(
-            id.clone(),
-            ModuleDescription {
-                path: String::new(),
-                name: name.into(),
-                label: String::new(),
-                description: String::new(),
-                local_key: key.into(),
-                definition: definition.into(),
-                schema_version: 1,
-                parent: None,
-                entries: BTreeMap::new(),
-                members: None,
-            },
-        );
-        self.root = Some(id.clone());
-        Ok(Module {
+        let metadata = module_description(String::new(), key, name, definition, None, false);
+        Ok(self.push_module(id, metadata, None, 1))
+    }
+
+    fn push_module(
+        &mut self,
+        id: ModuleId,
+        metadata: ModuleDescription,
+        parent: Option<usize>,
+        depth: usize,
+    ) -> Module {
+        let module = Module {
             owner: self.owner,
+            index: self.modules.len(),
+            id: id.clone(),
+            root: parent.is_none(),
+            path: metadata.path.clone(),
+            depth,
+        };
+        self.modules.push(PendingModule {
             id,
-            root: true,
-            path: String::new(),
-            depth: 1,
-        })
+            metadata,
+            parent,
+            members: Vec::new(),
+            keys: BTreeSet::new(),
+            ports: BTreeSet::new(),
+        });
+        module
     }
 
     pub fn module(
@@ -281,11 +293,11 @@ impl GraphBuilder {
         collection: &Module,
         interfaces: impl IntoIterator<Item = M>,
     ) -> Result<ModuleCollection<M>> {
-        let metadata = self.check_module(collection)?;
-        let members = metadata
-            .members
-            .as_ref()
-            .ok_or_else(|| build(format!("{} is not a collection", metadata.path)))?;
+        let declared = self.check_module(collection)?;
+        let metadata = &declared.metadata;
+        if metadata.members.is_none() {
+            return Err(build(format!("{} is not a collection", metadata.path)));
+        }
         let count_error = || {
             build(format!(
                 "interface count differs from membership at {}",
@@ -294,9 +306,9 @@ impl GraphBuilder {
         };
         let mut interfaces = interfaces.into_iter();
         let mut typed = ModuleCollection::new(collection);
-        for id in members {
+        for &member in &declared.members {
             let interface = interfaces.next().ok_or_else(count_error)?;
-            typed.push(self.modules[id].local_key.clone(), interface);
+            typed.push(self.modules[member].metadata.local_key.clone(), interface);
         }
         if interfaces.next().is_some() {
             return Err(count_error());
@@ -315,54 +327,37 @@ impl GraphBuilder {
         if definition.is_empty() {
             return Err(build("module definition identity must be nonempty"));
         }
-        if let Some(first) = self
-            .check_module(parent)?
-            .members
-            .as_ref()
-            .and_then(|members| members.first())
-            && self.modules[first].definition != definition
+        let owner = self.check_module(parent)?;
+        if let Some(&first) = owner.members.first()
+            && self.modules[first].metadata.definition != definition
         {
             return Err(build(format!(
                 "collection {} requires one module definition",
-                self.modules[&parent.id].path
+                owner.metadata.path
             )));
         }
         let depth = parent.depth + 1;
         self.check_depth(depth, &child_path(&parent.path, name))?;
         let path = self.check_child(parent, key, name, "module")?;
         let id = ModuleId::new(child_id(parent.id.as_str(), 'm', key));
-        let owner = self.modules.get_mut(&parent.id).unwrap();
-        owner.entries.insert(name.into(), Entry::Module(id.clone()));
-        if let Some(members) = &mut owner.members {
+        let index = self.modules.len();
+        let owner = &mut self.modules[parent.index];
+        owner
+            .metadata
+            .entries
+            .insert(name.into(), Entry::Module(id.clone()));
+        if let Some(members) = &mut owner.metadata.members {
             members.push(id.clone());
+            owner.members.push(index);
         }
-        self.modules.insert(
-            id.clone(),
-            ModuleDescription {
-                path: path.clone(),
-                name: name.into(),
-                label: String::new(),
-                description: String::new(),
-                local_key: key.into(),
-                definition: definition.into(),
-                schema_version: 1,
-                parent: Some(parent.id.clone()),
-                entries: BTreeMap::new(),
-                members: collection.then(Vec::new),
-            },
-        );
-        Ok(Module {
-            owner: self.owner,
-            id,
-            root: false,
-            path,
-            depth,
-        })
+        let parent_id = Some(parent.id.clone());
+        let metadata = module_description(path, key, name, definition, parent_id, collection);
+        Ok(self.push_module(id, metadata, Some(parent.index), depth))
     }
 
-    fn check_module(&self, module: &Module) -> Result<&ModuleDescription> {
+    fn check_module(&self, module: &Module) -> Result<&PendingModule> {
         self.modules
-            .get(&module.id)
+            .get(module.index)
             .filter(|_| module.owner == self.owner)
             .ok_or_else(|| build("module belongs to another builder"))
     }
@@ -373,7 +368,7 @@ impl GraphBuilder {
         if version == 0 {
             return Err(build("module schema version must be positive"));
         }
-        self.modules.get_mut(&module.id).unwrap().schema_version = version;
+        self.modules[module.index].metadata.schema_version = version;
         Ok(())
     }
 
@@ -385,7 +380,7 @@ impl GraphBuilder {
         description: &str,
     ) -> Result<()> {
         self.check_module(module)?;
-        let metadata = self.modules.get_mut(&module.id).unwrap();
+        let metadata = &mut self.modules[module.index].metadata;
         metadata.label = label.into();
         metadata.description = description.into();
         Ok(())
@@ -423,12 +418,7 @@ impl GraphBuilder {
     ) -> Result<String> {
         check_names(key, name)?;
         let path = self.check_child_name(module, name, kind)?;
-        if !self
-            .module_keys
-            .entry(module.id.clone())
-            .or_default()
-            .insert(key.into())
-        {
+        if !self.modules[module.index].keys.insert(key.into()) {
             return Err(build(format!("duplicate key {key:?} at {path}")));
         }
         Ok(path)
@@ -436,21 +426,15 @@ impl GraphBuilder {
 
     fn check_child_name(&self, module: &Module, name: &str, kind: &str) -> Result<String> {
         let parent = self.check_module(module)?;
-        let path = child_path(&parent.path, name);
+        let path = child_path(&parent.metadata.path, name);
         self.check_entry_limit(&path)?;
-        let existing = match parent.entries.get(name) {
+        let existing = match parent.metadata.entries.get(name) {
             Some(Entry::Module(_)) => Some("module"),
             Some(Entry::Param(_)) => Some("param"),
             Some(Entry::Constant(_)) => Some("constant"),
             Some(Entry::Computation(_)) => Some("computation"),
             Some(Entry::Alias(_)) => Some("alias"),
-            None if self
-                .port_names
-                .get(&module.id)
-                .is_some_and(|ports| ports.contains(name)) =>
-            {
-                Some("incoming port")
-            }
+            None if parent.ports.contains(name) => Some("incoming port"),
             None => None,
         };
         if let Some(existing) = existing {
@@ -492,10 +476,7 @@ impl GraphBuilder {
     pub fn incoming<T: Value>(&mut self, module: &Module, name: &str) -> Result<Node<T>> {
         check_names(name, name)?;
         let path = self.check_child_name(module, name, "incoming port")?;
-        self.port_names
-            .entry(module.id.clone())
-            .or_default()
-            .insert(name.into());
+        self.modules[module.index].ports.insert(name.into());
         Ok(self.push(Pending::Port(PendingPort {
             id: PortId::new(child_id(module.id.as_str(), 'p', name)),
             path,
@@ -517,9 +498,8 @@ impl GraphBuilder {
     ) -> Result<Node<T>> {
         let path = self.check_child(module, key, name, "alias")?;
         let id = PortId::new(child_id(module.id.as_str(), 'a', key));
-        self.modules
-            .get_mut(&module.id)
-            .unwrap()
+        self.modules[module.index]
+            .metadata
             .entries
             .insert(name.into(), Entry::Alias(id.clone()));
         Ok(self.push(Pending::Port(PendingPort {
@@ -626,8 +606,7 @@ impl GraphBuilder {
         if matches!(source, Source::Param(..)) && options.output {
             return Err(build(format!("param {name} cannot be marked an output")));
         }
-        self.check_module(module)?;
-        if self.modules[&module.id].members.is_some() {
+        if self.check_module(module)?.metadata.members.is_some() {
             return Err(build("collections contain only module instances"));
         }
         let kind = match &source {
@@ -642,13 +621,13 @@ impl GraphBuilder {
             Source::Param(param, default) => (Entry::Param(id.clone()), Some(param), default, None),
             Source::Constant(value) => (Entry::Constant(id.clone()), None, None, Some(value)),
         };
-        self.modules
-            .get_mut(&module.id)
-            .unwrap()
+        self.modules[module.index]
+            .metadata
             .entries
             .insert(name.into(), entry);
         Ok(self.push(Pending::Node(Box::new(PendingNode {
             id,
+            module: module.index,
             metadata: NodeDescription {
                 path,
                 name: name.into(),
@@ -896,190 +875,296 @@ impl GraphBuilder {
             describe(&mut self.registry)?;
         }
         let root = self
-            .root
-            .clone()
+            .modules
+            .first()
+            .map(|root| root.id.clone())
             .ok_or_else(|| build("graph has no root module"))?;
-        for collection in self.modules.values() {
-            let Some(first) = collection
-                .members
-                .as_ref()
-                .and_then(|members| members.first())
-            else {
-                continue;
-            };
-            let members = collection
-                .members
-                .as_ref()
-                .expect("collection contains member");
-            let expected = self.modules[first].schema_version;
-            if members
-                .iter()
-                .any(|id| self.modules[id].schema_version != expected)
+        for collection in &self.modules {
+            let version = |&member: &usize| self.modules[member].metadata.schema_version;
+            let mut versions = collection.members.iter().map(version);
+            if let Some(expected) = versions.next()
+                && versions.any(|version| version != expected)
             {
                 return Err(build(format!(
                     "collection {} requires one module schema version",
-                    collection.path
+                    collection.metadata.path
                 )));
             }
         }
         let build_version = self
             .build_version
             .unwrap_or_else(|| concat!("graphwright@", env!("CARGO_PKG_VERSION")).into());
+        let origin = BuildOrigin::new(&build_version, self.build_identity.as_deref());
+        let mut contracts: Vec<ModuleContract> = Vec::with_capacity(self.modules.len());
+        for module in &self.modules {
+            let own = (
+                module.metadata.definition.clone(),
+                module.metadata.schema_version,
+            );
+            let inherited = module
+                .parent
+                .map(|parent| contracts[parent].iter().cloned());
+            let contract = std::iter::once(own).chain(inherited.into_iter().flatten());
+            contracts.push(contract.collect());
+        }
+
+        // Work with ranks, the positions of nodes sorted by identity. Comparing
+        // them is equivalent to comparing the identities.
         let resolved = resolve_ports(&self.entries)?;
-        let mut descriptions = BTreeMap::new();
-        let mut locations = BTreeMap::new();
-        let mut ports = BTreeMap::new();
-        let mut operands = HashMap::new();
-        let mut nodes = HashMap::new();
-        let slot_ids: Vec<_> = resolved
+        let mut by_rank: Vec<_> = (0..resolved.len())
+            .filter(|&slot| resolved[slot] == slot)
+            .collect();
+        by_rank.sort_unstable_by_key(|&slot| resolved_id(&self.entries, slot));
+        let names = Names {
+            ids: by_rank
+                .iter()
+                .map(|&slot| resolved_id(&self.entries, slot).clone())
+                .collect(),
+            by_slot: {
+                let mut ranks = vec![0; resolved.len()];
+                for (rank, &slot) in (0..).zip(&by_rank) {
+                    ranks[slot] = rank;
+                }
+                resolved.iter().map(|&slot| ranks[slot]).collect()
+            },
+        };
+        let port_ids: Vec<_> = self
+            .entries
             .iter()
-            .map(|&index| resolved_id(&self.entries, index).clone())
+            .map(|typed| match &typed.entry {
+                Pending::Port(port) => Some(port.id.clone()),
+                Pending::Node(_) => None,
+            })
             .collect();
 
-        for (index, typed) in self.entries.iter().enumerate() {
+        let mut ports = Vec::new();
+        let mut declared: Vec<Option<Declared>> = Vec::new();
+        declared.resize_with(names.ids.len(), || None);
+        for (slot, typed) in self.entries.into_iter().enumerate() {
             let codec = self.registry.codecs.get(&typed.type_id).cloned();
             let schema = codec.as_ref().map(|codec| codec.schema.clone());
-            let id = &slot_ids[index];
-            match &typed.entry {
+            let rank = names.by_slot[slot];
+            let node = match typed.entry {
+                Pending::Node(node) => *node,
                 Pending::Port(port) => {
-                    let binding = match &self.entries[port.binding.unwrap()].entry {
-                        Pending::Port(port) => Binding::Port(port.id.clone()),
-                        Pending::Node(node) => Binding::Node(node.id.clone()),
+                    let target = port.binding.expect("resolved port");
+                    let resolved = &names.ids[rank as usize];
+                    let binding = match &port_ids[target] {
+                        Some(next) => Binding::Port(next.clone()),
+                        None => Binding::Node(resolved.clone()),
                     };
-                    ports.insert(
-                        port.id.clone(),
+                    ports.push((
+                        port.id,
                         PortDescription {
-                            path: port.path.clone(),
-                            module: port.module.clone(),
-                            name: port.name.clone(),
+                            path: port.path,
+                            module: port.module,
+                            name: port.name,
                             schema,
                             rust_type: typed.rust_type.into(),
                             binding,
-                            resolved: id.clone(),
+                            resolved: resolved.clone(),
                             alias: port.alias,
                             public: port.public,
                         },
-                    );
+                    ));
+                    continue;
                 }
-                Pending::Node(node) => {
-                    let mut metadata = node.metadata.clone();
-                    if let Some(location) = typed.location {
-                        locations.insert(id.clone(), location);
-                    }
-                    metadata.schema = schema;
-                    if let Some(param) = &mut metadata.param {
-                        if codec.is_none() {
-                            return Err(build(format!(
-                                "param {} has type {}, which has no schema. Derive Value with \
-                                 #[graph(schema = \"…\")], or implement Value::codec",
-                                metadata.path, typed.rust_type
-                            )));
-                        }
-                        if let Some(default) = &node.default {
-                            (param.default, metadata.source_encoding_error) =
-                                encode_source(default, codec.as_ref());
-                        }
-                    } else if let Some(value) = &node.constant {
-                        (metadata.constant_value, metadata.source_encoding_error) =
-                            encode_source(value, codec.as_ref());
-                    } else if node.operation.is_none() {
-                        return Err(build(format!(
-                            "undefined node {}{}",
-                            metadata.path,
-                            location_suffix(typed.location)
-                        )));
-                    }
-
-                    let mut argument_nodes = Vec::new();
-                    for argument in &node.arguments {
-                        for slot in &argument.slots {
-                            if let Pending::Port(port) = &self.entries[slot.index].entry {
-                                metadata.incoming.push(port.id.clone());
-                            }
-                        }
-                        let (params, descriptor) = resolve_argument(argument, &slot_ids);
-                        argument_nodes.extend(params.iter().cloned());
-                        metadata.arguments.push(descriptor);
-                    }
-                    metadata.dependencies = argument_nodes
-                        .iter()
-                        .cloned()
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-
-                    let signature = node.callable.map(|(ty, is_zero_sized)| {
-                        // Function items and captureless closures have one binding
-                        // per type. Function pointers and captures carry runtime data.
-                        let callable = match &metadata.binding {
-                            Some(binding) => CallableBinding::Declared(ty, binding.clone()),
-                            None if is_zero_sized => CallableBinding::Static(ty),
-                            None => CallableBinding::Local(ty, self.owner),
-                        };
-                        metadata.local_binding = matches!(callable, CallableBinding::Local(..));
-                        Arc::new(OperationSignature::new(
-                            &build_version,
-                            self.build_identity.as_deref(),
-                            &self.modules,
-                            &metadata,
-                            callable,
-                            typed.type_id,
-                            node.configuration_signature.clone(),
-                        ))
-                    });
-                    descriptions.insert(id.clone(), metadata);
-                    operands.insert(id.clone(), argument_nodes);
-                    nodes.insert(
-                        id.clone(),
-                        CompiledNode {
-                            slot: index,
-                            id_hash: stable_hash(id),
-                            type_id: typed.type_id,
-                            codec,
-                            default: node.default.clone(),
-                            constant: node.constant.clone().map(|value| (value, occurrence())),
-                            operation: node.operation.clone(),
-                            signature,
-                            arguments: Vec::new(),
-                            cutoff: node.cutoff,
-                        },
-                    );
+            };
+            let mut metadata = node.metadata;
+            metadata.schema = schema;
+            if let Some(param) = &mut metadata.param {
+                if codec.is_none() {
+                    return Err(build(format!(
+                        "param {} has type {}, which has no schema. Derive Value with \
+                         #[graph(schema = \"…\")], or implement Value::codec",
+                        metadata.path, typed.rust_type
+                    )));
                 }
+                if let Some(default) = &node.default {
+                    (param.default, metadata.source_encoding_error) =
+                        encode_source(default, codec.as_ref());
+                }
+            } else if let Some(value) = &node.constant {
+                (metadata.constant_value, metadata.source_encoding_error) =
+                    encode_source(value, codec.as_ref());
+            } else if node.operation.is_none() {
+                return Err(build(format!(
+                    "undefined node {}{}",
+                    metadata.path,
+                    location_suffix(typed.location)
+                )));
             }
-        }
 
-        let (order, consumers) = topological(&descriptions, &locations)?;
-        let by_id: HashMap<_, _> = order.iter().cloned().zip(0..).collect();
-        let nodes = order
-            .iter()
-            .map(|id| {
-                let mut node = nodes.remove(id).expect("ordered node is compiled");
-                node.arguments = operands[id].iter().map(|id| by_id[id]).collect();
-                node
-            })
+            let mut operands = Vec::new();
+            for argument in node.arguments {
+                for slot in &argument.slots {
+                    if let Some(port) = &port_ids[slot.index] {
+                        metadata.incoming.push(port.clone());
+                    }
+                    operands.push(names.by_slot[slot.index]);
+                }
+                metadata.arguments.push(names.describe(argument));
+            }
+            let mut dependencies = operands.clone();
+            dependencies.sort_unstable();
+            dependencies.dedup();
+            metadata.dependencies = dependencies
+                .iter()
+                .map(|&rank| names.ids[rank as usize].clone())
+                .collect();
+
+            let signature = node.callable.map(|(ty, is_zero_sized)| {
+                // Function items and captureless closures have one binding
+                // per type. Function pointers and captures carry runtime data.
+                let callable = match &metadata.binding {
+                    Some(binding) => CallableBinding::Declared(ty, binding.clone()),
+                    None if is_zero_sized => CallableBinding::Static(ty),
+                    None => CallableBinding::Local(ty, self.owner),
+                };
+                metadata.local_binding = matches!(callable, CallableBinding::Local(..));
+                Arc::new(OperationSignature {
+                    origin: origin.clone(),
+                    module_contract: contracts[node.module].clone(),
+                    implementation: metadata.implementation.clone(),
+                    callable,
+                    output_type: typed.type_id,
+                    output_schema: metadata.schema.clone(),
+                    configuration: node.configuration_signature,
+                    fallible: metadata.fallible,
+                    conditional: metadata.conditional,
+                    arguments: metadata.arguments.clone(),
+                })
+            });
+            declared[rank as usize] = Some(Declared {
+                node: CompiledNode {
+                    slot,
+                    id_hash: stable_hash(&names.ids[rank as usize]),
+                    type_id: typed.type_id,
+                    codec,
+                    default: node.default,
+                    constant: node.constant.map(|value| (value, occurrence())),
+                    operation: node.operation,
+                    signature,
+                    arguments: operands,
+                    cutoff: node.cutoff,
+                },
+                metadata,
+                dependencies,
+                location: typed.location,
+            });
+        }
+        let mut declared: Vec<_> = declared
+            .into_iter()
+            .map(|node| node.expect("every canonical node is declared once"))
             .collect();
-        let by_slot = slot_ids.iter().map(|id| by_id[id]).collect();
+
+        let consumers = consumers(&declared);
+        let order = topological(&declared, &consumers)?;
+        let mut index = vec![0; order.len()];
+        for (position, &rank) in (0..).zip(&order) {
+            index[rank as usize] = position;
+        }
+        let mut nodes: Vec<Option<CompiledNode>> = Vec::new();
+        nodes.resize_with(order.len(), || None);
+        let mut consumers_at = vec![Vec::new(); order.len()];
+        let mut descriptions = Vec::with_capacity(order.len());
+        for (rank, (entry, mut consumers)) in declared.drain(..).zip(consumers).enumerate() {
+            let mut node = entry.node;
+            for operand in node.arguments.iter_mut().chain(&mut consumers) {
+                *operand = index[*operand as usize];
+            }
+            nodes[index[rank] as usize] = Some(node);
+            consumers_at[index[rank] as usize] = consumers;
+            descriptions.push((names.ids[rank].clone(), entry.metadata));
+        }
+        let order: Vec<_> = order
+            .iter()
+            .map(|&rank| names.ids[rank as usize].clone())
+            .collect();
+
         let mut description = Description {
             revision: GraphRevision::new(String::new()),
             build: build_version,
             build_identity: self.build_identity,
             resource_context: self.context.identity(),
             root,
-            modules: self.modules,
-            nodes: descriptions,
-            ports,
+            modules: self
+                .modules
+                .into_iter()
+                .map(|module| (module.id, module.metadata))
+                .collect(),
+            nodes: descriptions.into_iter().collect(),
+            ports: ports.into_iter().collect(),
         };
         description.revision = description.fingerprint()?;
         Ok(Graph(Arc::new(Compiled {
             owner: self.owner,
             description: Arc::new(description),
+            by_id: order.iter().cloned().zip(0..).collect(),
             order,
-            by_slot,
-            by_id,
-            nodes,
-            consumers,
+            nodes: nodes
+                .into_iter()
+                .map(|node| node.expect("the order covers every node"))
+                .collect(),
+            by_slot: names
+                .by_slot
+                .iter()
+                .map(|&rank| index[rank as usize])
+                .collect(),
+            consumers: consumers_at,
             registry: self.registry,
         })))
+    }
+}
+
+/// A canonical node on its way into the compiled graph.
+struct Declared {
+    node: CompiledNode,
+    metadata: NodeDescription,
+    /// Distinct ranks of the arguments, in order.
+    dependencies: Vec<u32>,
+    location: Option<SourceLocation>,
+}
+
+/// Identities by rank, and the rank each handle slot resolves to.
+struct Names {
+    ids: Vec<NodeId>,
+    by_slot: Vec<u32>,
+}
+
+impl Names {
+    fn describe(&self, argument: Slots) -> Argument {
+        let mut ids = argument
+            .slots
+            .iter()
+            .map(|slot| self.ids[self.by_slot[slot.index] as usize].clone());
+        match argument.shape {
+            Shape::Scalar => Argument::Scalar(ids.next().expect("scalar argument")),
+            Shape::Ordered(keys) => Argument::Ordered(keys.into_iter().zip(ids).collect()),
+            Shape::Keyed(keys) => Argument::Keyed(keys.into_iter().zip(ids).collect()),
+        }
+    }
+}
+
+fn module_description(
+    path: String,
+    key: &str,
+    name: &str,
+    definition: &str,
+    parent: Option<ModuleId>,
+    collection: bool,
+) -> ModuleDescription {
+    ModuleDescription {
+        path,
+        name: name.into(),
+        label: String::new(),
+        description: String::new(),
+        local_key: key.into(),
+        definition: definition.into(),
+        schema_version: 1,
+        parent,
+        entries: BTreeMap::new(),
+        members: collection.then(Vec::new),
     }
 }
 
@@ -1098,24 +1183,6 @@ fn encode_source(value: &Erased, codec: Option<&ErasedCodec>) -> (Option<Json>, 
         Ok(encoded) => (Some(encoded), None),
         Err(error) => (None, Some(error.to_string())),
     }
-}
-
-fn resolve_argument(argument: &Slots, slots: &[NodeId]) -> (Vec<NodeId>, Argument) {
-    let members: Vec<_> = argument
-        .slots
-        .iter()
-        .map(|slot| slots[slot.index].clone())
-        .collect();
-    let descriptor = match &argument.shape {
-        Shape::Scalar => Argument::Scalar(members[0].clone()),
-        Shape::Ordered(keys) => {
-            Argument::Ordered(keys.iter().cloned().zip(members.iter().cloned()).collect())
-        }
-        Shape::Keyed(keys) => {
-            Argument::Keyed(keys.iter().cloned().zip(members.iter().cloned()).collect())
-        }
-    };
-    (members, descriptor)
 }
 
 fn default_label(name: &str) -> String {
@@ -1209,80 +1276,72 @@ fn resolve_ports(entries: &[TypedEntry]) -> Result<Vec<usize>> {
     Ok(resolved.into_iter().map(Option::unwrap).collect())
 }
 
-type Consumers = BTreeMap<NodeId, BTreeSet<NodeId>>;
-
-fn topological(
-    nodes: &BTreeMap<NodeId, NodeDescription>,
-    locations: &BTreeMap<NodeId, SourceLocation>,
-) -> Result<(Vec<NodeId>, Consumers)> {
-    let mut consumers = Consumers::new();
-    let mut counts = BTreeMap::new();
-    let mut ready = BTreeSet::new();
-    for (id, node) in nodes {
-        let dependencies: BTreeSet<_> = node.dependencies.iter().collect();
-        if dependencies.is_empty() {
-            ready.insert(id.clone());
-        }
-        counts.insert(id, dependencies.len());
-        for dependency in dependencies {
-            consumers
-                .entry(dependency.clone())
-                .or_default()
-                .insert(id.clone());
+/// The consumers of each node, by rank and in order.
+fn consumers(nodes: &[Declared]) -> Vec<Vec<u32>> {
+    let mut consumers = vec![Vec::new(); nodes.len()];
+    for (rank, node) in (0..).zip(nodes) {
+        for &dependency in &node.dependencies {
+            consumers[dependency as usize].push(rank);
         }
     }
+    consumers
+}
+
+/// Order nodes after their dependencies, by identity among those available.
+fn topological(nodes: &[Declared], consumers: &[Vec<u32>]) -> Result<Vec<u32>> {
+    let mut counts: Vec<_> = nodes.iter().map(|node| node.dependencies.len()).collect();
+    let mut ready: BinaryHeap<_> = (0..)
+        .zip(&counts)
+        .filter(|(_, count)| **count == 0)
+        .map(|(rank, _)| Reverse(rank))
+        .collect();
     let mut order = Vec::with_capacity(nodes.len());
-    while let Some(node) = ready.pop_first() {
-        for dependent in consumers.get(&node).into_iter().flatten() {
-            let count = counts.get_mut(dependent).unwrap();
+    while let Some(Reverse(rank)) = ready.pop() {
+        for &dependent in &consumers[rank as usize] {
+            let count = &mut counts[dependent as usize];
             *count -= 1;
             if *count == 0 {
-                ready.insert(dependent.clone());
+                ready.push(Reverse(dependent));
             }
         }
-        order.push(node);
+        order.push(rank);
     }
     if order.len() == nodes.len() {
-        return Ok((order, consumers));
+        return Ok(order);
     }
 
-    let mut current = *counts
-        .iter()
-        .filter(|(_, count)| **count != 0)
-        .min_by_key(|(id, _)| &nodes[id].path)
-        .unwrap()
-        .0;
-    let mut seen = BTreeMap::new();
-    let mut chain: Vec<&NodeId> = Vec::new();
+    let path = |rank: u32| &nodes[rank as usize].metadata.path;
+    let mut current = (0..nodes.len() as u32)
+        .filter(|&rank| counts[rank as usize] != 0)
+        .min_by_key(|&rank| path(rank))
+        .expect("unordered nodes remain");
+    let mut chain = Vec::new();
     loop {
-        if let Some(&start) = seen.get(current) {
+        if let Some(start) = chain.iter().position(|&seen| seen == current) {
             let mut cycle = chain[start..].to_vec();
-            let first = cycle
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, id)| &nodes[*id].path)
-                .unwrap()
-                .0;
+            let first = (0..cycle.len())
+                .min_by_key(|&position| path(cycle[position]))
+                .expect("cycles are not empty");
             cycle.rotate_left(first);
             cycle.push(cycle[0]);
             let paths = cycle
                 .iter()
-                .map(|id| nodes[*id].path.as_str())
+                .map(|&rank| path(rank).as_str())
                 .collect::<Vec<_>>()
                 .join(" -> ");
-            let location = cycle.iter().find_map(|id| locations.get(*id).copied());
+            let location = cycle.iter().find_map(|&rank| nodes[rank as usize].location);
             return Err(build(format!(
                 "computational cycle detected (depends-on direction): {paths}{}",
                 location_suffix(location)
             )));
         }
-        seen.insert(current, chain.len());
         chain.push(current);
-        current = nodes[current]
+        current = nodes[current as usize]
             .dependencies
             .iter()
-            .filter(|id| counts[id] != 0)
-            .min_by_key(|id| &nodes[*id].path)
-            .unwrap();
+            .copied()
+            .filter(|&rank| counts[rank as usize] != 0)
+            .min_by_key(|&rank| path(rank))
+            .expect("an unordered node has an unordered dependency");
     }
 }

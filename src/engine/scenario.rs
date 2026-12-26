@@ -1,4 +1,4 @@
-use super::{InvalidationGeneration, ModelLineageId};
+use super::{InvalidationGeneration, ModelLineageId, reconcile::RetainedNode};
 use crate::identity::occurrence;
 use crate::{
     Error, Graph, NodeId, Param, Result, Value,
@@ -187,22 +187,23 @@ impl ParamState {
     pub(super) fn inherit_generations(
         &mut self,
         base: &Self,
-        previous: &Graph,
-        next: &Graph,
+        retained: &[RetainedNode<'_>],
         restored: &std::collections::BTreeSet<NodeId>,
     ) {
         self.initial_generation = base.initial_generation;
-        let mut overrides = BTreeMap::new();
-        for (id, node) in &next.description().nodes {
-            if node.param.is_some() || node.constant {
+        let mut overrides: BTreeMap<_, _> = restored
+            .iter()
+            .filter(|id| self.graph.compiled(id).operation.is_some())
+            .map(|id| (id.clone(), InvalidationGeneration(occurrence())))
+            .collect();
+        for node in retained {
+            if node.after_is_source() {
                 continue;
             }
-            if next.compatible_node(previous, id) {
-                if let Some(generation) = base.invalidations.get(id) {
-                    overrides.insert(id.clone(), *generation);
-                }
-            } else if restored.contains(id) || previous.description().nodes.contains_key(id) {
-                overrides.insert(id.clone(), InvalidationGeneration(occurrence()));
+            if !node.compatible {
+                overrides.insert(node.id.clone(), InvalidationGeneration(occurrence()));
+            } else if let Some(generation) = base.invalidations.get(node.id) {
+                overrides.insert(node.id.clone(), *generation);
             }
         }
         self.invalidations = Arc::new(overrides);
