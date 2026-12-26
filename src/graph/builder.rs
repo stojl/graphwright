@@ -5,7 +5,7 @@ use super::{
 use crate::identity::occurrence;
 use crate::{
     build,
-    value::{ErasedCodec, Registry, ValueComparison, downcast},
+    value::{ErasedCodec, Registry, downcast},
 };
 use std::any::type_name;
 
@@ -222,15 +222,6 @@ impl GraphBuilder {
             parent = ancestor.parent.as_ref();
         }
         Ok(())
-    }
-
-    /// Register comparison independently of persistence support.
-    pub fn register_comparator<T: Value>(
-        &mut self,
-        compare: impl Fn(&T, &T) -> ValueComparison + Send + Sync + 'static,
-    ) {
-        self.registry
-            .register_comparator(move |a, b| Ok(compare(a, b)));
     }
 
     pub fn root(&mut self, key: &str, name: &str, definition: &str) -> Result<Module> {

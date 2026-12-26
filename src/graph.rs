@@ -14,7 +14,7 @@ use builder::check_names;
 
 use crate::{
     Result, query,
-    value::{Compare, Erased, ErasedCodec, Value},
+    value::{Erased, ErasedCodec, Value},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -1036,10 +1036,6 @@ impl Graph {
     }
     pub(crate) fn codec(&self, id: TypeId) -> Option<&ErasedCodec> {
         self.0.registry.codecs.get(&id)
-    }
-
-    pub(crate) fn comparator(&self, id: TypeId) -> Option<&Compare> {
-        self.0.registry.comparators.get(&id).map(Arc::as_ref)
     }
 
     pub(crate) fn affected(&self, seeds: impl IntoIterator<Item = NodeId>) -> BTreeSet<NodeId> {

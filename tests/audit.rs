@@ -1,10 +1,9 @@
 use graphwright::{
-    Engine, GraphBuilder, ModelDefinition, Result,
-    audit::{Comparison, Status},
+    Engine, Result,
+    audit::{Comparators, Comparison, Status, ValueComparison},
     engine::{ExecutionSettings, Outcome, Retention, Snapshot},
     module,
     persistence::write_json,
-    value::ValueComparison,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -123,39 +122,43 @@ fn not_a_number() -> f64 {
     f64::NAN
 }
 
-/// Reading with an application comparator for measurements.
-struct ComparedReading(Reading);
-
-impl ModelDefinition for ComparedReading {
-    type Config = ();
-
-    fn build(g: &mut GraphBuilder, (): ()) -> Result<Self> {
-        g.register_comparator::<Measurement>(|a, b| {
-            let delta = (a.amount - b.amount).abs();
-            let detail = serde_json::json!({ "ids": [a.id, b.id], "absolute_delta": delta });
-            if a.id != b.id || delta > 0.1 {
-                ValueComparison::Different(detail)
-            } else if delta == 0.0 {
-                ValueComparison::Equal
-            } else {
-                ValueComparison::WithinTolerance(detail)
-            }
-        });
-        Ok(Self(Reading::build(g)?))
-    }
+fn measurement_comparators() -> Comparators {
+    Comparators::new().with(|a: &Measurement, b: &Measurement| {
+        let delta = (a.amount - b.amount).abs();
+        let detail = serde_json::json!({ "ids": [a.id, b.id], "absolute_delta": delta });
+        if a.id != b.id || delta > 0.1 {
+            ValueComparison::Different(detail)
+        } else if delta == 0.0 {
+            ValueComparison::Equal
+        } else {
+            ValueComparison::WithinTolerance(detail)
+        }
+    })
 }
 
 #[test]
 fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
     let engine = Engine::new();
-    let base = engine.create::<ComparedReading>(())?;
-    let (graph, model) = (base.graph(), &base.model().0);
+    let base = engine.create::<Reading>(())?;
+    let (graph, model) = (base.graph(), base.model());
     let baseline = engine.run_all(&base)?;
     let edited = engine.edit(&base, |tx| tx.set(model.amount, 10.05))?;
     let candidate = engine.run_all(&edited)?;
     let id = graph.node_id(model.measurement)?;
-    let report = baseline.compare(&candidate)?;
+    assert_eq!(baseline.get(model.measurement)?.amount, 10.0);
+    let comparators = measurement_comparators();
+    let options = Comparison {
+        comparators: Some(&comparators),
+        ..Comparison::default()
+    };
+    let report = baseline.compare_with(&candidate, options)?;
     assert_eq!(report.nodes[id].status, Status::WithinTolerance);
+    // Without a comparator, equal encodings are equal values.
+    assert_eq!(
+        baseline.compare(&candidate)?.nodes[id].status,
+        Status::Changed
+    );
+    assert_eq!(baseline.compare(&baseline)?.nodes[id].status, Status::Equal);
     assert_eq!(
         report.first_divergences(),
         &[graph.node_id(model.amount)?.clone()].into()
@@ -167,10 +170,7 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
         Some(serde_json::Value::Null)
     );
     assert_eq!(
-        saved
-            .compare_using(candidate.archive(), graph, Comparison::default())?
-            .nodes[id]
-            .status,
+        saved.compare_with(candidate.archive(), options)?.nodes[id].status,
         Status::WithinTolerance
     );
     assert_eq!(
@@ -181,23 +181,6 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
     historical.format_version = 1;
     historical.check_format()?;
     assert!(historical.compare(candidate.archive()).is_err());
-
-    // Without a comparator, equal encodings are equal values.
-    let serde_only = engine.create::<Reading>(())?;
-    let run = engine.run_all(&serde_only)?;
-    assert_eq!(run.get(serde_only.model().measurement)?.amount, 10.0);
-    assert_eq!(run.compare(&run)?.nodes[id].status, Status::Equal);
-    assert_eq!(
-        saved
-            .compare_using(
-                candidate.archive(),
-                serde_only.graph(),
-                Comparison::default()
-            )?
-            .nodes[id]
-            .status,
-        Status::Changed
-    );
 
     assert_eq!(
         saved.compare(candidate.archive())?.nodes[graph.node_id(model.nan)?].status,

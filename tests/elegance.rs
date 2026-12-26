@@ -1,10 +1,9 @@
 use graphwright::{
-    Engine, Error, ExecutionContext, Graph, Result,
-    audit::{FloatTolerance, RunComparison, Status},
+    Engine, Error, ExecutionContext, Result,
+    audit::{Comparators, FloatTolerance, RunComparison, Status, ValueComparison},
     engine::{Outcome, RerunOptions, Retention, RunMode, Snapshot},
     module,
     persistence::{MigrationRegistry, ScenarioArtifact, read_json, write_json_new},
-    value::ValueComparison,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -316,21 +315,18 @@ fn recorded_runs_survive_migration_and_compare_in_a_separate_process() -> Result
             Some(serde_json::json!(16.125))
         );
     }
-    let (graph, _) = Graph::build(|builder| {
-        builder.register_comparator::<f64>(|before, after| {
-            let detail = serde_json::json!({ "ledger_difference": after - before });
-            if before == after {
-                ValueComparison::Equal
-            } else {
-                ValueComparison::WithinTolerance(detail)
-            }
-        });
-        Current::build(builder, (16,))
-    })?;
+    let comparators = Comparators::new().with(|before: &f64, after: &f64| {
+        let detail = serde_json::json!({ "ledger_difference": after - before });
+        if before == after {
+            ValueComparison::Equal
+        } else {
+            ValueComparison::WithinTolerance(detail)
+        }
+    });
     let structured = baseline.compare_run(
         current,
         RunComparison {
-            graph: Some(&graph),
+            comparators: Some(&comparators),
             ..RunComparison::default()
         },
     )?;

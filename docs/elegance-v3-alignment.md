@@ -28,6 +28,7 @@
 | `define_report`, `try_define_report`, `try_define_error_report` | Use `define`, `try_define` or `try_define_error`. Each accepts a value or a `Computed<T>`. |
 | egui `Frame`, `with_ui`, layout adapters and `gw.ui` | `ModelUi` is the only handle. Use native egui containers and pass the current `ui` to each control. |
 | `text_editors!`, `DefaultEditor`, `edit_param(s)` | Choose the editor at the call: `gw.text`, `gw.checkbox`, `gw.select` or `gw.editor(param)`. |
+| `GraphBuilder::register_comparator`, `Snapshot::compare_using`, `RunComparison::graph` | Pass `Comparators` in `Comparison` or `RunComparison`. |
 | `memory_usage` and size estimators | Removed. `Engine::cached_entry_count` reports the cache size, and execution records show what was reused. |
 | `ScenarioArtifact::import_v1` | Removed with model format 1. |
 

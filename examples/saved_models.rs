@@ -212,8 +212,8 @@ fn compare(
     let difference = baseline.compare_run(
         candidate,
         RunComparison {
-            graph: Some(rerun.execution.graph()),
             float_tolerance: tolerance,
+            ..RunComparison::default()
         },
     )?;
     let revision = rerun.model.revision()?;

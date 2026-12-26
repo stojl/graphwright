@@ -1,15 +1,20 @@
 //! Dependency-aware comparison across executions and structural revisions.
 
 use crate::{
-    Graph, ModuleId, NodeId, Result,
+    ModuleId, NodeId, Result, Value,
     engine::{NodeRecord, Outcome, SNAPSHOT_FORMAT, Snapshot, history::compatible_value},
     graph::{BuildCompatibility, GraphRevision, NodeDescription},
     query,
-    value::ValueComparison,
+    value::{Erased, ErasedCodec, downcast},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    any::TypeId,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt,
+    sync::LazyLock,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
@@ -60,18 +65,164 @@ pub enum Alignment {
     StableKeys,
 }
 
-/// Scope and alignment of a comparison. Defaults to whole graphs of one lineage.
+/// The outcome of comparing two values, with details for the report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ValueComparison {
+    Equal,
+    WithinTolerance(Json),
+    Different(Json),
+}
+
+impl ValueComparison {
+    /// Compare canonical encodings of a type without its own comparator.
+    pub(crate) fn of_encoded(baseline: &Json, candidate: &Json) -> Self {
+        if baseline == candidate {
+            Self::Equal
+        } else {
+            Self::Different(serde_json::json!({ "baseline": baseline, "candidate": candidate }))
+        }
+    }
+}
+
+type Compare = dyn Fn(&Erased, &Erased) -> Result<ValueComparison> + Send + Sync;
+
+struct Comparator {
+    codec: Option<ErasedCodec>,
+    compare: Box<Compare>,
+}
+
+/// How to compare values of particular types. Other types use exact equality
+/// for primitives and equality of their encodings otherwise.
+///
+/// Saved values are matched by schema, so comparing them needs no graph.
+///
+/// ```
+/// use graphwright::audit::{Comparators, Comparison, ValueComparison};
+///
+/// let comparators = Comparators::new().with(|before: &f64, after: &f64| {
+///     let change = after - before;
+///     if change == 0.0 {
+///         ValueComparison::Equal
+///     } else if change.abs() < 0.01 {
+///         ValueComparison::WithinTolerance(change.into())
+///     } else {
+///         ValueComparison::Different(change.into())
+///     }
+/// });
+/// let options = Comparison {
+///     comparators: Some(&comparators),
+///     ..Comparison::default()
+/// };
+/// ```
+#[derive(Default)]
+pub struct Comparators(HashMap<TypeId, Comparator>);
+
+impl fmt::Debug for Comparators {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("Comparators")
+            .field("types", &self.0.len())
+            .finish()
+    }
+}
+
+static PRIMITIVES: LazyLock<Comparators> = LazyLock::new(Comparators::primitives);
+
+pub(crate) fn primitive_codecs() -> impl Iterator<Item = (TypeId, ErasedCodec)> {
+    PRIMITIVES
+        .0
+        .iter()
+        .filter_map(|(id, known)| Some((*id, known.codec.clone()?)))
+}
+
+impl Comparators {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Compare values of type `T` with this function, replacing any earlier one.
+    pub fn with<T: Value>(
+        mut self,
+        compare: impl Fn(&T, &T) -> ValueComparison + Send + Sync + 'static,
+    ) -> Self {
+        self.insert(move |a, b| Ok(compare(a, b)));
+        self
+    }
+
+    fn insert<T: Value>(
+        &mut self,
+        compare: impl Fn(&T, &T) -> Result<ValueComparison> + Send + Sync + 'static,
+    ) {
+        self.0.insert(
+            TypeId::of::<T>(),
+            Comparator {
+                codec: T::codec().map(ErasedCodec::new),
+                compare: Box::new(move |a, b| compare(downcast(a)?, downcast(b)?)),
+            },
+        );
+    }
+
+    fn primitives() -> Self {
+        let mut known = Self::new();
+        macro_rules! exact {
+            ($($ty:ty),+ $(,)?) => {$(known.primitive::<$ty>(PartialEq::eq);)+};
+        }
+        exact!((), bool, String, char, Json);
+        exact!(
+            u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
+        );
+        known.primitive::<f32>(|a, b| a == b || (a.is_nan() && b.is_nan()));
+        known.primitive::<f64>(|a, b| a == b || (a.is_nan() && b.is_nan()));
+        known
+    }
+
+    fn primitive<T: Value>(&mut self, equal: fn(&T, &T) -> bool) {
+        let codec = T::codec().expect("primitives are persistent");
+        self.insert(move |a: &T, b: &T| {
+            if equal(a, b) {
+                return Ok(ValueComparison::Equal);
+            }
+            Ok(ValueComparison::Different(serde_json::json!({
+                "baseline": codec.encode(a)?,
+                "candidate": codec.encode(b)?,
+            })))
+        });
+    }
+
+    /// The application's comparator for a type, or the one for a primitive.
+    pub(crate) fn for_type(custom: Option<&Self>, id: TypeId) -> Option<&Compare> {
+        let known = custom.and_then(|custom| custom.0.get(&id));
+        let known = known.or_else(|| PRIMITIVES.0.get(&id))?;
+        Some(known.compare.as_ref())
+    }
+
+    /// As [`Self::for_type`], for values known only by their schema.
+    pub(crate) fn for_schema<'a>(
+        custom: Option<&'a Self>,
+        schema: &str,
+    ) -> Option<(&'a ErasedCodec, &'a Compare)> {
+        let find = |known: &'a Self| {
+            known.0.values().find_map(|known| {
+                let codec = known.codec.as_ref()?;
+                (codec.schema == schema).then_some((codec, known.compare.as_ref()))
+            })
+        };
+        custom.and_then(find).or_else(|| find(&PRIMITIVES))
+    }
+}
+
+/// Scope, alignment and value policy of a comparison. Defaults to exact
+/// comparison of whole graphs of one lineage.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Comparison<'a> {
     pub module: Option<&'a ModuleId>,
     pub alignment: Alignment,
+    pub comparators: Option<&'a Comparators>,
 }
 
 /// Comparison policy for a saved run. Defaults to exact comparison.
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct RunComparison<'a> {
-    /// Compatible domain codecs and application comparators from current code.
-    pub graph: Option<&'a Graph>,
+    pub comparators: Option<&'a Comparators>,
     pub float_tolerance: Option<FloatTolerance>,
 }
 
@@ -237,6 +388,7 @@ fn compare_inner(
     Comparison {
         module: scope,
         alignment,
+        comparators: _,
     }: Comparison<'_>,
     selected: Option<Selected<'_>>,
     compare_values: impl Fn(&NodeId, &NodeId) -> Result<Option<ValueComparison>>,

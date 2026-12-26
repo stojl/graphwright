@@ -1,12 +1,12 @@
-//! Heterogeneous values, persistent schemas, and type-specific comparison.
+//! Heterogeneous values and their persistent schemas.
 
 use crate::{Result, query};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use std::{
     any::{Any, TypeId, type_name},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 /// Opt in for a type whose observable computational contents stay immutable
@@ -413,27 +413,6 @@ impl<A: Value, B: Value, C: Value> Value for (A, B, C) {
 
 pub(crate) type Erased = Arc<dyn Any + Send + Sync>;
 
-/// The outcome of a domain or primitive comparison used for reporting.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ValueComparison {
-    Equal,
-    WithinTolerance(Json),
-    Different(Json),
-}
-
-impl ValueComparison {
-    /// Compare canonical encodings of a type without its own comparator.
-    pub(crate) fn of_encoded(baseline: &Json, candidate: &Json) -> Self {
-        if baseline == candidate {
-            Self::Equal
-        } else {
-            Self::Different(serde_json::json!({ "baseline": baseline, "candidate": candidate }))
-        }
-    }
-}
-
-pub(crate) type Compare = dyn Fn(&Erased, &Erased) -> Result<ValueComparison> + Send + Sync;
-
 /// A codec for a value whose type is known only to its graph.
 #[derive(Clone)]
 pub(crate) struct ErasedCodec {
@@ -443,7 +422,7 @@ pub(crate) struct ErasedCodec {
 }
 
 impl ErasedCodec {
-    fn new<T: Value>(codec: Codec<T>) -> Self {
+    pub fn new<T: Value>(codec: Codec<T>) -> Self {
         let Codec {
             schema,
             encode,
@@ -471,72 +450,23 @@ pub(crate) fn downcast<T: Value>(value: &Erased) -> Result<&T> {
         .ok_or_else(|| query(format!("expected {}", type_name::<T>())))
 }
 
-/// The codecs and comparators of the types used in one graph.
-#[derive(Clone)]
+/// The codecs of the types used in one graph.
 pub(crate) struct Registry {
     pub(crate) codecs: HashMap<TypeId, ErasedCodec>,
-    pub(crate) comparators: HashMap<TypeId, Arc<Compare>>,
     described: HashSet<TypeId>,
 }
 
-static BUILTINS: LazyLock<Registry> = LazyLock::new(Registry::primitives);
-
 impl Default for Registry {
     fn default() -> Self {
-        BUILTINS.clone()
+        let codecs: HashMap<_, _> = crate::audit::primitive_codecs().collect();
+        Self {
+            described: codecs.keys().copied().collect(),
+            codecs,
+        }
     }
 }
 
 impl Registry {
-    fn primitives() -> Self {
-        let mut registry = Self {
-            codecs: HashMap::new(),
-            comparators: HashMap::new(),
-            described: HashSet::new(),
-        };
-        macro_rules! exact {
-            ($($ty:ty),+ $(,)?) => {$(registry.primitive::<$ty>(PartialEq::eq);)+};
-        }
-        exact!(
-            (),
-            bool,
-            String,
-            char,
-            Json,
-            u8,
-            u16,
-            u32,
-            u64,
-            u128,
-            usize,
-            i8,
-            i16,
-            i32,
-            i64,
-            i128,
-            isize,
-        );
-        registry.primitive::<f32>(|a, b| a == b || (a.is_nan() && b.is_nan()));
-        registry.primitive::<f64>(|a, b| a == b || (a.is_nan() && b.is_nan()));
-        registry
-    }
-
-    fn primitive<T: Value>(&mut self, equal: fn(&T, &T) -> bool) {
-        let codec = T::codec().expect("primitives are persistent");
-        self.described.insert(TypeId::of::<T>());
-        self.codecs
-            .insert(TypeId::of::<T>(), ErasedCodec::new(codec.clone()));
-        self.register_comparator(move |a: &T, b: &T| {
-            if equal(a, b) {
-                return Ok(ValueComparison::Equal);
-            }
-            Ok(ValueComparison::Different(serde_json::json!({
-                "baseline": codec.encode(a)?,
-                "candidate": codec.encode(b)?,
-            })))
-        });
-    }
-
     /// Add the codec of a type used in the graph. Schemas identify a type, so
     /// two types in one graph cannot share one.
     pub(crate) fn describe<T: Value>(&mut self) -> Result<()> {
@@ -562,25 +492,5 @@ impl Registry {
         self.codecs
             .insert(TypeId::of::<T>(), ErasedCodec::new(codec));
         Ok(())
-    }
-
-    pub(crate) fn register_comparator<T: Value>(
-        &mut self,
-        compare: impl Fn(&T, &T) -> Result<ValueComparison> + Send + Sync + 'static,
-    ) {
-        self.comparators.insert(
-            TypeId::of::<T>(),
-            Arc::new(move |a, b| compare(downcast(a)?, downcast(b)?)),
-        );
-    }
-
-    pub(crate) fn builtin_comparison(
-        schema: &str,
-    ) -> Option<(&'static ErasedCodec, &'static Compare)> {
-        let (ty, codec) = BUILTINS
-            .codecs
-            .iter()
-            .find(|(_, codec)| codec.schema == schema)?;
-        Some((codec, BUILTINS.comparators.get(ty)?.as_ref()))
     }
 }

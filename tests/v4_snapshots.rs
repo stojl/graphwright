@@ -187,8 +187,7 @@ fn sweep_keeps_case_order_and_agrees_with_independent_evaluation() -> Result<()>
 fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result<()> {
     use graphwright::{
         Computed, Diagnostic, Value,
-        audit::{Alignment, Comparison, Status},
-        value::ValueComparison,
+        audit::{Alignment, Comparators, Comparison, Status, ValueComparison},
     };
     struct Opaque(i64);
     impl Value for Opaque {}
@@ -201,13 +200,6 @@ fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result
         type Config = ();
         fn build(builder: &mut graphwright::GraphBuilder, (): ()) -> Result<Self> {
             let root = builder.root("report", "Report", "report")?;
-            builder.register_comparator::<Opaque>(|a, b| {
-                if a.0 == b.0 {
-                    ValueComparison::Equal
-                } else {
-                    ValueComparison::Different(serde_json::json!([a.0, b.0]))
-                }
-            });
             let amount = builder.param(
                 &root,
                 "amount",
@@ -255,8 +247,24 @@ fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result
         clean.record(node)?.diagnostics
     );
     let id = base.graph().node_id(node)?;
-    assert_eq!(next.compare(&clean)?.nodes[id].status, Status::Equal);
-    let differences = original.compare(&next)?;
+    let comparators = Comparators::new().with(|a: &Opaque, b: &Opaque| {
+        if a.0 == b.0 {
+            ValueComparison::Equal
+        } else {
+            ValueComparison::Different(serde_json::json!([a.0, b.0]))
+        }
+    });
+    let options = Comparison {
+        comparators: Some(&comparators),
+        ..Comparison::default()
+    };
+    assert_eq!(
+        next.compare_with(&clean, options)?.nodes[id].status,
+        Status::Equal
+    );
+    // Without a comparator or an encoding there is nothing to compare.
+    assert_eq!(next.compare(&clean)?.nodes[id].status, Status::Unavailable);
+    let differences = original.compare_with(&next, options)?;
     assert_eq!(differences.nodes[id].status, Status::Changed);
     assert!(differences.nodes[id].diagnostics_changed);
     assert_eq!(engine.cached_entry_count()?, 1);
@@ -274,7 +282,7 @@ fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result
                 &other_run,
                 Comparison {
                     alignment: Alignment::StableKeys,
-                    ..Comparison::default()
+                    ..options
                 },
             )?
             .nodes[id]

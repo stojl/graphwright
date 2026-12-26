@@ -8,13 +8,13 @@ use super::{
 use crate::identity::occurrence;
 use crate::{
     Graph, Node, NodeId, Result, Value,
-    audit::{self, Comparison, Report, RunComparison},
+    audit::{self, Comparators, Comparison, Report, RunComparison, ValueComparison},
     graph::{
         Computation, ComputedValue, Description, Diagnostic, GraphRevision, GraphRevisionId,
         OperationFailure, OperationSignature,
     },
     query,
-    value::{Compare, Erased, ErasedCodec, Registry, ValueComparison, downcast},
+    value::{Erased, downcast},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -330,38 +330,19 @@ impl Snapshot {
             .count()
     }
 
-    /// Compare saved results. Types without a comparator are equal when their
-    /// encodings are. Use [Self::compare_using] for application comparators.
+    /// Compare saved results exactly. Domain types are equal when their
+    /// encodings are.
     pub fn compare(&self, candidate: &Self) -> Result<Report> {
         self.compare_with(candidate, Comparison::default())
     }
 
     pub fn compare_with(&self, candidate: &Self, options: Comparison<'_>) -> Result<Report> {
-        self.compare_saved(candidate, options, None)
-    }
-
-    /// Compare saved results using codecs and comparators from a compatible graph.
-    pub fn compare_using(
-        &self,
-        candidate: &Self,
-        graph: &Graph,
-        options: Comparison<'_>,
-    ) -> Result<Report> {
-        self.compare_saved(candidate, options, Some(graph))
-    }
-
-    fn compare_saved(
-        &self,
-        candidate: &Self,
-        options: Comparison<'_>,
-        graph: Option<&Graph>,
-    ) -> Result<Report> {
         let policy = RunComparison {
-            graph,
+            comparators: options.comparators,
             float_tolerance: None,
         };
         audit::compare(self, candidate, options, |old, new| {
-            self.compare_value(candidate, old, new, &policy)
+            self.compare_value(candidate, old, new, policy)
         })
     }
 
@@ -399,7 +380,7 @@ impl Snapshot {
             self,
             candidate,
             audit::Selected { targets, mappings },
-            |old, new| self.compare_value(candidate, old, new, &policy),
+            |old, new| self.compare_value(candidate, old, new, policy),
         )
     }
 
@@ -408,7 +389,7 @@ impl Snapshot {
         candidate: &Self,
         old: &NodeId,
         new: &NodeId,
-        policy: &RunComparison<'_>,
+        policy: RunComparison<'_>,
     ) -> Result<Option<ValueComparison>> {
         let Some((before, after)) = self
             .verified_value(old)?
@@ -417,11 +398,8 @@ impl Snapshot {
             return Ok(None);
         };
         let schema = candidate.graph.nodes[new].schema.as_deref();
-        let builtin = schema.and_then(Registry::builtin_comparison);
-        let comparison = policy
-            .graph
-            .and_then(|graph| compatible_comparison(graph, candidate, new))
-            .or(builtin);
+        let comparison =
+            schema.and_then(|schema| Comparators::for_schema(policy.comparators, schema));
         let raw = || serde_json::json!({ "baseline": before, "candidate": after });
         let Some((codec, compare)) = comparison else {
             return Ok(Some(ValueComparison::of_encoded(before, after)));
@@ -464,21 +442,6 @@ fn value_fingerprint(
         value,
     ))?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
-}
-
-fn compatible_comparison<'a>(
-    graph: &'a Graph,
-    snapshot: &Snapshot,
-    id: &NodeId,
-) -> Option<(&'a ErasedCodec, &'a Compare)> {
-    let schema = snapshot.graph.nodes[id].schema.as_ref()?;
-    graph.description().nodes.get(id)?;
-    let node = graph.compiled(id);
-    let codec = node
-        .codec
-        .as_ref()
-        .filter(|codec| &codec.schema == schema)?;
-    Some((codec, graph.comparator(node.type_id)?))
 }
 
 #[derive(Clone)]
@@ -710,8 +673,9 @@ impl Execution {
         audit::compare(&baseline, &next, options, |id, _| {
             let before_type = self.graph.compiled(id).type_id;
             let after_type = candidate.graph.compiled(id).type_id;
+            let compare = Comparators::for_type(options.comparators, after_type);
             if before_type == after_type
-                && let Some(compare) = candidate.graph.comparator(after_type)
+                && let Some(compare) = compare
                 && let Some((a, b)) = self.values.get(id).zip(candidate.values.get(id))
             {
                 return compare(a, b).map(Some);
@@ -729,7 +693,7 @@ impl Execution {
             let (Ok(before), Ok(after)) = (before_codec.encode(before), codec.encode(after)) else {
                 return Ok(None);
             };
-            match candidate.graph.comparator(after_type) {
+            match compare {
                 Some(compare) => compare(&codec.decode(&before)?, &codec.decode(&after)?),
                 None => Ok(ValueComparison::of_encoded(&before, &after)),
             }
