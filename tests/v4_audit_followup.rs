@@ -1,6 +1,6 @@
 use graphwright::{
-    Engine, Error, ExecutionContext, GraphBuilder, ModelDefinition, Node, Param, Result, Targets,
-    Value,
+    Codec, Engine, Error, ExecutionContext, GraphBuilder, ModelDefinition, Node, Param, Result,
+    Targets, Value,
     engine::{
         MigrationRegistry, Outcome, ParamMigrationKind, ParamRecord, ParamRecordState, Retention,
         SourceKind,
@@ -371,12 +371,19 @@ fn evicted_and_unretained_values_are_released() -> Result<()> {
 
 #[derive(Debug, PartialEq)]
 struct ArchiveValue(u64);
-impl Value for ArchiveValue {}
+static ARCHIVE_ENCODINGS: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Default)]
-struct ArchiveCounts {
-    computed: AtomicUsize,
-    encoded: AtomicUsize,
+impl Value for ArchiveValue {
+    fn codec() -> Option<Codec<Self>> {
+        Some(Codec::new(
+            "archive-value@1",
+            |value: &Self| {
+                ARCHIVE_ENCODINGS.fetch_add(1, Ordering::SeqCst);
+                Ok(value.0.into())
+            },
+            |json| Ok(Self(json.as_u64().unwrap())),
+        ))
+    }
 }
 
 struct ArchiveModel(Node<ArchiveValue>);
@@ -385,30 +392,21 @@ impl ModelDefinition for ArchiveModel {
     type Config = ();
 
     fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
-        let counts = builder.context().resource::<Arc<ArchiveCounts>>()?;
-        let encoder = counts.clone();
-        builder.register_codec::<ArchiveValue>(
-            "archive-value@1",
-            move |value| {
-                encoder.encoded.fetch_add(1, Ordering::SeqCst);
-                Ok(value.0.into())
-            },
-            |json| Ok(ArchiveValue(json.as_u64().unwrap())),
-        )?;
+        let counts = builder.context().resource::<Arc<AtomicUsize>>()?;
         let root = builder.root("archive", "Archive", "archive-model")?;
         Ok(Self(builder.compute(
             &root,
             "value",
             NodeOptions::new("get@1"),
             (),
-            move || ArchiveValue(counts.computed.fetch_add(1, Ordering::SeqCst) as u64 + 1),
+            move || ArchiveValue(counts.fetch_add(1, Ordering::SeqCst) as u64 + 1),
         )?))
     }
 }
 
 #[test]
 fn archive_encodes_recorded_values_on_demand_without_evaluation() -> Result<()> {
-    let counts = Arc::new(ArchiveCounts::default());
+    let counts = Arc::new(AtomicUsize::new(0));
     let engine =
         Engine::with_context(ExecutionContext::new().with_resource(counts.clone(), "counting@1")?);
     let model = engine.create::<ArchiveModel>(())?;
@@ -419,8 +417,8 @@ fn archive_encodes_recorded_values_on_demand_without_evaluation() -> Result<()> 
     assert_eq!(warm.record(target)?.outcome, Outcome::Reused);
     assert_eq!(warm.get(target)?, &ArchiveValue(1));
     assert!(warm.evidence().records[id].value.is_none());
-    assert_eq!(counts.encoded.load(Ordering::SeqCst), 0);
-    assert_eq!(counts.computed.load(Ordering::SeqCst), 1);
+    assert_eq!(ARCHIVE_ENCODINGS.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.load(Ordering::SeqCst), 1);
     let cold = engine.edit(&model, |tx| tx.invalidate(target))?;
     assert_eq!(
         engine.evaluate(&cold, target)?.get(target)?,
@@ -438,16 +436,16 @@ fn archive_encodes_recorded_values_on_demand_without_evaluation() -> Result<()> 
         first.record(target)?.provenance
     );
     assert_eq!(warm.clone().archive(), warm.archive());
-    assert_eq!(counts.encoded.load(Ordering::SeqCst), 1);
-    assert_eq!(counts.computed.load(Ordering::SeqCst), 2);
+    assert_eq!(ARCHIVE_ENCODINGS.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.load(Ordering::SeqCst), 2);
 
     Ok(())
 }
 
-#[derive(Debug, thiserror::Error, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error, Serialize, Deserialize, PartialEq, Eq, Value)]
+#[graph(schema = "domain-error@1")]
 #[error("domain error {0}")]
 struct DomainError(u32);
-impl Value for DomainError {}
 
 #[derive(Debug, thiserror::Error)]
 #[error("reading the file failed")]
@@ -467,7 +465,6 @@ impl ModelDefinition for FailureModel {
         let root = builder.root("failure", "Failure", "failure-model")?;
         let io = builder.reserve(&root, "io", "io", NodeOptions::new("read@1"))?;
         let domain = builder.reserve(&root, "domain", "domain", NodeOptions::new("domain@1"))?;
-        builder.register::<DomainError>("domain-error@1")?;
         let io_attempts = AtomicUsize::new(0);
         builder.try_define_error(io, (), move || {
             if io_attempts.fetch_add(1, Ordering::SeqCst) == 0 {

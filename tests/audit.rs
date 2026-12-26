@@ -93,13 +93,12 @@ fn fallible_nodes_preserve_diagnostics_and_block_only_their_consumers() -> Resul
     Ok(())
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, graphwright::Value)]
+#[graph(schema = "measurement@1")]
 struct Measurement {
     id: u32,
     amount: f64,
 }
-
-impl graphwright::Value for Measurement {}
 
 fn value(amount: &f64) -> Measurement {
     Measurement {
@@ -131,11 +130,6 @@ impl ModelDefinition for ComparedReading {
     type Config = ();
 
     fn build(g: &mut GraphBuilder, (): ()) -> Result<Self> {
-        g.register_codec::<Measurement>(
-            "measurement@1",
-            |measurement| Ok(serde_json::to_value(measurement)?),
-            |json| Ok(serde_json::from_value(json.clone())?),
-        )?;
         g.register_comparator::<Measurement>(|a, b| {
             let delta = (a.amount - b.amount).abs();
             let detail = serde_json::json!({ "ids": [a.id, b.id], "absolute_delta": delta });
@@ -147,17 +141,6 @@ impl ModelDefinition for ComparedReading {
                 ValueComparison::WithinTolerance(detail)
             }
         });
-        Ok(Self(Reading::build(g)?))
-    }
-}
-
-struct SerdeReading(Reading);
-
-impl ModelDefinition for SerdeReading {
-    type Config = ();
-
-    fn build(g: &mut GraphBuilder, (): ()) -> Result<Self> {
-        g.register::<Measurement>("measurement@1")?;
         Ok(Self(Reading::build(g)?))
     }
 }
@@ -200,9 +183,9 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
     assert!(historical.compare(candidate.archive()).is_err());
 
     // Without a comparator, equal encodings are equal values.
-    let serde_only = engine.create::<SerdeReading>(())?;
+    let serde_only = engine.create::<Reading>(())?;
     let run = engine.run_all(&serde_only)?;
-    assert_eq!(run.get(serde_only.model().0.measurement)?.amount, 10.0);
+    assert_eq!(run.get(serde_only.model().measurement)?.amount, 10.0);
     assert_eq!(run.compare(&run)?.nodes[id].status, Status::Equal);
     assert_eq!(
         saved

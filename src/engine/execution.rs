@@ -14,7 +14,7 @@ use crate::{
         OperationFailure, OperationSignature,
     },
     query,
-    value::{Codec, Compare, Erased, Registry, ValueComparison, downcast},
+    value::{Compare, Erased, ErasedCodec, Registry, ValueComparison, downcast},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -470,7 +470,7 @@ fn compatible_comparison<'a>(
     graph: &'a Graph,
     snapshot: &Snapshot,
     id: &NodeId,
-) -> Option<(&'a Codec, &'a Compare)> {
+) -> Option<(&'a ErasedCodec, &'a Compare)> {
     let schema = snapshot.graph.nodes[id].schema.as_ref()?;
     graph.description().nodes.get(id)?;
     let node = graph.compiled(id);
@@ -622,7 +622,7 @@ impl Execution {
                     Err(error) => record.error_encoding_error = Some(error.to_string()),
                 }
             } else {
-                record.error_encoding_error = Some("no registered codec for typed error".into());
+                record.error_encoding_error = Some("the error's type has no schema".into());
             }
         }
     }

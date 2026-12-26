@@ -1,6 +1,10 @@
-use graphwright::{Engine, Error, Graph, KeyedList, ModelDefinition, Result, Value, module};
+use graphwright::{Codec, Engine, Error, KeyedList, ModelDefinition, Result, Value, module};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use serde_json::{Value as Json, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, Value)]
 #[graph(schema = "test-quantity@1")]
@@ -71,37 +75,78 @@ fn derived_schemas_and_metadata_for_both_macro_root_shapes() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn manual_codecs_remain_available_to_macro_roots() -> Result<()> {
-    struct Custom(u32);
-    impl Value for Custom {}
+/// Encoded as text rather than with Serde.
+struct Custom(u32);
 
+impl Value for Custom {
+    fn codec() -> Option<Codec<Self>> {
+        Some(Codec::new(
+            "test-manual@1",
+            |value: &Self| Ok(value.0.to_string().into()),
+            |json| {
+                json.as_str()
+                    .and_then(|value| value.parse().ok())
+                    .map(Self)
+                    .ok_or_else(|| Error::State("expected an encoded quantity".into()))
+            },
+        ))
+    }
+}
+
+#[test]
+fn types_can_supply_their_own_codec() -> Result<()> {
     module! {
         ManualRoot() {
             pub param custom: Custom = Custom(42);
         }
     }
 
-    let (graph, root) = Graph::build(|builder| {
-        builder.register_codec::<Custom>(
-            "test-manual@1",
-            |value| Ok(value.0.to_string().into()),
-            |encoded| {
-                let value = encoded
-                    .as_str()
-                    .and_then(|value| value.parse().ok())
-                    .ok_or_else(|| Error::State("expected an encoded quantity".into()))?;
-                Ok(Custom(value))
-            },
-        )?;
-        ManualRoot::build(builder)
-    })?;
-    let description = graph.inspect_node(root.custom)?;
+    let engine = Engine::new();
+    let scenario = engine.create::<ManualRoot>(())?;
+    let custom = scenario.model().custom;
+    let description = scenario.graph().inspect_node(custom)?;
     assert_eq!(description.schema.as_deref(), Some("test-manual@1"));
     assert_eq!(
         description.param.as_ref().unwrap().default,
         Some("42".into())
     );
+    let scenario = engine.edit(&scenario, |tx| tx.set(custom, Custom(43)))?;
+    let restored = engine.restore::<ManualRoot>(&engine.save(&scenario)?)?;
+    assert_eq!(restored.get(restored.model().custom)?.0, 43);
+    Ok(())
+}
+
+#[test]
+fn params_without_a_schema_are_rejected_when_the_model_is_created() -> Result<()> {
+    #[derive(Value)]
+    struct Opaque;
+
+    module! {
+        OpaqueParam() {
+            pub param quantity: u32 = 1;
+            pub param opaque: Vec<Opaque> = vec![];
+        }
+    }
+    module! {
+        OpaqueNode() {
+            param quantity: u32 = 1;
+            pub node opaque: Opaque = opaque(quantity);
+        }
+    }
+    fn opaque(_: &u32) -> Opaque {
+        Opaque
+    }
+
+    let engine = Engine::new();
+    let Err(Error::Build(message)) = engine.create::<OpaqueParam>(()) else {
+        panic!("accepted a param that cannot be saved");
+    };
+    assert!(message.contains("param opaque"), "{message}");
+    assert!(message.contains("Opaque>"), "{message}");
+
+    let scenario = engine.create::<OpaqueNode>(())?;
+    engine.evaluate(&scenario, scenario.model().opaque)?;
+    engine.restore::<OpaqueNode>(&engine.save(&scenario)?)?;
     Ok(())
 }
 
@@ -146,23 +191,62 @@ fn containers_of_derived_values_round_trip_without_registration() -> Result<()> 
     Ok(())
 }
 
+fn round_trip<T: Value + PartialEq + std::fmt::Debug>(value: T, schema: &str, json: Json) {
+    let codec = T::codec().expect("persistent contents");
+    assert_eq!(codec.schema(), schema);
+    assert_eq!(codec.encode(&value).unwrap(), json);
+    assert_eq!(codec.decode(&json).unwrap(), value);
+}
+
 #[test]
-fn explicit_codecs_take_precedence_over_derived_ones() -> Result<()> {
-    let (graph, root) = Graph::build(|builder| {
-        builder.register_codec::<Quantity>(
-            "test-explicit@1",
-            |value| Ok(format!("{} units", value.0).into()),
-            |_| Err(Error::State("not needed".into())),
-        )?;
-        DefaultRoot::build(builder)
-    })?;
-    let input = graph.inspect_node(root.input_quantity)?;
-    assert_eq!(input.schema.as_deref(), Some("test-explicit@1"));
-    assert_eq!(
-        input.param.as_ref().unwrap().default,
-        Some("2 units".into())
+fn every_container_is_persistent_when_its_contents_are() {
+    let q = "test-quantity@1";
+    round_trip(
+        [Quantity(1), Quantity(2)],
+        &format!("array<{q};2>"),
+        json!([1, 2]),
     );
-    Ok(())
+    round_trip(
+        Arc::<[Quantity]>::from(vec![Quantity(1)]),
+        &format!("slice<{q}>"),
+        json!([1]),
+    );
+    round_trip(
+        (Quantity(1), true),
+        &format!("tuple<{q},bool@1>"),
+        json!([1, true]),
+    );
+    round_trip(
+        (1_u8, Quantity(2), "x".to_owned()),
+        &format!("tuple<u8@1,{q},string@1>"),
+        json!([1, 2, "x"]),
+    );
+    round_trip(BTreeSet::from([2_u8, 1]), "set<u8@1>", json!([1, 2]));
+    round_trip(
+        BTreeMap::from([((1_u8, 2_u8), Quantity(3))]),
+        &format!("map<tuple<u8@1,u8@1>,{q}>"),
+        json!([[[1, 2], 3]]),
+    );
+    let schema = format!("result<{q},string@1>");
+    round_trip::<Result<_, String>>(Ok(Quantity(1)), &schema, json!({ "ok": 1 }));
+    round_trip::<Result<Quantity, _>>(Err("no".to_owned()), &schema, json!({ "err": "no" }));
+
+    assert!(<[u8; 2]>::codec().unwrap().decode(&json!([1])).is_err());
+    assert!(
+        <(u8, u8)>::codec()
+            .unwrap()
+            .decode(&json!([1, 2, 3]))
+            .is_err()
+    );
+    assert!(
+        BTreeSet::<u8>::codec()
+            .unwrap()
+            .decode(&json!([1, 1]))
+            .is_err()
+    );
+    let map = BTreeMap::<u8, u8>::codec().unwrap();
+    assert!(map.decode(&json!([[1, 1], [1, 2]])).is_err());
+    assert!(Vec::<&'static str>::codec().is_none());
 }
 
 /// The schema arrives through an outer macro's literal fragment.

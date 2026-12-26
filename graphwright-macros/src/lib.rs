@@ -503,18 +503,26 @@ fn expand_value(input: syn::DeriveInput) -> Result<Tokens> {
             Ok(())
         })?;
     }
+    let generic = input.generics.type_params().next().is_some()
+        || input.generics.const_params().next().is_some();
+    if let Some(schema) = schema.as_ref().filter(|_| generic) {
+        return Err(Error::new_spanned(
+            schema,
+            "each instance of a generic type needs its own schema. Implement Value::codec",
+        ));
+    }
     let name = input.ident;
     let (generics, args, bounds) = input.generics.split_for_impl();
     let gw = graphwright_path();
-    let describe = schema.map(|schema| {
+    let codec = schema.map(|schema| {
         quote! {
-            fn describe(types: &mut #gw::value::Registry) -> #gw::Result<()> {
-                types.persisted::<Self>(#schema)
+            fn codec() -> ::core::option::Option<#gw::Codec<Self>> {
+                ::core::option::Option::Some(#gw::Codec::serde(#schema))
             }
         }
     });
     Ok(quote! {
-        impl #generics #gw::Value for #name #args #bounds { #describe }
+        impl #generics #gw::Value for #name #args #bounds { #codec }
     })
 }
 

@@ -5,9 +5,8 @@ use super::{
 use crate::identity::occurrence;
 use crate::{
     build,
-    value::{Registry, ValueComparison, downcast},
+    value::{ErasedCodec, Registry, ValueComparison, downcast},
 };
-use serde::de::DeserializeOwned;
 use std::any::type_name;
 
 fn child_id(parent: &str, kind: char, key: &str) -> String {
@@ -225,50 +224,13 @@ impl GraphBuilder {
         Ok(())
     }
 
-    /// Register a schema and Serde codec. Deserialization must enforce the type's invariants.
-    pub fn register<T: Value + Serialize + DeserializeOwned>(
-        &mut self,
-        schema: &str,
-    ) -> Result<()> {
-        self.check_codec::<T>(schema)?;
-        self.registry.register::<T>(schema);
-        Ok(())
-    }
-
-    /// Register a schema and application-supplied codec for persisted values.
-    pub fn register_codec<T: Value>(
-        &mut self,
-        schema: &str,
-        encode: impl Fn(&T) -> Result<Json> + Send + Sync + 'static,
-        decode: impl Fn(&Json) -> Result<T> + Send + Sync + 'static,
-    ) -> Result<()> {
-        self.check_codec::<T>(schema)?;
-        self.registry.insert(schema, encode, decode);
-        Ok(())
-    }
-
     /// Register comparison independently of persistence support.
     pub fn register_comparator<T: Value>(
         &mut self,
         compare: impl Fn(&T, &T) -> ValueComparison + Send + Sync + 'static,
     ) {
-        self.registry.register_comparator(compare);
-    }
-
-    fn check_codec<T: Value>(&self, schema: &str) -> Result<()> {
-        let id = TypeId::of::<T>();
-        if self.registry.codecs.contains_key(&id) {
-            return Err(build(format!("duplicate codec registration for {schema}")));
-        }
-        if self
-            .registry
-            .schemas
-            .get(&id)
-            .is_some_and(|name| name == schema)
-        {
-            return Ok(());
-        }
-        self.registry.check_schema::<T>(schema)
+        self.registry
+            .register_comparator(move |a, b| Ok(compare(a, b)));
     }
 
     pub fn root(&mut self, key: &str, name: &str, definition: &str) -> Result<Module> {
@@ -965,7 +927,7 @@ impl GraphBuilder {
 
         for (index, typed) in self.entries.iter().enumerate() {
             let codec = self.registry.codecs.get(&typed.type_id).cloned();
-            let schema = self.registry.schemas.get(&typed.type_id).cloned();
+            let schema = codec.as_ref().map(|codec| codec.schema.clone());
             let id = &by_slot[index];
             match &typed.entry {
                 Pending::Port(port) => {
@@ -995,6 +957,13 @@ impl GraphBuilder {
                     }
                     metadata.schema = schema;
                     if let Some(param) = &mut metadata.param {
+                        if codec.is_none() {
+                            return Err(build(format!(
+                                "param {} has type {}, which has no schema. Derive Value with \
+                                 #[graph(schema = \"…\")], or implement Value::codec",
+                                metadata.path, typed.rust_type
+                            )));
+                        }
                         if let Some(default) = &node.default {
                             (param.default, metadata.source_encoding_error) =
                                 encode_source(default, codec.as_ref());
@@ -1090,9 +1059,9 @@ impl GraphBuilder {
     }
 }
 
-fn encode_source(value: &Erased, codec: Option<&Codec>) -> (Option<Json>, Option<String>) {
+fn encode_source(value: &Erased, codec: Option<&ErasedCodec>) -> (Option<Json>, Option<String>) {
     let Some(codec) = codec else {
-        return (None, Some("no registered codec for source value".into()));
+        return (None, Some("the source value's type has no schema".into()));
     };
     match codec.encode(value) {
         Ok(encoded) => (Some(encoded), None),

@@ -1,6 +1,6 @@
 use graphwright::{
-    Engine, Error, ExecutionContext, Graph, GraphBuilder, ModelDefinition, Node, Param, Result,
-    Targets, Value,
+    Codec, Engine, Error, ExecutionContext, Graph, GraphBuilder, ModelDefinition, Node, Param,
+    Result, Targets, Value,
     audit::{Alignment, Comparison, Status},
     engine::{Outcome, RestorePolicy, SourceKind},
     graph::{BuildCompatibility, BuildLimits, NodeOptions, ParamOptions},
@@ -311,7 +311,15 @@ fn frontiers_follow_each_dag_even_when_their_union_is_cyclic() -> Result<()> {
 #[derive(Debug)]
 struct Unencodable;
 
-impl Value for Unencodable {}
+impl Value for Unencodable {
+    fn codec() -> Option<Codec<Self>> {
+        Some(Codec::new(
+            "unencodable@1",
+            |_| Err(Error::Query("codec refused".into())),
+            |_| Err(Error::Query("codec refused".into())),
+        ))
+    }
+}
 
 impl std::fmt::Display for Unencodable {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -325,11 +333,6 @@ fn failed_error_and_source_codecs_remain_explicit_evidence() -> Result<()> {
     impl ModelDefinition for Faults {
         type Config = ();
         fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
-            builder.register_codec::<Unencodable>(
-                "unencodable@1",
-                |_| Err(Error::Query("codec refused".into())),
-                |_| Err(Error::Query("codec refused".into())),
-            )?;
             let root = builder.root("fault", "Fault", "fault")?;
             let source = builder.constant(
                 &root,

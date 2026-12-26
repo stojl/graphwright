@@ -1,5 +1,5 @@
 use graphwright::{
-    Engine, GraphBuilder, ModelDefinition, Node, Param, Result, Value,
+    Codec, Engine, GraphBuilder, ModelDefinition, Node, Param, Result, Value,
     graph::{NodeOptions, ParamOptions},
     persistence::{
         MigrationRegistry, ParamRecord, ParamRecordState, ScenarioArtifact, read_json, write_json,
@@ -82,7 +82,15 @@ fn configured_manifest_matches_reviewed_fixture() -> Result<()> {
 #[serde(try_from = "i64", into = "i64")]
 struct Balance<const SCALE: i64>(i64);
 
-impl<const SCALE: i64> Value for Balance<SCALE> {}
+impl<const SCALE: i64> Value for Balance<SCALE> {
+    fn codec() -> Option<Codec<Self>> {
+        Some(Codec::serde(if SCALE == 1 {
+            "balance-in-dollars@1"
+        } else {
+            "balance-in-cents@1"
+        }))
+    }
+}
 
 impl<const SCALE: i64> TryFrom<i64> for Balance<SCALE> {
     type Error = &'static str;
@@ -118,12 +126,6 @@ impl<const VERSION: u32, const SCALE: i64> ModelDefinition for MemberAccounts<VE
     type Config = ();
 
     fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
-        let schema = if SCALE == 1 {
-            "balance-in-dollars@1"
-        } else {
-            "balance-in-cents@1"
-        };
-        builder.register::<Balance<SCALE>>(schema)?;
         let root = builder.root("members", "Members", "member-accounts")?;
         let group = builder.collection(&root, "accounts", "accounts")?;
         let declare = |builder: &mut GraphBuilder, id, amount| {
@@ -383,7 +385,16 @@ fn atomic_save_preserves_the_existing_file_if_serialization_fails() -> Result<()
 fn encoding_limits_do_not_prevent_typed_execution_or_cache_reuse() -> Result<()> {
     #[derive(Debug, PartialEq, Eq)]
     struct RuntimeValue(u32);
-    impl Value for RuntimeValue {}
+    impl Value for RuntimeValue {
+        fn codec() -> Option<Codec<Self>> {
+            let error = |message: &str| graphwright::Error::Query(message.into());
+            Some(Codec::new(
+                "runtime-value@1",
+                move |_| Err(error("value has no portable payload")),
+                move |_| Err(error("no portable payload can be decoded")),
+            ))
+        }
+    }
 
     struct RuntimeModel {
         param: Param<RuntimeValue>,
@@ -394,19 +405,6 @@ fn encoding_limits_do_not_prevent_typed_execution_or_cache_reuse() -> Result<()>
         type Config = ();
 
         fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
-            builder.register_codec::<RuntimeValue>(
-                "runtime-value@1",
-                |_| {
-                    Err(graphwright::Error::Query(
-                        "value has no portable payload".into(),
-                    ))
-                },
-                |_| {
-                    Err(graphwright::Error::Query(
-                        "no portable payload can be decoded".into(),
-                    ))
-                },
-            )?;
             let root = builder.root("runtime", "Runtime", "runtime-model")?;
             let param = builder.param(
                 &root,

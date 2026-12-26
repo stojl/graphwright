@@ -14,7 +14,7 @@ use builder::check_names;
 
 use crate::{
     Result, query,
-    value::{Codec, Compare, Erased, Value},
+    value::{Compare, Erased, ErasedCodec, Value},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -860,7 +860,7 @@ impl OperationSignature {
 
 pub(crate) struct CompiledNode {
     pub type_id: TypeId,
-    pub codec: Option<Codec>,
+    pub codec: Option<ErasedCodec>,
     pub default: Option<Erased>,
     pub constant: Option<(Erased, uuid::Uuid)>,
     pub operation: Option<Computation>,
@@ -1034,7 +1034,7 @@ impl Graph {
     pub(crate) fn compiled(&self, id: &NodeId) -> &CompiledNode {
         &self.0.nodes[id]
     }
-    pub(crate) fn codec(&self, id: TypeId) -> Option<&Codec> {
+    pub(crate) fn codec(&self, id: TypeId) -> Option<&ErasedCodec> {
         self.0.registry.codecs.get(&id)
     }
 

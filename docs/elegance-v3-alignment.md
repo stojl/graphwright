@@ -24,7 +24,7 @@
 | `Engine::evaluate_with_settings` | Use `Engine::evaluate_with(&scenario, targets, settings, Retention::Targets)` to retain the previous behavior. |
 | Core `Session`, `LiveHistory` and live checkpoints | Hold a `Scenario` and call `Engine::{edit,evaluate}`, or use `graphwright_session::Session` for background evaluation. Save models with `Engine::save` and runs with `Execution::archive`. |
 | `Execution::snapshot()` | Use `archive()` when exporting values and `evidence()` or `record()` when inspecting a run without encoding its values. |
-| `PersistedValue`, and `register` in `module!` | Derive `graphwright::Value`. A type with `#[graph(schema = "…")]` brings its codec to every graph that declares it. |
+| `PersistedValue`, `register` in `module!`, `GraphBuilder::{register,register_codec}` | Derive `graphwright::Value`. A type with `#[graph(schema = "…")]` brings its codec to every graph that declares it. Implement `Value::codec` for generic types and custom encodings. |
 | `define_report`, `try_define_report`, `try_define_error_report` | Use `define`, `try_define` or `try_define_error`. Each accepts a value or a `Computed<T>`. |
 | egui `Frame`, `with_ui`, layout adapters and `gw.ui` | `ModelUi` is the only handle. Use native egui containers and pass the current `ui` to each control. |
 | `text_editors!`, `DefaultEditor`, `edit_param(s)` | Choose the editor at the call: `gw.text`, `gw.checkbox`, `gw.select` or `gw.editor(param)`. |

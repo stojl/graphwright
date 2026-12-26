@@ -18,7 +18,7 @@ pub use graph::{
     ModuleDefinition, ModuleEntry, ModuleId, Node, NodeId, Param,
 };
 pub use graphwright_macros::Value;
-pub use value::Value;
+pub use value::{Codec, Value};
 
 /// Errors in construction, state management, and querying a model.
 /// Domain failures are recorded in an execution snapshot.
