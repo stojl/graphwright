@@ -145,6 +145,8 @@ fn a_cutoff_needs_an_equal_successful_and_cached_result() -> Result<()> {
         let base = engine.create::<Limits>(())?;
         let model = base.model();
         engine.evaluate(&base, model.total)?;
+        // Storing an unrelated result evicts the value to compare with.
+        engine.evaluate(&base, model.half)?;
         let next = engine.evaluate(&demand(&engine, &base, 200)?, model.total)?;
         assert_eq!(*next.get(model.total)?, 201);
         assert_eq!(next.record(model.served)?.unchanged_from, None);
@@ -173,7 +175,9 @@ fn cutoffs_match_clean_evaluation_under_eviction() -> Result<()> {
             assert_eq!(run.get(model.total)?, clean.get(model.total)?);
             assert_eq!(run.get(model.undefined)?, clean.get(model.undefined)?);
             assert_eq!(run.outcome(model.restored)?, clean.outcome(model.restored)?);
-            assert!(engine.cached_entry_count()? <= capacity);
+            let evidence = run.evidence();
+            let used = evidence.count(Outcome::Evaluated) + evidence.count(Outcome::Reused);
+            assert!(engine.cached_entry_count()? <= capacity.max(used));
         }
     }
     Ok(())

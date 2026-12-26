@@ -851,6 +851,12 @@ pub(crate) struct Prepared {
     pub(super) retained: Option<Arc<Pinned>>,
 }
 
+/// New results of an evaluation and when it started, for the cache.
+pub(super) struct Computed {
+    pub(super) results: Vec<Keyed>,
+    pub(super) now: u64,
+}
+
 impl Prepared {
     pub fn new(
         graph: Graph,
@@ -886,7 +892,7 @@ impl Prepared {
         })
     }
 
-    pub fn execute(self) -> (Execution, Vec<Keyed>) {
+    pub fn execute(self) -> (Execution, Computed) {
         match self.run(None) {
             Ok(completed) => completed,
             Err(_) => unreachable!("an unscoped request has no shared work to wait for"),
@@ -896,7 +902,7 @@ impl Prepared {
     pub(super) fn run(
         self,
         scoped: Option<&ScopedRun<'_>>,
-    ) -> std::result::Result<(Execution, Vec<Keyed>), Interrupted> {
+    ) -> std::result::Result<(Execution, Computed), Interrupted> {
         let started_at = SystemTime::now();
         let instant = Instant::now();
         let index = |id| self.graph.index(id).expect("checked node");
@@ -913,6 +919,7 @@ impl Prepared {
         run.demand(&targets, self.workers)?;
         let Run {
             id,
+            now,
             mut visits,
             values,
             computed,
@@ -968,7 +975,13 @@ impl Prepared {
             evidence: OnceLock::new(),
             archive: OnceLock::new(),
         }));
-        Ok((execution, computed))
+        Ok((
+            execution,
+            Computed {
+                results: computed,
+                now,
+            },
+        ))
     }
 }
 

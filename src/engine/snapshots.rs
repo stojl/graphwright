@@ -2,9 +2,8 @@ use super::{
     EvaluationScope, Execution, ExecutionContext, ExecutionSettings, Migration, RetainedCache,
     Retention, ScopedEvaluation, StructureChange,
     cache::{Partition, RuntimeCache},
-    execution::{Prepared, RunRequest},
+    execution::{Computed, Prepared, RunRequest},
     reconcile::{self, Retired},
-    run::Keyed,
     scenario::{ParamEdit, ParamMigrationHistory, ParamState},
     scope::{Interrupted, ScopedRun},
 };
@@ -497,8 +496,10 @@ impl Engine {
         Self::with_context_and_cache_capacity(context, 16_384)
     }
 
-    /// Limit cached successful results across all lineages. Zero disables
-    /// reuse across requests. Executions retain their own references.
+    /// Limit cached successful results across all lineages. The least recently
+    /// used are evicted first. Whatever the latest evaluation used stays, so a
+    /// single evaluation of more nodes than this can exceed the limit. Zero
+    /// disables reuse across requests. Executions retain their own references.
     pub fn with_cache_capacity(entries: usize) -> Self {
         Self::with_context_and_cache_capacity(ExecutionContext::new(), entries)
     }
@@ -842,17 +843,15 @@ impl Engine {
             .cloned())
     }
 
-    fn store_cache(&self, lineage: ModelLineageId, computed: Vec<Keyed>) -> Result<()> {
-        if !computed.is_empty() {
+    fn store_cache(&self, lineage: ModelLineageId, computed: Computed) -> Result<()> {
+        if !computed.results.is_empty() {
             let mut cache = self
                 .cache
                 .lock()
                 .map_err(|_| state("cache lock poisoned"))?;
-            if cache.capacity() != 0 {
-                let discarded = cache.insert(lineage, computed);
-                drop(cache);
-                drop(discarded);
-            }
+            let discarded = cache.insert(lineage, computed.results, computed.now);
+            drop(cache);
+            drop(discarded);
         }
         Ok(())
     }

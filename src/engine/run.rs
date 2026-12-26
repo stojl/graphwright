@@ -5,7 +5,7 @@ mod parallel;
 
 use super::{
     DependencyRevision, InvalidationGeneration, Outcome, Provenance, SourceOrigin,
-    cache::{CacheKey, Cached, Origin, Partition},
+    cache::{CacheKey, Cached, LastUsed, Origin, Partition, tick},
     reuse::Pinned,
     scenario::ParamState,
     scope::{Claim, Interrupted, ScopedRun, WorkClaim},
@@ -73,6 +73,8 @@ type Step = (Visit, Option<Erased>);
 
 pub(super) struct Run<'a> {
     pub(super) id: Uuid,
+    /// When this evaluation started, on the clock of [LastUsed].
+    pub(super) now: u64,
     pub(super) graph: &'a Graph,
     pub(super) params: &'a ParamState,
     pub(super) context: &'a Arc<str>,
@@ -113,6 +115,7 @@ impl<'a> Run<'a> {
     ) -> Self {
         Self {
             id: occurrence(),
+            now: tick(),
             graph,
             params,
             context,
@@ -381,6 +384,7 @@ impl<'a> Run<'a> {
             provenance: self.provenance(index, branch, version),
             unchanged_from,
             diagnostics,
+            last_used: LastUsed::at(self.now),
         });
         let cached = Cached {
             value: value.clone(),
@@ -431,6 +435,7 @@ impl<'a> Run<'a> {
         key: &Arc<CacheKey>,
         cached: &Cached,
     ) -> Step {
+        cached.origin.last_used.touch(self.now);
         if let Some(evidence) = &mut self.evidence {
             evidence.push((index, (key.clone(), cached.clone())));
         }

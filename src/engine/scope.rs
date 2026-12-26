@@ -1,6 +1,6 @@
 use super::{
     Execution, ModelDefinition, ModelLineageId, RetainedCache, Scenario,
-    cache::{Cache, CacheKey, Cached, Keyed, RuntimeCache},
+    cache::{Cache, CacheKey, Cached, Keyed, RuntimeCache, tick},
     reuse::Pinned,
 };
 use crate::{NodeId, Result, graph::OperationFailure};
@@ -233,7 +233,9 @@ impl Claim<'_> {
                         .entry(key.clone())
                         .or_insert_with(|| value.clone());
                 }
-                (state.cache.insert(lineage, [(key, value)]), None)
+                // Scopes hold the results they use, so the pool only has to
+                // keep the newest one.
+                (state.cache.insert(lineage, [(key, value)], tick()), None)
             }
             Some(Err(failure)) => {
                 let sequence = self.pool.completion.fetch_add(1, Ordering::AcqRel) + 1;
