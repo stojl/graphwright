@@ -1,13 +1,11 @@
 use graphwright::{
-    Engine, Error, Graph, LiveHistory, ParamState, Result,
+    Engine, Error, ModelDefinition, Node, Result,
     audit::Status,
-    engine::{Change, EditContext, EventKind, ExecutionSettings, Outcome, RunRequest},
+    engine::Outcome,
     graph::{CollectionKey, GraphBuilder, NodeOptions, ParamOptions},
     module,
-    persistence::{Checkpoint, read_json, write_json},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Barrier};
 
 fn demand(people: &f64, rate: &f64) -> f64 {
     people * rate
@@ -78,40 +76,33 @@ module! {
     }
 }
 
-fn compile(g: &mut GraphBuilder, specs: &[Spec]) -> Result<Allocation> {
-    Allocation::build(g, specs.to_vec())
-}
-
 #[test]
-fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result<()> {
-    let compiler = |g: &mut GraphBuilder, specs: &Vec<Spec>| compile(g, specs);
-    let engine = LiveHistory::configured(vec![spec("a", 5.0), spec("b", 20.0)], compiler)?;
-    let v1 = engine.view();
-    let a = v1.model.groups.get("a")?;
-    let b = v1.model.groups.get("b")?;
-    let a_people = v1.graph.node_id(a.people)?.clone();
-    let a_demand = v1.graph.node_id(a.demand)?.clone();
-    let b_demand = v1.graph.node_id(b.demand)?.clone();
-    let b_allocation = v1.graph.node_id(b.allocation)?.clone();
-    let total = v1.graph.node_id(v1.model.outputs.total)?.clone();
-    let ordered = v1.graph.node_id(v1.model.outputs.ordered)?.clone();
-    let shared = v1.graph.description().find("shared_rate").unwrap().clone();
+fn structural_edits_keep_compatible_state_and_cache() -> Result<()> {
+    let engine = Engine::new();
+    let v1 = engine.create::<Allocation>(vec![spec("a", 5.0), spec("b", 20.0)])?;
+    let a = v1.model().groups.get("a")?;
+    let b = v1.model().groups.get("b")?;
+    let a_people = v1.graph().node_id(a.people)?.clone();
+    let a_demand = v1.graph().node_id(a.demand)?.clone();
+    let b_demand = v1.graph().node_id(b.demand)?.clone();
+    let b_allocation = v1.graph().node_id(b.allocation)?.clone();
+    let total = v1.graph().node_id(v1.model().outputs.total)?.clone();
+    let ordered = v1.graph().node_id(v1.model().outputs.ordered)?.clone();
+    let shared = v1
+        .graph()
+        .description()
+        .find("shared_rate")
+        .unwrap()
+        .clone();
 
-    engine.transaction_as(EditContext::new("analyst", "set people"), |tx| {
-        tx.set(a.people, 10.0)
-    })?;
-    let base = engine.view();
-    let people_revision = base.scenario.param_revision(a.people)?;
-    let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    assert_eq!(*baseline.execution.get(v1.model.outputs.total)?, 20.0);
-    assert_eq!(
-        baseline.execution.get(v1.model.outputs.ordered)?,
-        "a:40,b:80"
-    );
+    let base = engine.edit(&v1, |tx| tx.set(a.people, 10.0))?;
+    let people_version = base.param_version(a.people)?;
+    let baseline = engine.run_all(&base)?;
+    assert_eq!(*baseline.get(v1.model().outputs.total)?, 20.0);
+    assert_eq!(baseline.get(v1.model().outputs.ordered)?, "a:40,b:80");
 
-    let (_, listener) = engine.subscribe();
-    let add = engine.edit_with(
-        EditContext::new("analyst", "add two groups and update defaults"),
+    let v2 = engine.reconfigure(
+        &base,
         |config| {
             config[0].people = 5000.0;
             config[1].people = 1000.0;
@@ -120,151 +111,123 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
         },
         |_| Ok(()),
     )?;
-    let event = listener.try_recv().unwrap();
-    assert!(matches!(event.kind, EventKind::Edited(_)));
-    assert_eq!(event.structure, add.structure);
-    assert!(listener.try_recv().is_err());
-    let Change::Structure(structure) = &add.change else {
-        panic!("expected structural edit")
-    };
+    let structure = v2.structure_change().unwrap();
     assert_eq!(structure.modules.added.len(), 2);
     assert!(structure.nodes.retained.contains(&a_people));
     assert_eq!(structure.params.len(), 2);
+    assert_eq!(v2.config().len(), 4);
+    let a2 = v2.model().groups.get("a")?;
+    let b2 = v2.model().groups.get("b")?;
+    assert_eq!(*v2.get(a2.people)?, 10.0);
+    assert_eq!(*v2.get(b2.people)?, 20.0);
+    assert_eq!(*v2.get(v2.model().groups.get("c")?.people)?, 30.0);
+    assert_eq!(v2.param_version(a2.people)?, people_version);
+    assert!(v2.get(a.people).is_err());
+    let refreshed = v2.graph().refresh_param(v1.graph(), a.people)?;
+    assert_eq!(v2.graph().node_id(refreshed)?, &a_people);
 
-    let v2 = engine.view();
-    assert_eq!(v2.structure, add.structure);
-    assert_eq!(v2.configuration.len(), 4);
-    let a2 = v2.model.groups.get("a")?;
-    let b2 = v2.model.groups.get("b")?;
-    assert_eq!(*v2.scenario.get(a2.people)?, 10.0);
-    assert_eq!(*v2.scenario.get(b2.people)?, 20.0);
-    assert_eq!(*v2.scenario.get(v2.model.groups.get("c")?.people)?, 30.0);
-    assert_eq!(v2.scenario.param_revision(a2.people)?, people_revision);
-    assert!(v2.scenario.get(a.people).is_err());
-    let refreshed = v2.graph.refresh_param(&v1.graph, a.people)?;
-    assert_eq!(v2.graph.node_id(refreshed)?, &a_people);
-
-    let added = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    assert_eq!(added.snapshot.structure, Some(v2.structure));
+    let added = engine.run_all(&v2)?;
     assert_eq!(
-        added.execution.get(v2.model.outputs.ordered)?,
+        added.get(v2.model().outputs.ordered)?,
         "a:40,b:80,c:120,d:160"
     );
-    assert_eq!(*added.execution.get(v2.model.outputs.total)?, 20.0);
+    assert_eq!(*added.get(v2.model().outputs.total)?, 20.0);
+    let (before, after) = (&baseline.evidence().records, &added.evidence().records);
     for id in [&a_demand, &b_demand, &shared] {
-        assert_eq!(added.snapshot.records[id].outcome, Outcome::Reused);
-        assert_eq!(
-            added.snapshot.records[id].provenance,
-            baseline.snapshot.records[id].provenance
-        );
-        assert!(!add.invalidated.contains(id));
+        assert_eq!(after[id].outcome, Outcome::Reused);
+        assert_eq!(after[id].provenance, before[id].provenance);
     }
     for id in [&b_allocation, &total, &ordered] {
-        assert_eq!(added.snapshot.records[id].outcome, Outcome::Evaluated);
-        assert!(add.invalidated.contains(id));
+        assert_eq!(after[id].outcome, Outcome::Evaluated);
     }
-    assert!(
-        added
-            .execution
-            .compare(&Engine::new().evaluate_params(
-                &v2.graph,
-                &v2.scenario,
-                RunRequest::All,
-                ExecutionSettings::default()
-            )?)?
-            .matches()
-    );
+    assert!(added.compare(&Engine::new().run_all(&v2)?)?.matches());
 
-    let rename = engine.edit(|config| {
-        config[0].name = "A renamed".into();
-        Ok(())
-    })?;
-    assert!(rename.invalidated.is_empty());
-    let v3 = engine.view();
-    assert_eq!(
-        v3.graph.description().find(r#"groups["A renamed"].demand"#),
-        Some(&a_demand)
-    );
-    assert!(v3.graph.description().find("groups.a.demand").is_none());
-    let renamed = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    assert_eq!(renamed.snapshot.count(Outcome::Evaluated), 0);
-    assert!(renamed.execution.compare(&added.execution)?.matches());
-
-    let reorder = engine.edit(|config| {
-        config.swap(0, 1);
-        Ok(())
-    })?;
-    assert!(reorder.invalidated.contains(&ordered));
-    assert!(!reorder.invalidated.contains(&b_demand));
-    let v4 = engine.view();
-    let reordered = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    assert_eq!(
-        reordered.execution.get(v4.model.outputs.ordered)?,
-        "b:80,a:40,c:120,d:160"
-    );
-    assert_eq!(
-        reordered.snapshot.records[&a_demand].outcome,
-        Outcome::Reused
-    );
-    assert_eq!(
-        reordered.snapshot.records[&ordered].outcome,
-        Outcome::Evaluated
-    );
-
-    engine.edit(|config| {
-        config.retain(|group| group.key != "b");
-        Ok(())
-    })?;
-    let removed = engine.view();
-    assert!(removed.graph.refresh(&v1.graph, b.demand).is_err());
-    let remove_run = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    assert_eq!(
-        reordered.execution.compare(&remove_run.execution)?.nodes[&b_demand].status,
-        Status::Removed
-    );
-    assert_eq!(*baseline.execution.get(b.demand)?, 80.0);
-    assert!(
-        engine
-            .edit(|config| {
-                config.push(spec("b", 1.0));
-                Ok(())
-            })
-            .is_err()
-    );
-
-    let mut buffer = Vec::new();
-    write_json(&engine.checkpoint(), &mut buffer)?;
-    let checkpoint: Checkpoint<Vec<Spec>> = read_json(buffer.as_slice())?;
-    assert_eq!(checkpoint.revisions.len(), engine.history().len() + 1);
-    let reopened = LiveHistory::reopen(checkpoint, compiler)?;
-    let restored = reopened.view();
-    assert_eq!(restored.structure, removed.structure);
-    assert_eq!(
-        *restored
-            .scenario
-            .get(restored.model.groups.get("a")?.people)?,
-        10.0
-    );
-    assert_ne!(
-        restored
-            .scenario
-            .param_revision(restored.model.groups.get("a")?.people)?,
-        people_revision
-    );
-    assert!(
-        reopened
-            .edit(|config| {
-                config.push(spec("b", 2.0));
-                Ok(())
-            })
-            .is_err()
-    );
-    reopened.edit_with(
-        EditContext::new("analyst", "restore b"),
+    let v3 = engine.reconfigure(
+        &v2,
         |config| {
-            config.push(spec("b", 2.0));
+            config[0].name = "A renamed".into();
             Ok(())
         },
+        |_| Ok(()),
+    )?;
+    assert_eq!(
+        v3.graph()
+            .description()
+            .find(r#"groups["A renamed"].demand"#),
+        Some(&a_demand)
+    );
+    assert!(v3.graph().description().find("groups.a.demand").is_none());
+    let renamed = engine.run_all(&v3)?;
+    assert_eq!(renamed.evidence().count(Outcome::Evaluated), 0);
+    assert!(renamed.compare(&added)?.matches());
+
+    let v4 = engine.reconfigure(
+        &v3,
+        |config| {
+            config.swap(0, 1);
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    let reordered = engine.run_all(&v4)?;
+    assert_eq!(
+        reordered.get(v4.model().outputs.ordered)?,
+        "b:80,a:40,c:120,d:160"
+    );
+    let records = &reordered.evidence().records;
+    assert_eq!(records[&a_demand].outcome, Outcome::Reused);
+    assert_eq!(records[&b_demand].outcome, Outcome::Reused);
+    assert_eq!(records[&ordered].outcome, Outcome::Evaluated);
+
+    let removed = engine.reconfigure(
+        &v4,
+        |config| {
+            config.retain(|group| group.key != "b");
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    assert!(removed.graph().refresh(v1.graph(), b.demand).is_err());
+    let remove_run = engine.run_all(&removed)?;
+    assert_eq!(
+        reordered.compare(&remove_run)?.nodes[&b_demand].status,
+        Status::Removed
+    );
+    assert_eq!(*baseline.get(b.demand)?, 80.0);
+    Ok(())
+}
+
+#[test]
+fn retired_members_stay_retired_after_saving_and_need_explicit_restoration() -> Result<()> {
+    let engine = Engine::new();
+    let base = engine.create::<Allocation>(vec![spec("a", 5.0), spec("b", 20.0)])?;
+    let edited = engine.edit(&base, |tx| {
+        tx.set(base.model().groups.get("a")?.people, 10.0)
+    })?;
+    let removed = engine.reconfigure(
+        &edited,
+        |config| {
+            config.pop();
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    let saved = serde_json::from_slice(&serde_json::to_vec(&engine.save(&removed)?)?)?;
+    let reopened = engine.restore::<Allocation>(&saved)?;
+    assert_eq!(
+        *reopened.get(reopened.model().groups.get("a")?.people)?,
+        10.0
+    );
+    let add_b = |config: &mut Vec<Spec>| {
+        config.push(spec("b", 2.0));
+        Ok(())
+    };
+    for scenario in [&removed, &reopened] {
+        assert!(engine.reconfigure(scenario, add_b, |_| Ok(())).is_err());
+    }
+    let restored = engine.reconfigure_with(
+        &reopened,
+        add_b,
         |migration| {
             let id = migration
                 .candidate()
@@ -274,149 +237,60 @@ fn structural_edits_keep_compatible_state_and_cache_and_publish_once() -> Result
                 .clone();
             migration.restore_module(&id)
         },
+        |_| Ok(()),
     )?;
-    let restored_b = reopened.view();
     assert_eq!(
-        *restored_b
-            .scenario
-            .get(restored_b.model.groups.get("b")?.people)?,
+        *restored.get(restored.model().groups.get("b")?.people)?,
         2.0
     );
     Ok(())
 }
 
-#[test]
-fn invalid_topology_and_param_batches_roll_back() -> Result<()> {
-    let engine = LiveHistory::configured(vec![spec("a", 5.0)], |g, config| {
+struct Bounded(Allocation);
+
+impl ModelDefinition for Bounded {
+    type Config = Vec<Spec>;
+
+    fn build(g: &mut GraphBuilder, config: Self::Config) -> Result<Self> {
         if config.iter().map(|member| member.people).sum::<f64>() > 20.0 {
-            return Err(graphwright::Error::Build(
-                "initial population exceeds capacity".into(),
-            ));
+            return Err(Error::Build("initial population exceeds capacity".into()));
         }
-        Allocation::build(g, Vec::clone(config))
-    })?;
-    let (initial, receiver) = engine.subscribe();
-    let people = initial.model.groups.get("a")?.people;
-    let capacity = initial.model.capacity;
-    assert!(
-        engine
-            .transaction(|tx| {
-                tx.set(people, 10.0)?;
-                tx.set(capacity, 9.0)?;
-                if tx.get(people)? > tx.get(capacity)? {
-                    return Err(graphwright::Error::State(
-                        "population exceeds capacity".into(),
-                    ));
-                }
-                Ok(())
-            })
-            .is_err()
-    );
-    assert!(
-        engine
-            .edit(|config| {
-                config.push(spec("valid", 3.0));
-                config.push(spec("a", 6.0));
-                Ok(())
-            })
-            .is_err()
-    );
-    assert!(
-        engine
-            .edit(|config| {
-                config.push(spec("over-capacity", 16.0));
-                Ok(())
-            })
-            .is_err()
-    );
-    assert!(receiver.try_recv().is_err());
-    assert!(engine.history().is_empty());
-    let current = engine.view();
-    assert_eq!(current.structure, initial.structure);
-    assert_eq!(current.scenario.revision(), initial.scenario.revision());
-    assert_eq!(*current.scenario.get(people)?, 5.0);
-    assert_eq!(current.configuration.len(), 1);
-    Ok(())
+        Ok(Self(Allocation::build(g, config)?))
+    }
 }
 
 #[test]
-fn concurrent_value_commit_survives_candidate_compilation_and_old_run_cannot_publish() -> Result<()>
-{
-    let entered = Arc::new(Barrier::new(2));
-    let resume = Arc::new(Barrier::new(2));
-    let engine = LiveHistory::configured(vec![spec("a", 5.0)], {
-        let (entered, resume) = (entered.clone(), resume.clone());
-        move |g, config| {
-            let model = Allocation::build(g, Vec::clone(config))?;
-            if config.len() == 2 {
-                entered.wait();
-                resume.wait();
-            }
-            Ok(model)
+fn rejected_topology_and_param_batches_leave_the_base_unchanged() -> Result<()> {
+    let engine = Engine::new();
+    let base = engine.create::<Bounded>(vec![spec("a", 5.0)])?;
+    let people = base.model().0.groups.get("a")?.people;
+    let capacity = base.model().0.capacity;
+    let rejected = engine.edit(&base, |tx| {
+        tx.set(people, 10.0)?;
+        tx.set(capacity, 9.0)?;
+        if tx.get(people)? > tx.get(capacity)? {
+            return Err(Error::State("population exceeds capacity".into()));
         }
-    })?;
-    let old = engine.view();
-    let pending = engine.begin_run(RunRequest::All, ExecutionSettings::default(), false)?;
-    std::thread::scope(|scope| -> Result<()> {
-        let edit = scope.spawn(|| {
-            engine.edit(|config| {
-                config.push(spec("b", 1.0));
+        Ok(())
+    });
+    assert!(rejected.is_err());
+    for added in [
+        vec![spec("valid", 3.0), spec("a", 6.0)],
+        vec![spec("over-capacity", 16.0)],
+    ] {
+        let candidate = engine.reconfigure(
+            &base,
+            |config| {
+                config.extend(added);
                 Ok(())
-            })
-        });
-        entered.wait();
-        let write = engine.transaction(|tx| tx.set(old.model.groups.get("a")?.people, 50.0));
-        resume.wait();
-        write?;
-        edit.join().unwrap()?;
-        Ok(())
-    })?;
-
-    let new = engine.view();
-    assert_eq!(*new.scenario.get(new.model.groups.get("a")?.people)?, 50.0);
-    let current = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    let late = pending.execute();
-    assert!(!late.published);
-    assert_eq!(late.execution.get(old.model.outputs.ordered)?, "a:20");
-    assert_eq!(engine.view().latest.unwrap().id, current.snapshot.id);
-    assert!(
-        engine
-            .executions()
-            .iter()
-            .any(|snapshot| snapshot.id == late.snapshot.id)
-    );
-    assert!(
-        engine
-            .transaction(|tx| tx.set(old.model.capacity, 30.0))
-            .is_err()
-    );
-
-    let entered = Arc::new(Barrier::new(2));
-    let resume = Arc::new(Barrier::new(2));
-    std::thread::scope(|scope| -> Result<()> {
-        let edit = scope.spawn(|| {
-            engine.edit_with(
-                EditContext::new("analyst", "stage migration"),
-                |config| {
-                    config.push(spec("c", 8.0));
-                    Ok(())
-                },
-                |_| {
-                    entered.wait();
-                    resume.wait();
-                    Ok(())
-                },
-            )
-        });
-        entered.wait();
-        let write = engine.transaction(|tx| tx.set(new.model.capacity, 30.0));
-        resume.wait();
-        write?;
-        assert!(matches!(edit.join().unwrap(), Err(Error::Conflict(_))));
-        Ok(())
-    })?;
-    assert_eq!(*engine.view().scenario.get(new.model.capacity)?, 30.0);
-    assert_eq!(engine.view().configuration.len(), 2);
+            },
+            |_| Ok(()),
+        );
+        assert!(candidate.is_err());
+    }
+    assert_eq!(*base.get(people)?, 5.0);
+    assert_eq!(*base.get(capacity)?, 20.0);
+    assert_eq!(base.config().len(), 1);
     Ok(())
 }
 
@@ -427,106 +301,97 @@ struct Kernel {
     multiplier: f64,
 }
 
-type KernelModel = (
-    graphwright::Param<f64>,
-    graphwright::Node<f64>,
-    graphwright::Node<f64>,
-);
+struct KernelModel {
+    stable: Node<f64>,
+    changed: Node<f64>,
+}
 
-fn kernel(g: &mut GraphBuilder, config: &Kernel) -> Result<KernelModel> {
-    let root = g.root("kernel", "kernel", "kernel@1")?;
-    let a = g.param(&root, "a", "a", Some(3.0_f64), ParamOptions::default())?;
-    let b = g.param(&root, "b", "b", Some(8.0_f64), ParamOptions::default())?;
-    let stable = g.compute(&root, "stable", NodeOptions::new("double@1"), (b,), doubled)?;
-    let changed = g.reserve(
-        &root,
-        "changed",
-        "changed",
-        NodeOptions::new(config.version),
-    )?;
-    let dependency = if config.edge { b } else { a };
-    let multiplier = config.multiplier;
-    g.operation_configuration(changed, multiplier)?;
-    g.define(changed, (dependency,), move |value: &f64| {
-        value * multiplier
-    })?;
-    Ok((a, stable, changed))
+impl ModelDefinition for KernelModel {
+    type Config = Kernel;
+
+    fn build(g: &mut GraphBuilder, config: Kernel) -> Result<Self> {
+        let root = g.root("kernel", "kernel", "kernel@1")?;
+        let a = g.param(&root, "a", "a", Some(3.0_f64), ParamOptions::default())?;
+        let b = g.param(&root, "b", "b", Some(8.0_f64), ParamOptions::default())?;
+        let stable = g.compute(&root, "stable", NodeOptions::new("double@1"), (b,), doubled)?;
+        let changed = g.reserve(
+            &root,
+            "changed",
+            "changed",
+            NodeOptions::new(config.version),
+        )?;
+        let dependency = if config.edge { b } else { a };
+        let multiplier = config.multiplier;
+        g.operation_configuration(changed, multiplier)?;
+        g.define(changed, (dependency,), move |value: &f64| {
+            value * multiplier
+        })?;
+        Ok(Self { stable, changed })
+    }
 }
 
 #[test]
 fn operation_version_edge_and_configuration_invalidate_the_same_node_id() -> Result<()> {
-    let engine = LiveHistory::configured(
-        Kernel {
-            edge: false,
-            version: "multiply@1",
-            multiplier: 1.0,
-        },
-        kernel,
-    )?;
-    let view = engine.view();
-    let dirty = view.graph.node_id(view.model.2)?.clone();
-    let stable = view.graph.node_id(view.model.1)?.clone();
-    engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    let engine = Engine::new();
+    let mut current = engine.create::<KernelModel>(Kernel {
+        edge: false,
+        version: "multiply@1",
+        multiplier: 1.0,
+    })?;
+    let dirty = current.graph().node_id(current.model().changed)?.clone();
+    let stable = current.graph().node_id(current.model().stable)?.clone();
+    engine.run_all(&current)?;
 
     for (field, expected) in [(0, 8.0), (1, 8.0), (2, 16.0)] {
-        let change = engine.edit(|config| {
-            match field {
-                0 => config.edge = true,
-                1 => config.version = "multiply@2",
-                _ => config.multiplier = 2.0,
-            }
-            Ok(())
-        })?;
-        let current = engine.view();
-        assert_eq!(current.graph.node_id(current.model.2)?, &dirty);
-        assert!(change.invalidated.contains(&dirty));
-        let run = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
-        assert_eq!(*run.execution.get(current.model.2)?, expected);
-        assert_eq!(run.snapshot.records[&dirty].outcome, Outcome::Evaluated);
-        assert_eq!(run.snapshot.records[&stable].outcome, Outcome::Reused);
+        current = engine.reconfigure(
+            &current,
+            |config| {
+                match field {
+                    0 => config.edge = true,
+                    1 => config.version = "multiply@2",
+                    _ => config.multiplier = 2.0,
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
+        let changed = current.model().changed;
+        assert_eq!(current.graph().node_id(changed)?, &dirty);
+        let run = engine.run_all(&current)?;
+        assert_eq!(*run.get(changed)?, expected);
+        assert_eq!(run.evidence().records[&dirty].outcome, Outcome::Evaluated);
+        assert_eq!(run.evidence().records[&stable].outcome, Outcome::Reused);
     }
     Ok(())
 }
 
+module! {
+    Unset @ "model"() {
+        pub param value: f64;
+    }
+}
+
+module! {
+    Defaulted @ "model"() {
+        pub param value: f64 = 1.0;
+    }
+}
+
+module! {
+    Retyped @ "model"() {
+        pub param value: u32 = 1;
+    }
+}
+
 #[test]
-fn compatible_scenario_persistence_keeps_missing_params_and_checks_schema() -> Result<()> {
-    let (old, value) = Graph::build(|g| {
-        let root = g.root("model", "model", "model")?;
-        g.param::<f64>(&root, "value", "value", None, ParamOptions::default())
-    })?;
-    assert!(
-        ParamState::with_defaults(&old)?
-            .param_revision(value)?
-            .is_none()
-    );
-    let bytes = serde_json::to_vec(&ParamState::with_defaults(&old)?)?;
-
-    let (new, value) = Graph::build(|g| {
-        let root = g.root("model", "model", "model")?;
-        g.param(
-            &root,
-            "value",
-            "value",
-            Some(1.0_f64),
-            ParamOptions::default(),
-        )
-    })?;
-    let saved: ParamState = serde_json::from_slice(&bytes)?;
-    assert!(saved.clone().restore(&new).is_err());
-    let migrated = saved.clone().migrate_saved(&new)?;
-    assert!(migrated.get(value).is_err());
-
-    let (incompatible, _) = Graph::build(|g| {
-        let root = g.root("model", "model", "model")?;
-        g.param(
-            &root,
-            "value",
-            "value",
-            Some(1_u32),
-            ParamOptions::default(),
-        )
-    })?;
-    assert!(saved.migrate_saved(&incompatible).is_err());
+fn restoring_keeps_missing_params_and_checks_schemas() -> Result<()> {
+    let engine = Engine::new();
+    let unset = engine.create::<Unset>(())?;
+    assert!(unset.param_version(unset.model().value)?.is_none());
+    let saved = engine.save(&unset)?;
+    let restored = engine.restore::<Defaulted>(&saved)?;
+    assert!(restored.get(restored.model().value).is_err());
+    assert!(engine.restore::<Retyped>(&saved).is_err());
     Ok(())
 }
 
@@ -589,15 +454,5 @@ fn param_annotations_change_inspection_without_changing_model_contracts() -> Res
     let restored = engine.restore::<Captioned>(&saved)?;
     assert_eq!(restored.get(restored.model().amount)?, &6);
 
-    let live =
-        LiveHistory::configured(captions(), |g, config| Captioned::build(g, config.clone()))?;
-    live.transaction(|tx| tx.set(live.view().model.amount, 6))?;
-    let checkpoint: Checkpoint<(String, String)> =
-        serde_json::from_slice(&serde_json::to_vec(&live.checkpoint())?)?;
-    let reopened = LiveHistory::reopen(checkpoint, |g, _| {
-        Captioned::build(g, ("Revised".into(), "Revised description".into()))
-    })?;
-    let view = reopened.view();
-    assert_eq!(view.scenario.get(view.model.amount)?, &6);
     Ok(())
 }

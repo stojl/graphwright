@@ -1,7 +1,8 @@
 use super::{
     DependencyRevision, Execution, ExecutionId, ExecutionSettings, ModelDefinition, ModelLineageId,
-    ParamState, Provenance, Scenario, ScenarioId,
+    Provenance, Scenario, ScenarioId,
     execution::{Cache, CacheKey},
+    scenario::ParamState,
 };
 use crate::{Graph, GraphRevisionId, Node, NodeId, Result, Value, graph::Computation, query};
 use std::{
@@ -171,7 +172,7 @@ impl<'scenario> ReuseVerifier<'scenario> {
         let branch = record.selected_branch;
         match (&compiled.operation, branch) {
             (Some(Computation::Apply(_)), None) if arguments == dependencies => {}
-            (Some(Computation::Conditional { .. }), Some(arm))
+            (Some(Computation::Conditional(_)), Some(arm))
                 if arguments.get(arm + 1).is_some_and(|argument| {
                     dependencies == &[arguments[0].clone(), argument.clone()]
                 }) => {}

@@ -724,6 +724,25 @@ impl From<String> for OperationFailure {
     }
 }
 
+/// What an operation may return for a `Node<T>`: a value, or a value with
+/// diagnostics in [Computed].
+pub trait Output<T>: 'static {
+    #[doc(hidden)]
+    fn computed(self) -> Computed<T>;
+}
+
+impl<T: Value> Output<T> for T {
+    fn computed(self) -> Computed<T> {
+        Computed::new(self)
+    }
+}
+
+impl<T: Value> Output<T> for Computed<T> {
+    fn computed(self) -> Computed<T> {
+        self
+    }
+}
+
 /// A domain observation that accompanies a successful value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Diagnostic {
@@ -770,10 +789,7 @@ type BranchSelector = dyn Fn(&Erased) -> Result<usize> + Send + Sync;
 #[derive(Clone)]
 pub(crate) enum Computation {
     Apply(Arc<Operation>),
-    Conditional {
-        select: Arc<BranchSelector>,
-        inspectable: bool,
-    },
+    Conditional(Arc<BranchSelector>),
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -1020,10 +1036,6 @@ impl Graph {
     }
     pub(crate) fn codec(&self, id: TypeId) -> Option<&Codec> {
         self.0.registry.codecs.get(&id)
-    }
-
-    pub(crate) fn estimated_value_bytes(&self, value: &Erased) -> usize {
-        self.0.registry.estimated_value_bytes(value)
     }
 
     pub(crate) fn comparator(&self, id: TypeId) -> Option<&Compare> {

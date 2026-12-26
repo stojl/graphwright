@@ -117,6 +117,7 @@ pub struct GraphBuilder {
     port_names: BTreeMap<ModuleId, BTreeSet<String>>,
     entries: Vec<TypedEntry>,
     registry: Registry,
+    types: Vec<fn(&mut Registry) -> Result<()>>,
     build_version: Option<String>,
     build_identity: Option<String>,
     limits: BuildLimits,
@@ -143,6 +144,7 @@ impl GraphBuilder {
             port_names: BTreeMap::new(),
             entries: Vec::new(),
             registry: Registry::default(),
+            types: Vec::new(),
             build_version: None,
             build_identity: None,
             limits: BuildLimits::default(),
@@ -223,15 +225,6 @@ impl GraphBuilder {
         Ok(())
     }
 
-    /// Declare a stable value schema without requiring a persistence codec.
-    pub fn register_schema<T: Value>(&mut self, schema: &str) -> Result<()> {
-        self.check_schema::<T>(schema)?;
-        self.registry
-            .schemas
-            .insert(TypeId::of::<T>(), schema.into());
-        Ok(())
-    }
-
     /// Register a schema and Serde codec. Deserialization must enforce the type's invariants.
     pub fn register<T: Value + Serialize + DeserializeOwned>(
         &mut self,
@@ -262,31 +255,6 @@ impl GraphBuilder {
         self.registry.register_comparator(compare);
     }
 
-    /// Estimate heap storage owned by a value, in bytes. Graphwright adds the
-    /// inline size of `T`. Keep the estimator cheap, deterministic and pure.
-    pub fn register_size_estimator<T: Value>(
-        &mut self,
-        estimate: impl Fn(&T) -> usize + Send + Sync + 'static,
-    ) {
-        self.registry.register_size_estimator(estimate);
-    }
-
-    fn check_schema<T: Value>(&self, schema: &str) -> Result<()> {
-        if schema.trim().is_empty() {
-            return Err(build("schema identity must be nonempty"));
-        }
-        let type_id = TypeId::of::<T>();
-        if self
-            .registry
-            .schemas
-            .iter()
-            .any(|(registered, name)| *registered == type_id || name == schema)
-        {
-            return Err(build(format!("duplicate schema registration for {schema}")));
-        }
-        Ok(())
-    }
-
     fn check_codec<T: Value>(&self, schema: &str) -> Result<()> {
         let id = TypeId::of::<T>();
         if self.registry.codecs.contains_key(&id) {
@@ -300,7 +268,7 @@ impl GraphBuilder {
         {
             return Ok(());
         }
-        self.check_schema::<T>(schema)
+        self.registry.check_schema::<T>(schema)
     }
 
     pub fn root(&mut self, key: &str, name: &str, definition: &str) -> Result<Module> {
@@ -544,6 +512,7 @@ impl GraphBuilder {
             owner: self.owner,
             index: self.entries.len(),
         };
+        self.types.push(Registry::describe::<T>);
         self.entries.push(TypedEntry {
             type_id: TypeId::of::<T>(),
             rust_type: type_name::<T>(),
@@ -795,6 +764,13 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// Name the function that a generated adapter closure calls.
+    #[doc(hidden)]
+    pub fn __callable<T: Value>(&mut self, node: Node<T>, name: &str) -> Result<()> {
+        self.operation_node(node.raw)?.metadata.callable = Some(name.into());
+        Ok(())
+    }
+
     fn operation_node(&mut self, raw: Slot) -> Result<&mut PendingNode> {
         let node = self.pending_node(raw)?;
         if node.metadata.param.is_some() || node.metadata.constant {
@@ -803,60 +779,65 @@ impl GraphBuilder {
         Ok(node)
     }
 
-    pub fn define<T: Value, F: 'static>(
+    /// Define a node with a function that returns its value, optionally with
+    /// diagnostics in a [Computed].
+    pub fn define<T: Value, R: Output<T>, F: 'static>(
         &mut self,
         output: Node<T>,
-        args: impl Arguments<F, T, T>,
+        args: impl Arguments<F, T, R>,
         function: F,
     ) -> Result<()> {
         self.define_operation::<F>(
             output.raw,
             args.slots(),
-            Computation::Apply(args.operation(function, |value| Ok(Computed::new(value)))),
+            Computation::Apply(args.operation(function, |value| Ok(value.computed()))),
             false,
         )
     }
 
-    pub fn try_define<T: Value, F: 'static, E: Value + fmt::Display>(
+    /// Define a node with a fallible function, retaining its typed error.
+    pub fn try_define<T: Value, R: Output<T>, F: 'static, E: Value + fmt::Display>(
         &mut self,
         output: Node<T>,
-        args: impl Arguments<F, T, std::result::Result<T, E>>,
+        args: impl Arguments<F, T, std::result::Result<R, E>>,
         function: F,
     ) -> Result<()> {
+        self.types.push(Registry::describe::<E>);
         self.define_operation::<F>(
             output.raw,
             args.slots(),
-            Computation::Apply(args.operation(function, |value| {
-                value.map(Computed::new).map_err(domain_error)
+            Computation::Apply(args.operation(function, |result| {
+                result.map(Output::computed).map_err(domain_error)
             })),
             true,
         )
     }
 
-    /// Wire an ordinary Rust error, such as `std::io::Error`, by recording its
-    /// type, message and source chain. Use `try_define` to retain a typed error.
-    pub fn try_define_error<T: Value, F: 'static, E: std::error::Error + 'static>(
+    /// Define a node whose errors are ordinary Rust errors, such as
+    /// `std::io::Error`, recording their type, message and source chain.
+    pub fn try_define_error<T: Value, R: Output<T>, F: 'static, E: std::error::Error + 'static>(
         &mut self,
         output: Node<T>,
-        args: impl Arguments<F, T, std::result::Result<T, E>>,
+        args: impl Arguments<F, T, std::result::Result<R, E>>,
         function: F,
     ) -> Result<()> {
         self.define_operation::<F>(
             output.raw,
             args.slots(),
-            Computation::Apply(args.operation(function, |value| {
-                value.map(Computed::new).map_err(foreign_error)
+            Computation::Apply(args.operation(function, |result| {
+                result.map(Output::computed).map_err(foreign_error)
             })),
             true,
         )
     }
 
-    pub fn compute<T: Value, F: 'static>(
+    /// Declare and define a node in one step.
+    pub fn compute<T: Value, R: Output<T>, F: 'static>(
         &mut self,
         module: &Module,
         key: &str,
         options: NodeOptions<'_>,
-        args: impl Arguments<F, T, T>,
+        args: impl Arguments<F, T, R>,
         function: F,
     ) -> Result<Node<T>> {
         let output = self.reserve(module, key, key, options)?;
@@ -864,90 +845,16 @@ impl GraphBuilder {
         Ok(output)
     }
 
-    /// Publish structured diagnostics alongside a successful computed value.
-    pub fn define_report<T: Value, F: 'static>(
-        &mut self,
-        output: Node<T>,
-        args: impl Arguments<F, T, Computed<T>>,
-        function: F,
-    ) -> Result<()> {
-        self.define_operation::<F>(
-            output.raw,
-            args.slots(),
-            Computation::Apply(args.operation(function, Ok)),
-            false,
-        )
-    }
-
-    /// Publish a successful value with diagnostics or preserve a domain failure.
-    pub fn try_define_report<T: Value, F: 'static, E: Value + fmt::Display>(
-        &mut self,
-        output: Node<T>,
-        args: impl Arguments<F, T, std::result::Result<Computed<T>, E>>,
-        function: F,
-    ) -> Result<()> {
-        self.define_operation::<F>(
-            output.raw,
-            args.slots(),
-            Computation::Apply(args.operation(function, |value| value.map_err(domain_error))),
-            true,
-        )
-    }
-
-    /// Publish structured success diagnostics or record an ordinary Rust error.
-    pub fn try_define_error_report<T: Value, F: 'static, E: std::error::Error + 'static>(
-        &mut self,
-        output: Node<T>,
-        args: impl Arguments<F, T, std::result::Result<Computed<T>, E>>,
-        function: F,
-    ) -> Result<()> {
-        self.define_operation::<F>(
-            output.raw,
-            args.slots(),
-            Computation::Apply(args.operation(function, |value| value.map_err(foreign_error))),
-            true,
-        )
-    }
-
     /// Validate all possible predecessors, then demand only the selected branch
-    /// during evaluation. The selector returns an index into `alternatives`.
+    /// during evaluation. `select` returns an index into `alternatives`.
+    /// Readiness checks also call it when the selector is a param or constant,
+    /// so keep it a simple match and put domain calculations in graph nodes.
     pub fn define_conditional<S: Value, T: Value, F, const N: usize>(
         &mut self,
         output: Node<T>,
         selector: impl Into<Node<S>>,
         alternatives: [Node<T>; N],
         select: F,
-    ) -> Result<()>
-    where
-        F: Fn(&S) -> usize + Send + Sync + 'static,
-    {
-        self.define_conditional_impl(output, selector, alternatives, select, false)
-    }
-
-    /// Define a conditional with a pure branch mapping that can be inspected
-    /// by readiness checks when the selector is a committed param or constant.
-    /// Use a simple match over the selector here. Put domain calculations in
-    /// graph nodes, where only evaluation can run them.
-    pub fn define_inspectable_conditional<S: Value, T: Value, F, const N: usize>(
-        &mut self,
-        output: Node<T>,
-        selector: impl Into<Node<S>>,
-        alternatives: [Node<T>; N],
-        select: F,
-    ) -> Result<()>
-    where
-        F: Fn(&S) -> usize + Send + Sync + 'static,
-    {
-        self.define_conditional_impl(output, selector, alternatives, select, true)
-    }
-
-    fn define_conditional_impl<S: Value, T: Value, F, const N: usize>(
-        &mut self,
-        output: Node<T>,
-        selector: impl Into<Node<S>>,
-        alternatives: [Node<T>; N],
-        select: F,
-        inspectable: bool,
     ) -> Result<()>
     where
         F: Fn(&S) -> usize + Send + Sync + 'static,
@@ -961,18 +868,15 @@ impl GraphBuilder {
         self.define_operation::<F>(
             output.raw,
             arguments,
-            Computation::Conditional {
-                select: Arc::new(move |value| {
-                    let index = select(downcast(value)?);
-                    if index >= N {
-                        return Err(crate::state(format!(
-                            "conditional selected unknown branch {index}"
-                        )));
-                    }
-                    Ok(index)
-                }),
-                inspectable,
-            },
+            Computation::Conditional(Arc::new(move |value| {
+                let index = select(downcast(value)?);
+                if index >= N {
+                    return Err(crate::state(format!(
+                        "conditional selected unknown branch {index}"
+                    )));
+                }
+                Ok(index)
+            })),
             false,
         )
     }
@@ -1005,7 +909,7 @@ impl GraphBuilder {
             )));
         }
         node.metadata.fallible = fallible;
-        node.metadata.conditional = matches!(operation, Computation::Conditional { .. });
+        node.metadata.conditional = matches!(operation, Computation::Conditional(_));
         node.metadata.callable = Some(type_name::<F>().into());
         node.callable = Some((TypeId::of::<F>(), std::mem::size_of::<F>() == 0));
         node.arguments = arguments;
@@ -1013,7 +917,11 @@ impl GraphBuilder {
         Ok(())
     }
 
-    pub fn compile(self) -> Result<Graph> {
+    pub fn compile(mut self) -> Result<Graph> {
+        // Explicit codecs are complete here and take precedence over derived ones.
+        for describe in std::mem::take(&mut self.types) {
+            describe(&mut self.registry)?;
+        }
         let root = self
             .root
             .clone()

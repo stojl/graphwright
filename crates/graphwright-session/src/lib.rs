@@ -19,8 +19,6 @@ use graphwright::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs::File,
-    io::BufReader,
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard},
 };
@@ -331,7 +329,7 @@ fn restore<M: ModelDefinition>(engine: &Engine, path: &Path) -> Result<Scenario<
 where
     M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
 {
-    let artifact: ScenarioArtifact = read_json(BufReader::new(File::open(path)?))?;
+    let artifact: ScenarioArtifact = read_json(path)?;
     engine.restore(&artifact)
 }
 

@@ -98,8 +98,6 @@ impl ModelDefinition for LargeValues {
     type Config = ();
 
     fn build(builder: &mut GraphBuilder, (): ()) -> GraphResult<Self> {
-        builder
-            .register_size_estimator::<Arc<[f64]>>(|series| std::mem::size_of_val(series.as_ref()));
         let root = builder.root("series", "Series", "series")?;
         let mut nodes = Vec::new();
         for offset in 0..SERIES_COUNT {
@@ -177,12 +175,6 @@ fn overlapping_large_values() -> GraphResult<()> {
         warm.evidence().count(Outcome::Reused),
         peak_before,
         peak_rss(),
-    );
-    println!(
-        "Estimated payload bytes: cache {}, first retained execution {}, second retained execution {}",
-        engine.memory_usage()?.cache.estimated_payload_bytes,
-        a.memory_usage().estimated_payload_bytes,
-        b.memory_usage().estimated_payload_bytes,
     );
     Ok(())
 }

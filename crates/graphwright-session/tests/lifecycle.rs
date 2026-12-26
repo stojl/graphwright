@@ -7,7 +7,7 @@ use graphwright_session::core::{
 use graphwright_session::{Demand, Session, Status, View};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs,
     path::PathBuf,
     sync::{
         Arc,
@@ -624,7 +624,7 @@ fn commands_recheck_at_publication_and_restore_atomically() -> Result<()> {
 
     let file = ArtifactFile::new();
     session.save(&committed, &file.0)?;
-    let artifact: ScenarioArtifact = read_json(File::open(&file.0)?)?;
+    let artifact: ScenarioArtifact = read_json(&file.0)?;
     let headless = fixture.engine.restore::<Model>(&artifact)?;
     assert_eq!(headless.get(headless.model().input)?, &22);
 
@@ -697,7 +697,7 @@ fn frame_commands_save_one_validated_candidate_and_publish_errors_independently(
         view.result(view.model().remote)?.outdated.unwrap().value,
         &14
     );
-    let record: ScenarioArtifact = read_json(File::open(&file.0)?)?;
+    let record: ScenarioArtifact = read_json(&file.0)?;
     let restored = fixture.engine.restore::<Model>(&record)?;
     assert_eq!(restored.get(restored.model().budget)?, &225);
     assert_eq!(restored.get(restored.model().group_size.unwrap())?, &7);

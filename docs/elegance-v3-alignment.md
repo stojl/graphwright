@@ -7,12 +7,12 @@
 | Classification | Public surface | Role |
 |---|---|---|
 | Essential | `Param`, `Node`, `module!`, `ModuleDefinition`, `Scenario`, `Engine`, `Transaction`, `Execution`, `Value`, `Result`, `Error` | Declare a model, edit its committed state and read several typed results. |
-| Essential for saved models | `PersistedValue`, `ScenarioArtifact`, `Engine::{save,restore,record_run,rerun}`, `Snapshot`, `RunComparison`, JSON readers and writers | Persist model state and observations separately. Compare against an explicitly selected baseline. |
-| Essential for egui apps | `Host`, `ModelUi`, default parameter editing, `ParamEditor` selectors and `show_result` | Render and edit the active committed state through one view. |
+| Essential for saved models | `#[derive(Value)]` with a schema, `ScenarioArtifact`, `Engine::{save,restore,record_run,rerun}`, `Snapshot`, `RunComparison`, JSON readers and writers | Persist model state and observations separately. Compare against an explicitly selected baseline. |
+| Essential for egui apps | `Host`, `ModelUi`, its text, checkbox and selection editors, `ParamEditor` and `show_result` | Render and edit the active committed state through one view. |
 | Advanced authoring | `Graph`, `GraphBuilder`, `ModuleId`, `NodeId`, `ModuleCollection`, `ModuleEntry`, `KeyedList`, `Projection`, `KeyedProjection`, `Arguments`, `Dependency`, builder options, diagnostics and `Computed<T>` | Build or inspect dynamic structure, attach operation diagnostics and project collections. `Computed<T>` wraps one operation's value and diagnostics inside the ordinary computation model. |
-| Advanced evaluation | `ExecutionContext`, `Targets`, `ExecutionSettings`, `Retention`, sweep cases, cache and payload statistics, graph and result IDs, parameter readiness and state | Inject application resources, select outputs programmatically and control retention or inspection. A scenario sweep retains the distinct semantics of branching from one model. |
+| Advanced evaluation | `ExecutionContext`, `Targets`, `ExecutionSettings`, `Retention`, sweep cases, cache statistics, graph and result IDs, parameter readiness and state | Inject application resources, select outputs programmatically and control retention or inspection. A scenario sweep retains the distinct semantics of branching from one model. |
 | Advanced migration and audit | Manifests, entry and parameter records, registries and drafts, migration and restore policies, `UpgradeReport`, `RerunOptions`, `Rerun`, `SavedRun`, `RunMode`, `Report`, `NodeDifference`, outcome and provenance objects | Preserve historical schemas and identities, resolve a current schema, and inspect implementation or evidence changes. |
-| Advanced event and UI integration | Core `Session`, `LiveHistory`, live checkpoint, event, commit and pending-run types, `graphwright-session` views, commands, demand and scheduler types, egui `Bindings`, `Frame`, `Binding`, editor, placeholder and collection types | Publish a scenario optimistically, retain event history, or integrate coherent results and native widgets into a custom host. The core session has no background renderer. |
+| Advanced UI integration | `graphwright-session` views, commands, demand and scheduler types, egui `Bindings`, `Binding`, editor, placeholder and collection types | Integrate coherent results and native widgets into a custom host. |
 | Adapter-facing | `RetainedCache`, `ReuseVerifier`, `VerifiedResult`, `EvaluationPool`, `EvaluationScope`, `PendingEvaluation`, `ScopedEvaluation`, builder and macro bridge items marked `doc(hidden)` | Share the headless evaluator with the separate scheduler and expand typed modules. |
 | Internal | Cache keys and entries, request bookkeeping, erased values and codecs, graph slots and targets, drafts and widget feedback, worker jobs and publication | Keep implementation state behind typed entry points. |
 
@@ -22,15 +22,18 @@
 |---|---|
 | `Engine::evaluate_targets(&scenario, targets)` | Pass `targets` to `Engine::evaluate`. It also accepts handles, tuples and a borrowed projection. Code wrapping a generic `Into<Node<T>>` can use `let node: Node<T> = handle.into()` before evaluation. |
 | `Engine::evaluate_with_settings` | Use `Engine::evaluate_with(&scenario, targets, settings, Retention::Targets)` to retain the previous behavior. |
-| `RunRequest::Outputs` | Select stable IDs explicitly with `RunRequest::Nodes` in a live-history integration. Use typed handles with `Engine::evaluate` in a typed scenario. Existing output annotations remain readable as description metadata. |
+| Core `Session`, `LiveHistory` and live checkpoints | Hold a `Scenario` and call `Engine::{edit,evaluate}`, or use `graphwright_session::Session` for background evaluation. Save models with `Engine::save` and runs with `Execution::archive`. |
 | `Execution::snapshot()` | Use `archive()` when exporting values and `evidence()` or `record()` when inspecting a run without encoding its values. |
-| `Frame::{selector,selector_at}` and `ParamEditor::select_from(node)` | Use `gw.param_editor(param).select_from(node, id, label)`, adding `.placement(key)` for repeated controls. For an existing `Vec<Id>`, pass `Clone::clone` and `ToString::to_string`. Application IDs need `Eq` and `Hash` for duplicate detection. |
-| `Frame::content2(...)` | Use `ModelUi::show_when_ready_with((first, second), height, placeholder, render)`. |
-| `Frame::{text,value}` | Use `ModelUi::{edit_param,show_result}` in a host, or the manual `text_at` and `value_at` methods with `()` as placement. The latter preserves `value`'s last-known display behavior. |
+| `PersistedValue`, and `register` in `module!` | Derive `graphwright::Value`. A type with `#[graph(schema = "…")]` brings its codec to every graph that declares it. |
+| `define_report`, `try_define_report`, `try_define_error_report` | Use `define`, `try_define` or `try_define_error`. Each accepts a value or a `Computed<T>`. |
+| egui `Frame`, `with_ui`, layout adapters and `gw.ui` | `ModelUi` is the only handle. Use native egui containers and pass the current `ui` to each control. |
+| `text_editors!`, `DefaultEditor`, `edit_param(s)` | Choose the editor at the call: `gw.text`, `gw.checkbox`, `gw.select` or `gw.editor(param)`. |
+| `memory_usage` and size estimators | Removed. `Engine::cached_entry_count` reports the cache size, and execution records show what was reused. |
+| `ScenarioArtifact::import_v1` | Removed with model format 1. |
 
-Model format 2, execution evidence format 3, explicit model format 1 imports and live checkpoints remain readable through their supported loaders. A historical evidence file produced without saved-model metadata can still be inspected with the general snapshot API. Establish a revision-bound baseline with `record_run` before using `rerun` or `compare_run`. Domain codecs and stable keys remain application contracts. Old module schema upgrades stay available for the workforce demo and model fixtures.
+Model format 2 and execution evidence format 3 are readable. A historical evidence file produced without saved-model metadata can still be inspected with the general snapshot API. Establish a revision-bound baseline with `record_run` before using `rerun` or `compare_run`. Domain codecs and stable keys remain application contracts. The workforce tests and model fixtures cover old module schema upgrades.
 
-The minimal example and workforce app cover ordinary rendering, restoration and selection. The corpus example covers recording, migration and historical comparison. The portfolio, reserve rollforward and solar lab remain advanced examples for structural edits, keyed composition and live history. The CLI's `inspect`, `impact`, `diff` and `graph` commands consume saved descriptions and evidence.
+The minimal example and workforce app cover ordinary rendering, restoration and selection. The corpus example covers recording, migration and historical comparison. The portfolio, reserve rollforward and solar lab remain advanced examples for structural edits and keyed composition. The CLI's `inspect`, `impact`, `diff` and `graph` commands consume saved descriptions and evidence.
 
 ## Cache and observations
 
@@ -49,6 +52,8 @@ A refresh affects new scenarios. Old executions and archived observations stay f
 The archive stores actual dependencies, observed versions and producing executions where known. `Retention::Selected` preserves only requested targets and selected intermediates from the demanded subgraph. Discarding a value or its producer archive can leave an evidence gap. Source provenance and implementation labels can identify relevant changes without establishing causality.
 
 ## Reference application baseline
+
+This section records the state at the time of the v3 alignment. The API has since changed as described above.
 
 The starting native minimal app used one typed model, `Engine`, `Host`, parameter editors and a single result widget. Its render closure made three Graphwright calls after retrieving the model (`scroll_area`, `edit_params`, `show_result`). It kept zero duplicate committed values and made zero explicit cache-management calls. The workforce app already reused its directory across unrelated edits, maintained local invalid drafts and invalidated the directory through an explicit command. It rendered stored IDs as labels and had no headless resolution output for deleted records. The headless portfolio benchmark provided the baseline for evaluation time, reuse and shared payload retention. Its source and fixture sizes are the same in both runs.
 

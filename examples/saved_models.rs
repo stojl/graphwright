@@ -2,7 +2,7 @@
 
 use graphwright::{
     Engine, Error, ExecutionContext, Result,
-    audit::{FloatTolerance, RunComparison, Status},
+    audit::{FloatTolerance, RunComparison, Verdict},
     engine::{RerunOptions, Retention, Snapshot},
     module,
     persistence::{MigrationRegistry, ScenarioArtifact, read_json, write_json_new},
@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
-    io::BufReader,
-    path::{Path, PathBuf},
+    fs,
+    io::ErrorKind,
+    path::Path,
     thread,
     time::Instant,
 };
@@ -70,7 +70,7 @@ struct Rates {
 }
 
 impl Rates {
-    fn read(&self, feed: &str) -> std::result::Result<f64, String> {
+    fn read(&self, feed: &str) -> Result<f64, String> {
         if feed == "offline" && !self.historical {
             Err("rate feed unavailable".into())
         } else {
@@ -150,116 +150,105 @@ fn migrations() -> Result<MigrationRegistry> {
     Ok(registry)
 }
 
-fn read<T: serde::de::DeserializeOwned>(path: PathBuf) -> Result<T> {
-    read_json(BufReader::new(File::open(path)?))
-}
-
 fn check_model(
     directory: &Path,
     engine: &Engine,
     migrations: &MigrationRegistry,
     target_paths: &[String],
     tolerance: Option<FloatTolerance>,
-) -> (&'static str, Json) {
-    let mut report =
-        json!({ "model": directory.file_name().unwrap_or_default().to_string_lossy() });
-    let evaluated =
-        (|| -> Result<&'static str> {
-            let saved: ScenarioArtifact = read(directory.join("model.json"))?;
-            report["revision"] = json!(saved.revision()?);
-            let baseline = match read::<Snapshot>(directory.join("baseline.json")) {
-                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                    report["error"] = json!("missing baseline");
-                    return Ok("incomparable");
-                }
-                other => other?,
-            };
-            report["baseline"] = json!(baseline.id);
-            let targets = target_paths
-                .iter()
-                .map(|path| {
-                    baseline
-                        .graph
-                        .find(path)
-                        .cloned()
-                        .ok_or_else(|| Error::Query(format!("unknown target {path}")))
-                })
-                .collect::<Result<BTreeSet<_>>>()?;
-            let rerun = engine.rerun::<Ledger>(
-                &saved,
-                &baseline,
-                RerunOptions {
-                    migrations: Some(migrations),
-                    targets: (!targets.is_empty()).then_some(&targets),
-                    ..RerunOptions::default()
-                },
-            )?;
-            let run = rerun.execution;
-            let candidate = run.archive();
-            let difference = baseline.compare_run(
-                candidate,
-                RunComparison {
-                    graph: Some(run.graph()),
-                    float_tolerance: tolerance,
-                },
-            )?;
-            let revision = rerun.model.revision()?;
-            let revision_path = directory.join(format!("model-{revision}.json"));
-            match write_json_new(&rerun.model, &revision_path) {
-                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let existing: ScenarioArtifact = read(revision_path)?;
-                    if existing.revision()? != revision {
-                        return Err(Error::State(
-                            "saved revision file has different contents".into(),
-                        ));
-                    }
-                }
-                result => result?,
+) -> (Verdict, Json) {
+    let mut report = json!({});
+    let verdict = compare(
+        directory,
+        engine,
+        migrations,
+        target_paths,
+        tolerance,
+        &mut report,
+    )
+    .unwrap_or_else(|error| {
+        report["error"] = json!(error.to_string());
+        Verdict::Failed
+    });
+    (verdict, report)
+}
+
+/// Fill in the report as evidence becomes available, so a later error keeps it.
+fn compare(
+    directory: &Path,
+    engine: &Engine,
+    migrations: &MigrationRegistry,
+    target_paths: &[String],
+    tolerance: Option<FloatTolerance>,
+    report: &mut Json,
+) -> Result<Verdict> {
+    let saved: ScenarioArtifact = read_json(directory.join("model.json"))?;
+    report["revision"] = json!(saved.revision()?);
+    let baseline: Snapshot = match read_json(directory.join("baseline.json")) {
+        Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
+            report["error"] = json!("missing baseline");
+            return Ok(Verdict::Incomparable);
+        }
+        other => other?,
+    };
+    report["baseline"] = json!(baseline.id);
+    let targets = target_paths
+        .iter()
+        .map(|path| {
+            let id = baseline.graph.find(path).cloned();
+            id.ok_or_else(|| Error::Query(format!("unknown target {path}")))
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    let rerun = engine.rerun::<Ledger>(
+        &saved,
+        &baseline,
+        RerunOptions {
+            migrations: Some(migrations),
+            targets: (!targets.is_empty()).then_some(&targets),
+            ..RerunOptions::default()
+        },
+    )?;
+    let candidate = rerun.execution.archive();
+    let difference = baseline.compare_run(
+        candidate,
+        RunComparison {
+            graph: Some(rerun.execution.graph()),
+            float_tolerance: tolerance,
+        },
+    )?;
+    let revision = rerun.model.revision()?;
+    let revision_path = directory.join(format!("model-{revision}.json"));
+    match write_json_new(&rerun.model, &revision_path) {
+        Err(Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists => {
+            let existing: ScenarioArtifact = read_json(revision_path)?;
+            if existing.revision()? != revision {
+                return Err(Error::State(
+                    "saved revision file has different contents".into(),
+                ));
             }
-            write_json_new(
-                candidate,
-                directory.join(format!("run-{}.json", candidate.id)),
-            )?;
-            report["migration"] = json!(rerun.migration);
-            report["earliest_observed"] = json!(difference.first_divergences());
-            report["evidence_gaps"] = json!(difference.candidate_evidence_gaps);
-            report["targets"] =
-                json!(difference.targets.iter().map(|(id, status)| {
+        }
+        result => result?,
+    }
+    write_json_new(
+        candidate,
+        directory.join(format!("run-{}.json", candidate.id)),
+    )?;
+    report["migration"] = json!(rerun.migration);
+    report["earliest_observed"] = json!(difference.first_divergences());
+    report["evidence_gaps"] = json!(difference.candidate_evidence_gaps);
+    report["targets"] = difference
+        .targets
+        .iter()
+        .map(|(id, status)| {
             let row = &difference.nodes[id];
-            (id, json!({
+            let target = json!({
                 "status": status, "path": row.baseline_path, "detail": row.detail,
                 "baseline": row.baseline_value, "candidate": row.candidate_value,
-            }))
-        }).collect::<BTreeMap<_, _>>());
-            let statuses = difference.targets.values();
-            Ok(
-                if statuses.clone().any(|status| *status == Status::Failed) {
-                    "failed"
-                } else if statuses.clone().any(|status| {
-                    matches!(
-                        status,
-                        Status::Added
-                            | Status::Removed
-                            | Status::Incompatible
-                            | Status::NotRecorded
-                            | Status::Unavailable
-                    )
-                }) {
-                    "incomparable"
-                } else if difference.matches() {
-                    "unchanged"
-                } else {
-                    "changed"
-                },
-            )
-        })();
-    match evaluated {
-        Ok(status) => (status, report),
-        Err(error) => {
-            report["error"] = json!(error.to_string());
-            ("failed", report)
-        }
-    }
+            });
+            (id.to_string(), target)
+        })
+        .collect();
+    Ok(difference.verdict())
 }
 
 fn check(
@@ -270,68 +259,45 @@ fn check(
 ) -> Result<()> {
     let engine = engine(false)?;
     let migrations = migrations()?;
-    let mut models = fs::read_dir(root)?
-        .map(|entry| {
-            let entry = entry?;
-            Ok(entry.file_type()?.is_dir().then(|| entry.path()))
-        })
-        .collect::<std::io::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+    let mut models = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            models.push(entry.path());
+        }
+    }
     models.sort_unstable();
     let start = Instant::now();
     let mut counts = BTreeMap::from([
-        ("unchanged", 0),
-        ("changed", 0),
-        ("incomparable", 0),
-        ("failed", 0),
+        (Verdict::Unchanged, 0),
+        (Verdict::Changed, 0),
+        (Verdict::Incomparable, 0),
+        (Verdict::Failed, 0),
     ]);
     for chunk in models.chunks(workers) {
         thread::scope(|scope| {
             let jobs: Vec<_> = chunk
                 .iter()
                 .map(|path| {
-                    let engine = &engine;
-                    let migrations = &migrations;
+                    let (engine, migrations) = (&engine, &migrations);
                     scope.spawn(move || check_model(path, engine, migrations, targets, tolerance))
                 })
                 .collect();
             for (path, job) in chunk.iter().zip(jobs) {
-                let (status, mut row) = job.join().unwrap_or_else(|_| {
-                    (
-                        "failed",
-                        json!({
-                            "model": path.file_name().unwrap_or_default().to_string_lossy(),
-                            "error": "comparison worker panicked",
-                        }),
-                    )
+                let (verdict, mut row) = job.join().unwrap_or_else(|_| {
+                    let report = json!({ "error": "comparison worker panicked" });
+                    (Verdict::Failed, report)
                 });
-                *counts.get_mut(status).expect("known model status") += 1;
-                row["status"] = json!(status);
+                *counts.entry(verdict).or_default() += 1;
+                row["model"] = json!(path.file_name().unwrap_or_default().to_string_lossy());
+                row["status"] = json!(verdict);
                 println!("{row}");
             }
         });
     }
     println!("{}", json!({ "counts": counts }));
     let seconds = start.elapsed().as_secs_f64();
-    let peak = fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find(|line| line.starts_with("VmHWM:"))
-                .map(str::to_owned)
-        });
-    eprintln!(
-        "{} models in {seconds:.3}s, {:.1} models/s, peak RSS {}",
-        models.len(),
-        models.len() as f64 / seconds,
-        peak.as_deref()
-            .unwrap_or("unavailable")
-            .trim_start_matches("VmHWM:")
-            .trim()
-    );
+    eprintln!("{} models in {seconds:.3}s", models.len());
     Ok(())
 }
 

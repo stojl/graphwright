@@ -1,7 +1,4 @@
-use super::{
-    Change, Commit, ParamChange, ParamState, param_changes,
-    scenario::{ParamValue, SourceKind},
-};
+use super::scenario::{ParamState, ParamValue, SourceKind};
 use crate::identity::occurrence;
 use crate::{Graph, ModuleId, NodeId, Param, Result, Value, graph::same_bindings, state};
 use serde::{Deserialize, Serialize};
@@ -9,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use uuid::Uuid;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdChanges<T: Ord> {
@@ -44,6 +42,14 @@ impl<T: Ord + Clone> IdChanges<T> {
                 .collect(),
         }
     }
+}
+
+/// A param whose value occurrence differs between two scenarios.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamChange {
+    pub id: NodeId,
+    pub previous: Option<Uuid>,
+    pub current: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,25 +147,6 @@ impl Retired {
         let desc = graph.description();
         self.check_inventory(desc.nodes.keys(), desc.modules.keys())
     }
-
-    pub(super) fn from_history(commits: &[Arc<Commit>]) -> Self {
-        let mut retired = Self::default();
-        for commit in commits {
-            if let Change::Structure(change) = &commit.change {
-                retired
-                    .nodes
-                    .retain(|id| !change.restored_nodes.contains(id));
-                retired.nodes.extend(change.nodes.removed.iter().cloned());
-                retired
-                    .modules
-                    .retain(|id| !change.restored_modules.contains(id));
-                retired
-                    .modules
-                    .extend(change.modules.removed.iter().cloned());
-            }
-        }
-        retired
-    }
 }
 
 /// Explicit decisions applied during a structural edit, before publication.
@@ -176,8 +163,9 @@ pub struct Migration<'a> {
 }
 
 impl<'a> Migration<'a> {
-    pub fn previous(&self) -> &ParamState {
-        self.previous
+    /// Read a param of the previous scenario.
+    pub fn previous<T: Value>(&self, param: Param<T>) -> Result<&T> {
+        self.previous.get(param)
     }
     pub fn previous_graph(&self) -> &Graph {
         self.previous_graph
@@ -309,7 +297,6 @@ impl<'a> Migration<'a> {
 
 pub(super) struct Plan {
     pub scenario: ParamState,
-    pub invalidated: BTreeSet<NodeId>,
     pub change: StructureChange,
     pub retired: Retired,
 }
@@ -511,7 +498,14 @@ pub(super) fn prepare(
     let change = StructureChange {
         nodes,
         modules,
-        params: param_changes(scenario, &next_scenario, params.iter()),
+        params: params
+            .into_iter()
+            .map(|id| ParamChange {
+                previous: scenario.values().get(&id).map(|value| value.revision),
+                current: values.get(&id).map(|value| value.revision),
+                id,
+            })
+            .collect(),
         remapped_params: migration.remapped_params,
         dropped_params: migration.dropped_params,
         restored_nodes,
@@ -524,10 +518,8 @@ pub(super) fn prepare(
         refreshed_constants,
         resource_context_changed,
     };
-    let invalidated = next.affected(dirty);
     Ok(Plan {
         scenario: next_scenario,
-        invalidated,
         change,
         retired,
     })

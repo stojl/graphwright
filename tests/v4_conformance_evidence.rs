@@ -1,7 +1,8 @@
 use graphwright::{
-    Engine, Error, Graph, GraphBuilder, LiveHistory, ModelDefinition, Node, Result, Targets, Value,
-    audit::{Alignment, Status},
-    engine::{ExecutionSettings, LiveRetention, Outcome, RestorePolicy, RunRequest, SourceKind},
+    Engine, Error, ExecutionContext, Graph, GraphBuilder, ModelDefinition, Node, Param, Result,
+    Targets, Value,
+    audit::{Alignment, Comparison, Status},
+    engine::{Outcome, RestorePolicy, SourceKind},
     graph::{BuildCompatibility, BuildLimits, NodeOptions, ParamOptions},
     module,
 };
@@ -157,101 +158,76 @@ impl Drop for Reentrant {
 
 type Callback = Arc<dyn Fn() + Send + Sync>;
 
-#[test]
-fn bounded_live_eviction_releases_large_values_outside_the_live_lock() -> Result<()> {
-    let callback: Arc<Mutex<Option<Callback>>> = Arc::default();
-    let (graph, (source, output)) = Graph::build(|builder| {
+struct Churn {
+    source: Param<u8>,
+    output: Node<Reentrant>,
+}
+
+impl ModelDefinition for Churn {
+    type Config = ();
+
+    fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
+        let callback = builder.context().resource::<Callback>()?;
         let root = builder.root("churn", "Churn", "churn")?;
-        let param = builder.param(&root, "param", "param", Some(1_u8), ParamOptions::default())?;
-        let callback = callback.clone();
+        let source = builder.param(&root, "param", "param", Some(1_u8), ParamOptions::default())?;
         let output = builder.compute(
             &root,
             "output",
             NodeOptions::new("bytes@1"),
-            (param,),
+            (source,),
             move |value: &u8| Reentrant {
-                callback: callback.lock().unwrap().as_ref().unwrap().clone(),
+                callback: (*callback).clone(),
                 bytes: vec![*value; 2 * 1024 * 1024].into(),
             },
         )?;
-        Ok((param, output))
-    })?;
-    let live = Arc::new(LiveHistory::new_with_retention(
-        graph,
-        LiveRetention {
-            cache_entries: 1,
-            commits: 1,
-            executions: 1,
-            subscriber_backlog: 1,
-        },
-    )?);
-    let (_, observer) = live.subscribe();
-    let (released, dropped) = mpsc::channel();
-    let reenter = Arc::downgrade(&live);
-    *callback.lock().unwrap() = Some(Arc::new(move || {
-        if let Some(live) = reenter.upgrade() {
-            let _ = released.send(live.view().scenario.revision());
-        }
-    }));
-    let first = live.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    let bytes = Arc::downgrade(&first.execution.get(output)?.bytes);
-    drop(first);
-    let cloned = live.clone();
-    let (finished, result) = mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let operation = (|| {
-            cloned.transaction(|tx| tx.set(source, 2))?;
-            cloned.transaction(|tx| tx.set(source, 3))?;
-            cloned.run(RunRequest::All, ExecutionSettings::default(), false)?;
-            Ok::<_, Error>(())
-        })();
-        finished.send(operation).unwrap();
-    });
-    result
-        .recv_timeout(Duration::from_secs(5))
-        .expect("publication and eviction must make progress")?;
-    worker.join().unwrap();
-    dropped
-        .recv_timeout(Duration::from_secs(1))
-        .expect("evicted value called back into the live view");
-    assert!(bytes.upgrade().is_none());
-    assert_eq!(live.history().len(), 1);
-    assert_eq!(live.revision_history().len(), 2);
-    assert_eq!(live.executions().len(), 1);
-    assert!(observer.recv().is_ok());
-    assert!(matches!(
-        observer.try_recv(),
-        Err(mpsc::TryRecvError::Disconnected)
-    ));
-    Ok(())
+        Ok(Self { source, output })
+    }
 }
 
 #[test]
-fn live_checkpoint_preserves_current_evidence_and_checks_configuration_encoding() -> Result<()> {
-    let compiler = |builder: &mut GraphBuilder, value: &Option<f64>| {
-        let root = builder.root("checkpoint", "Checkpoint", "checkpoint")?;
-        builder.constant(
-            &root,
-            "present",
-            "present",
-            value.is_some(),
-            NodeOptions::new("presence@1"),
-        )
-    };
-    let retention = LiveRetention {
-        executions: 0,
-        ..LiveRetention::default()
-    };
-    let live = LiveHistory::configured_with_retention(Some(1.0), compiler, retention)?;
-    let run = live.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    let mut encoded = serde_json::to_value(live.checkpoint())?;
-    encoded["revisions"][0]["topology"]["validations"] = serde_json::json!({});
-    let restored =
-        LiveHistory::reopen_with_retention(serde_json::from_value(encoded)?, compiler, retention)?;
-    assert!(restored.executions().is_empty());
-    assert_eq!(restored.view().latest.unwrap().id, run.snapshot.id);
-    let invalid = LiveHistory::configured(Some(f64::INFINITY), compiler)?;
-    assert!(serde_json::to_vec(&invalid.checkpoint()).is_err());
+fn cache_eviction_releases_large_values_outside_the_engine_lock() -> Result<()> {
+    // Dropping an evicted value calls back into the engine that evicted it.
+    let evicting: Arc<Mutex<Option<Engine>>> = Arc::default();
+    let (released, dropped) = mpsc::channel();
+    let reenter = evicting.clone();
+    let callback: Callback = Arc::new(move || {
+        let engine = reenter.lock().unwrap().clone();
+        if let Some(engine) = engine {
+            let _ = released.send(engine.cached_entry_count().is_ok());
+        }
+    });
+    let engine = Engine::with_context_and_cache_capacity(
+        ExecutionContext::new().with_resource(callback, "callback@1")?,
+        1,
+    );
+    *evicting.lock().unwrap() = Some(engine.clone());
+    let base = engine.create::<Churn>(())?;
+    let output = base.model().output;
+    let bytes = Arc::downgrade(&engine.evaluate(&base, output)?.get(output)?.bytes);
+    assert!(bytes.upgrade().is_some());
+    let (finished, result) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let operation = (|| {
+            let edited = engine.edit(&base, |tx| tx.set(tx.model().source, 2))?;
+            engine.evaluate(&edited, output)?;
+            engine.cached_entry_count()
+        })();
+        finished.send(operation).unwrap();
+    });
+    let cached = result
+        .recv_timeout(Duration::from_secs(5))
+        .expect("evaluation and eviction must make progress")?;
+    worker.join().unwrap();
+    assert_eq!(cached, 1);
+    assert!(
+        dropped
+            .recv_timeout(Duration::from_secs(1))
+            .expect("evicted value called back into the engine")
+    );
+    assert!(bytes.upgrade().is_none());
+    // Break the engine, cache and callback cycle outside the callback's lock.
+    let last = evicting.lock().unwrap().take();
+    drop(last);
     Ok(())
 }
 
@@ -320,15 +296,15 @@ fn frontiers_follow_each_dag_even_when_their_union_is_cyclic() -> Result<()> {
     let mut legacy = old_run.archive().clone();
     legacy.lineage = None;
     assert!(legacy.compare(&legacy).is_err());
-    legacy.compare_with(&legacy, None, Alignment::StableKeys)?;
+    let stable_keys = Comparison {
+        alignment: Alignment::StableKeys,
+        ..Comparison::default()
+    };
+    legacy.compare_with(&legacy, stable_keys)?;
     let unrelated = engine.create::<ReadinessModel>(())?;
     let mut unrelated = engine.run_all(&unrelated)?.archive().clone();
     unrelated.lineage = None;
-    assert!(
-        legacy
-            .compare_with(&unrelated, None, Alignment::StableKeys)
-            .is_err()
-    );
+    assert!(legacy.compare_with(&unrelated, stable_keys).is_err());
     Ok(())
 }
 

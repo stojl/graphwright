@@ -122,7 +122,7 @@ fn main() -> graphwright::Result<()> {
             &engine.save(&scenario)?, RestorePolicy::HistoricalImplementation)?;
         assert_eq!(restored.restored_implementation(), Some(BuildCompatibility::Same));
     } else {
-        let artifact = graphwright::persistence::read_json(std::fs::File::open(path)?)?;
+        let artifact = graphwright::persistence::read_json(path)?;
         let scenario = engine.restore::<Downstream>(&artifact)?;
         assert_eq!(artifact.implementation, scenario.graph().description().build);
         assert_eq!(scenario.restored_implementation(), Some(BuildCompatibility::Changed));

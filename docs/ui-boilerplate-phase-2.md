@@ -1,5 +1,7 @@
 # Graphwright UI boilerplate reduction, Phase 2
 
+> Historical report. The adapters and editor macro described here have since been replaced. See the [current UI guide](advanced.md#author-a-native-application).
+
 Baseline commit `cc4b5a02e15d96c15a09448c226fb289d213b172`. Final implementation commit `dc803fb4e8d436403c02cfb54153b2423449647c`. This report and its screenshots follow the implementation commit.
 
 ## Physical lines

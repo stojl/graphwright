@@ -1,13 +1,12 @@
-use graphwright::{
-    Engine, Error, Graph, KeyedList, ModelDefinition, PersistedValue, Result, Value, module,
-};
+use graphwright::{Engine, Error, Graph, KeyedList, ModelDefinition, Result, Value, module};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
-#[derive(Debug, PartialEq, Serialize, Deserialize, PersistedValue)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Value)]
 #[graph(schema = "test-quantity@1")]
 struct Quantity(u32);
 
-#[derive(Serialize, Deserialize, PersistedValue)]
+#[derive(Serialize, Deserialize, Value)]
 #[graph(schema = "test-quantity@1")]
 struct OtherQuantity(u32);
 
@@ -18,22 +17,20 @@ module! {
         /// A copy of the input.
         #[graph(label = "Calculated quantity")]
         pub node output_quantity: u32 = quantity(input_quantity);
-        register Quantity;
     }
 }
 
 module! {
     #[graph(config_schema = "test-configuration@2", model_schema_version = 2)]
     ConfiguredRoot(config initial: u32) {
-        register Quantity;
         pub param input_quantity: Quantity = Quantity(initial);
     }
 }
 
 module! {
     CollidingRoot() {
-        register Quantity;
-        register OtherQuantity;
+        param quantity: Quantity = Quantity(1);
+        param other: OtherQuantity = OtherQuantity(1);
     }
 }
 
@@ -42,7 +39,7 @@ fn quantity(value: &Quantity) -> u32 {
 }
 
 #[test]
-fn registration_and_metadata_for_both_macro_root_shapes() -> Result<()> {
+fn derived_schemas_and_metadata_for_both_macro_root_shapes() -> Result<()> {
     let engine = Engine::new();
     let scenario = engine.create::<DefaultRoot>(())?;
     let graph = scenario.graph();
@@ -55,7 +52,7 @@ fn registration_and_metadata_for_both_macro_root_shapes() -> Result<()> {
     assert_eq!(output.label, "Calculated quantity");
     assert_eq!(output.description, "A copy of the input.");
     let saved = engine.save(&scenario)?;
-    assert_eq!(saved.params[0].schema, Quantity::SCHEMA);
+    assert_eq!(saved.params[0].schema, "test-quantity@1");
     let restored = engine.restore::<DefaultRoot>(&saved)?;
     assert_eq!(restored.get(restored.model().input_quantity)?, &Quantity(2));
 
@@ -97,7 +94,6 @@ fn manual_codecs_remain_available_to_macro_roots() -> Result<()> {
                 Ok(Custom(value))
             },
         )?;
-        builder.register_size_estimator::<Custom>(|_| 0);
         ManualRoot::build(builder)
     })?;
     let description = graph.inspect_node(root.custom)?;
@@ -106,6 +102,89 @@ fn manual_codecs_remain_available_to_macro_roots() -> Result<()> {
         description.param.as_ref().unwrap().default,
         Some("42".into())
     );
+    Ok(())
+}
+
+module! {
+    Containers() {
+        pub param list: Vec<Quantity> = vec![Quantity(1), Quantity(2)];
+        pub param absent: Option<Quantity> = None;
+        pub param nested: Option<Vec<Quantity>> = Some(vec![Quantity(3)]);
+        pub param shared: Arc<Quantity> = Arc::new(Quantity(4));
+    }
+}
+
+#[test]
+fn containers_of_derived_values_round_trip_without_registration() -> Result<()> {
+    let engine = Engine::new();
+    let initial = engine.create::<Containers>(())?;
+    let edited = engine.edit(&initial, |tx| {
+        let model = initial.model();
+        tx.set(model.absent, Some(Quantity(5)))?;
+        tx.set(model.list, vec![])
+    })?;
+    let saved = serde_json::to_vec(&engine.save(&edited)?)?;
+    let restored = Engine::new().restore::<Containers>(&serde_json::from_slice(&saved)?)?;
+    let model = restored.model();
+    assert_eq!(restored.get(model.list)?, &[]);
+    assert_eq!(restored.get(model.absent)?, &Some(Quantity(5)));
+    assert_eq!(restored.get(model.nested)?, &Some(vec![Quantity(3)]));
+    assert_eq!(**restored.get(model.shared)?, Quantity(4));
+
+    let graph = restored.graph();
+    let mut schemas = std::collections::BTreeSet::new();
+    schemas.insert(graph.inspect_node(model.list)?.schema.clone().unwrap());
+    schemas.insert(graph.inspect_node(model.absent)?.schema.clone().unwrap());
+    schemas.insert(graph.inspect_node(model.nested)?.schema.clone().unwrap());
+    schemas.insert(graph.inspect_node(model.shared)?.schema.clone().unwrap());
+    assert_eq!(schemas.len(), 4);
+    assert!(
+        schemas
+            .iter()
+            .all(|schema| schema.contains("test-quantity@1"))
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_codecs_take_precedence_over_derived_ones() -> Result<()> {
+    let (graph, root) = Graph::build(|builder| {
+        builder.register_codec::<Quantity>(
+            "test-explicit@1",
+            |value| Ok(format!("{} units", value.0).into()),
+            |_| Err(Error::State("not needed".into())),
+        )?;
+        DefaultRoot::build(builder)
+    })?;
+    let input = graph.inspect_node(root.input_quantity)?;
+    assert_eq!(input.schema.as_deref(), Some("test-explicit@1"));
+    assert_eq!(
+        input.param.as_ref().unwrap().default,
+        Some("2 units".into())
+    );
+    Ok(())
+}
+
+/// The schema arrives through an outer macro's literal fragment.
+macro_rules! generated {
+    ($name:ident, $schema:literal) => {
+        #[derive(Serialize, Deserialize, Value)]
+        #[graph(schema = $schema)]
+        struct $name(u32);
+    };
+}
+generated!(Generated, "test-generated@1");
+
+#[test]
+fn schemas_can_be_forwarded_through_another_macro() -> Result<()> {
+    module! {
+        GeneratedRoot() {
+            pub param value: Generated = Generated(1);
+        }
+    }
+    let scenario = Engine::new().create::<GeneratedRoot>(())?;
+    let node = scenario.graph().inspect_node(scenario.model().value)?;
+    assert_eq!(node.schema.as_deref(), Some("test-generated@1"));
     Ok(())
 }
 

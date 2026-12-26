@@ -10,16 +10,15 @@ pub mod persistence;
 pub mod value;
 
 pub use engine::{
-    Engine, Execution, ExecutionContext, ExecutionId, InvalidationGeneration, LiveHistory,
-    ModelDefinition, ModelLineageId, ParamState, Scenario, ScenarioId, Session, Targets,
-    Transaction, ValueVersionId,
+    Engine, Execution, ExecutionContext, ExecutionId, InvalidationGeneration, ModelDefinition,
+    ModelLineageId, Scenario, ScenarioId, Targets, Transaction, ValueVersionId,
 };
 pub use graph::{
     Computed, Diagnostic, Graph, GraphBuilder, GraphRevisionId, KeyedList, ModuleCollection,
     ModuleDefinition, ModuleEntry, ModuleId, Node, NodeId, Param,
 };
-pub use graphwright_macros::PersistedValue;
-pub use value::{PersistedValue, Value};
+pub use graphwright_macros::Value;
+pub use value::Value;
 
 /// Errors in construction, state management, and querying a model.
 /// Domain failures are recorded in an execution snapshot.
@@ -63,7 +62,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 pub(crate) fn build(message: impl Into<String>) -> Error {
     Error::Build(message.into())

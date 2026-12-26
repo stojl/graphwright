@@ -1,5 +1,7 @@
+mod migration;
+
 use super::*;
-use crate::domain::{CompanyId, DepartmentId};
+use crate::domain::{Budget, CompanyId, DepartmentId, Headcount};
 use graphwright::{
     Engine, ModelDefinition, Result, Scenario,
     persistence::{ParamRecordState, ScenarioArtifact, read_json, write_json_atomic},
@@ -101,7 +103,7 @@ fn workforce_artifact_round_trips_keyed_groups_and_owned_params() -> Result<()> 
     );
     let path = Scratch::new();
     session.save(&edited, &path.0)?;
-    let artifact = read_json(std::fs::File::open(&path.0)?)?;
+    let artifact = read_json(&path.0)?;
     let restored = migration::restore_plan(&directory.engine()?, &artifact)?;
     assert_saved_plan(&engine, &directory, &restored)?;
     let restored_model = restored.model();
@@ -138,7 +140,7 @@ fn workforce_artifact_round_trips_keyed_groups_and_owned_params() -> Result<()> 
 fn legacy_upgrade_retains_values_order_ids_lineage_and_tombstones() -> Result<()> {
     let directory = Directory::new(Duration::ZERO);
     let engine = directory.engine()?;
-    let legacy: ScenarioArtifact = read_json(LEGACY)?;
+    let legacy: ScenarioArtifact = serde_json::from_slice(LEGACY)?;
     assert!(engine.restore::<Plan>(&legacy).is_err());
     let restored = migration::restore_plan(&engine, &legacy)?;
     assert_saved_plan(&engine, &directory, &restored)?;
@@ -252,7 +254,7 @@ fn invalid_legacy_values_report_errors_without_replacing_the_active_plan() -> Re
         ("/n9:headcount", json!(0), "between 1 and 10,000"),
         ("/n4:code", json!("Northwind"), "lowercase letters"),
     ] {
-        let mut legacy: ScenarioArtifact = read_json(LEGACY)?;
+        let mut legacy: ScenarioArtifact = serde_json::from_slice(LEGACY)?;
         let record = legacy
             .params
             .iter_mut()
@@ -319,8 +321,8 @@ fn default_text_editor_rejects_invalid_headcount_and_commits_a_corrected_draft()
             .headcount
     };
     let _ = ctx.run_ui(Default::default(), |ui| {
-        host.show(ui, |gw| {
-            gw.param_editor(headcount(gw.model())).edit(|ui, binding| {
+        host.show(ui, |ui, gw| {
+            gw.editor(headcount(gw.model())).show(ui, |ui, binding| {
                 binding.set_draft("0".to_owned());
                 ui.memory_mut(|memory| memory.request_focus(binding.id().with("text")));
             });
@@ -339,8 +341,8 @@ fn default_text_editor_rejects_invalid_headcount_and_commits_a_corrected_draft()
                 ..Default::default()
             },
             |ui| {
-                host.show(ui, |gw| {
-                    gw.edit_param(headcount(gw.model()));
+                host.show(ui, |ui, gw| {
+                    gw.text(ui, headcount(gw.model()));
                 })
             },
         );
@@ -348,9 +350,9 @@ fn default_text_editor_rejects_invalid_headcount_and_commits_a_corrected_draft()
     press_enter();
     assert_eq!(host.session().view().token(), start.token());
     let _ = ctx.run_ui(Default::default(), |ui| {
-        host.show(ui, |gw| {
+        host.show(ui, |ui, gw| {
             assert!(gw.notice().is_some_and(|notice| notice.error));
-            gw.param_editor(headcount(gw.model())).edit(|ui, binding| {
+            gw.editor(headcount(gw.model())).show(ui, |ui, binding| {
                 assert_eq!(binding.draft::<String>().map(String::as_str), Some("0"));
                 assert_eq!(binding.committed().get(), 8);
                 assert!(
@@ -384,16 +386,16 @@ fn nested_group_editors_with_the_same_local_key_have_distinct_widget_ids() -> Re
     let mut widgets = Vec::new();
     let _ = ctx.run_ui(Default::default(), |ui| {
         widgets.clear();
-        host.show(ui, |gw| {
-            gw.each(&gw.model().companies, |gw, company| {
+        host.show(ui, |ui, gw| {
+            gw.each(ui, &gw.model().companies, |ui, company| {
                 gw.collection(&company.module().groups, group_config_source(company.key()))
                     .with_standard_controls(
                         "Add group",
                         str::to_owned,
                         GroupConfig::for_added_group,
                     )
-                    .show_entry(gw, "field", |gw, group, _| {
-                        widgets.push(gw.edit_param(group.module().headcount).unwrap().id);
+                    .show_entry(ui, "field", |ui, group, _| {
+                        widgets.push(gw.text(ui, group.module().headcount).unwrap().id);
                     })
                     .unwrap();
             });

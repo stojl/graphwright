@@ -119,7 +119,7 @@ impl ModelDefinition for Allocation {
             };
             let demand =
                 builder.reserve(&scope, "demand", "demand", NodeOptions::new("estimate@1"))?;
-            builder.try_define_report(demand, (population, adjustment), estimate)?;
+            builder.try_define(demand, (population, adjustment), estimate)?;
             let allocation = builder.compute(
                 &scope,
                 "allocation",

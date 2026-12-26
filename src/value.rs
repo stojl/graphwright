@@ -5,21 +5,25 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use std::{
     any::{Any, TypeId, type_name},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, LazyLock},
 };
 
 /// Opt in for a type whose observable computational contents stay immutable
 /// after publication. Thread safety alone does not satisfy this contract.
-pub trait Value: Any + Send + Sync {}
-
-/// Opt in to registration of an immutable value under a stable persisted
-/// schema. Serde decoding must enforce the value's domain invariants.
-pub trait PersistedValue: Value + Serialize + DeserializeOwned + Sized {
-    const SCHEMA: &'static str;
-
-    fn register(builder: &mut crate::GraphBuilder) -> Result<()> {
-        builder.register::<Self>(Self::SCHEMA)
+///
+/// Derive it with `#[derive(graphwright::Value)]`. Add
+/// `#[graph(schema = "my-value@1")]` to a Serde type to make it persistent. Every
+/// graph that declares the type then has its codec. Serde decoding must enforce
+/// the value's domain invariants.
+pub trait Value: Any + Send + Sync {
+    /// Contribute the type's persistence codec to a graph that declares it.
+    #[doc(hidden)]
+    fn describe(_types: &mut Registry) -> Result<()>
+    where
+        Self: Sized,
+    {
+        Ok(())
     }
 }
 
@@ -50,11 +54,64 @@ values!(
     f64,
 );
 
-impl<T: Value> Value for Vec<T> {}
-impl<T: Value> Value for Option<T> {}
+// These containers are persistent whenever their contents are.
+impl<T: Value> Value for Vec<T> {
+    fn describe(types: &mut Registry) -> Result<()> {
+        types.compose::<Self, T>(
+            "vec",
+            |values, codec| values.iter().map(|value| codec.encode_ref(value)).collect(),
+            |json, codec| {
+                json.as_array()
+                    .ok_or_else(|| query("expected an encoded list"))?
+                    .iter()
+                    .map(|value| codec.decode_owned(value))
+                    .collect()
+            },
+        )
+    }
+}
+
+impl<T: Value> Value for Option<T> {
+    fn describe(types: &mut Registry) -> Result<()> {
+        types.compose::<Self, T>(
+            "option",
+            |value, codec| match value {
+                None => Ok(Json::Null),
+                Some(value) => match codec.encode_ref(value)? {
+                    Json::Null => Err(query("a present option cannot be encoded as null")),
+                    encoded => Ok(encoded),
+                },
+            },
+            |json, codec| match json {
+                Json::Null => Ok(None),
+                _ => codec.decode_owned(json).map(Some),
+            },
+        )
+    }
+}
+
 impl<T: Value, E: Value> Value for std::result::Result<T, E> {}
-impl<T: Value> Value for Box<T> {}
-impl<T: Value> Value for Arc<T> {}
+
+impl<T: Value> Value for Box<T> {
+    fn describe(types: &mut Registry) -> Result<()> {
+        types.compose::<Self, T>(
+            "box",
+            |value, codec| codec.encode_ref(&**value),
+            |json, codec| codec.decode_owned(json).map(Box::new),
+        )
+    }
+}
+
+impl<T: Value> Value for Arc<T> {
+    fn describe(types: &mut Registry) -> Result<()> {
+        types.compose::<Self, T>(
+            "arc",
+            |value, codec| codec.encode_ref(&**value),
+            |json, codec| codec.decode_owned(json).map(Arc::new),
+        )
+    }
+}
+
 impl<T: Value> Value for Arc<[T]> {}
 impl<T: Value, const N: usize> Value for [T; N] {}
 impl<K: Value, V: Value> Value for std::collections::BTreeMap<K, V> {}
@@ -72,10 +129,20 @@ pub enum ValueComparison {
     Different(Json),
 }
 
-type Encode = dyn Fn(&Erased) -> Result<Json> + Send + Sync;
+impl ValueComparison {
+    /// Compare canonical encodings of a type without its own comparator.
+    pub(crate) fn of_encoded(baseline: &Json, candidate: &Json) -> Self {
+        if baseline == candidate {
+            Self::Equal
+        } else {
+            Self::Different(serde_json::json!({ "baseline": baseline, "candidate": candidate }))
+        }
+    }
+}
+
+type Encode = dyn Fn(&dyn Any) -> Result<Json> + Send + Sync;
 type Decode = dyn Fn(&Json) -> Result<Erased> + Send + Sync;
 pub(crate) type Compare = dyn Fn(&Erased, &Erased) -> Result<ValueComparison> + Send + Sync;
-type EstimateHeap = dyn Fn(&Erased) -> usize + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct Codec {
@@ -86,7 +153,19 @@ pub(crate) struct Codec {
 
 impl Codec {
     pub fn encode(&self, value: &Erased) -> Result<Json> {
+        (self.encode)(value.as_ref())
+    }
+
+    fn encode_ref<T: Value>(&self, value: &T) -> Result<Json> {
         (self.encode)(value)
+    }
+
+    fn decode_owned<T: Value>(&self, json: &Json) -> Result<T> {
+        self.decode(json)?
+            .downcast::<T>()
+            .ok()
+            .and_then(Arc::into_inner)
+            .ok_or_else(|| query(format!("expected {}", type_name::<T>())))
     }
 
     pub fn decode(&self, value: &Json) -> Result<Erased> {
@@ -95,17 +174,23 @@ impl Codec {
 }
 
 pub(crate) fn downcast<T: Value>(value: &Erased) -> Result<&T> {
+    downcast_any(value.as_ref())
+}
+
+fn downcast_any<T: Value>(value: &dyn Any) -> Result<&T> {
     value
         .downcast_ref()
         .ok_or_else(|| query(format!("expected {}", type_name::<T>())))
 }
 
+/// The schemas, codecs and comparators known to one graph.
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) struct Registry {
-    pub schemas: HashMap<TypeId, String>,
-    pub codecs: HashMap<TypeId, Codec>,
-    pub comparators: HashMap<TypeId, Arc<Compare>>,
-    heap_estimators: HashMap<TypeId, Arc<EstimateHeap>>,
+pub struct Registry {
+    pub(crate) schemas: HashMap<TypeId, String>,
+    pub(crate) codecs: HashMap<TypeId, Codec>,
+    pub(crate) comparators: HashMap<TypeId, Arc<Compare>>,
+    described: HashSet<TypeId>,
 }
 
 static BUILTINS: LazyLock<Registry> = LazyLock::new(Registry::primitives);
@@ -122,7 +207,7 @@ impl Registry {
             schemas: HashMap::new(),
             codecs: HashMap::new(),
             comparators: HashMap::new(),
-            heap_estimators: HashMap::new(),
+            described: HashSet::new(),
         };
         macro_rules! ordinary {
             ($($ty:ty => $schema:literal),+ $(,)?) => {$(
@@ -179,7 +264,6 @@ impl Registry {
         }
         float!(f32, u32, "f32@1");
         float!(f64, u64, "f64@1");
-        registry.register_size_estimator::<String>(String::capacity);
         registry
     }
 
@@ -200,7 +284,69 @@ impl Registry {
         );
     }
 
-    pub fn register<T: Value + Serialize + DeserializeOwned>(&mut self, schema: &str) {
+    /// Add a type's own codec unless the application supplied one explicitly.
+    pub fn persisted<T: Value + Serialize + DeserializeOwned>(
+        &mut self,
+        schema: &str,
+    ) -> Result<()> {
+        if !self.schemas.contains_key(&TypeId::of::<T>()) {
+            self.check_schema::<T>(schema)?;
+            self.register::<T>(schema);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn describe<T: Value>(&mut self) -> Result<()> {
+        if self.described.insert(TypeId::of::<T>()) {
+            T::describe(self)?;
+        }
+        Ok(())
+    }
+
+    /// Derive a container's codec from the codec of its contents, if any.
+    fn compose<C: Value, T: Value>(
+        &mut self,
+        container: &str,
+        encode: fn(&C, &Codec) -> Result<Json>,
+        decode: fn(&Json, &Codec) -> Result<C>,
+    ) -> Result<()> {
+        self.describe::<T>()?;
+        if self.schemas.contains_key(&TypeId::of::<C>()) {
+            return Ok(());
+        }
+        let Some(codec) = self.codecs.get(&TypeId::of::<T>()).cloned() else {
+            return Ok(());
+        };
+        let schema = format!("{container}<{}>", codec.schema);
+        self.check_schema::<C>(&schema)?;
+        let decoder = codec.clone();
+        self.insert(
+            &schema,
+            move |value| encode(value, &codec),
+            move |json| decode(json, &decoder),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check_schema<T: Value>(&self, schema: &str) -> Result<()> {
+        if schema.trim().is_empty() {
+            return Err(crate::build("schema identity must be nonempty"));
+        }
+        let type_id = TypeId::of::<T>();
+        if self
+            .schemas
+            .iter()
+            .any(|(registered, name)| *registered == type_id || name == schema)
+        {
+            return Err(crate::build(format!(
+                "duplicate schema {schema} for {}",
+                type_name::<T>()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn register<T: Value + Serialize + DeserializeOwned>(&mut self, schema: &str) {
         self.insert::<T>(
             schema,
             |value| Ok(crate::persistence::checked_json::encode(value)?),
@@ -208,7 +354,7 @@ impl Registry {
         );
     }
 
-    pub fn insert<T: Value>(
+    pub(crate) fn insert<T: Value>(
         &mut self,
         schema: &str,
         encode: impl Fn(&T) -> Result<Json> + Send + Sync + 'static,
@@ -219,13 +365,13 @@ impl Registry {
             TypeId::of::<T>(),
             Codec {
                 schema: schema.into(),
-                encode: Arc::new(move |value| encode(downcast::<T>(value)?)),
+                encode: Arc::new(move |value| encode(downcast_any::<T>(value)?)),
                 decode: Arc::new(move |json| Ok(Arc::new(decode(json)?))),
             },
         );
     }
 
-    pub fn register_comparator<T: Value>(
+    pub(crate) fn register_comparator<T: Value>(
         &mut self,
         compare: impl Fn(&T, &T) -> ValueComparison + Send + Sync + 'static,
     ) {
@@ -233,31 +379,6 @@ impl Registry {
             TypeId::of::<T>(),
             Arc::new(move |a, b| Ok(compare(downcast(a)?, downcast(b)?))),
         );
-    }
-
-    pub fn register_size_estimator<T: Value>(
-        &mut self,
-        estimate: impl Fn(&T) -> usize + Send + Sync + 'static,
-    ) {
-        self.heap_estimators.insert(
-            TypeId::of::<T>(),
-            Arc::new(move |value| {
-                estimate(
-                    value
-                        .downcast_ref::<T>()
-                        .expect("estimator type is registered"),
-                )
-            }),
-        );
-    }
-
-    pub fn estimated_value_bytes(&self, value: &Erased) -> usize {
-        let inline = std::mem::size_of_val(value.as_ref());
-        let heap = self
-            .heap_estimators
-            .get(&value.as_ref().type_id())
-            .map_or(0, |estimate| estimate(value));
-        inline.saturating_add(heap)
     }
 
     pub(crate) fn builtin_comparison(schema: &str) -> Option<(&'static Codec, &'static Compare)> {

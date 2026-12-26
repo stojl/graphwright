@@ -1,23 +1,19 @@
-use super::{Engine, ModelDefinition, ModelLineageId, Retired, Scenario};
+use super::{Engine, ModelDefinition, ModelLineageId, Scenario, reconcile::Retired};
 use crate::engine::reconcile::IdChanges;
 use crate::identity::occurrence;
 use crate::{
-    Graph, ModuleId, NodeId, ParamState, Result,
+    Graph, ModuleId, NodeId, Result,
     engine::{
         ParamMigrationKind, ParamMigrationOrigin, SourceKind,
-        scenario::{ParamMigrationHistory, ParamValue},
+        scenario::{ParamMigrationHistory, ParamState, ParamValue},
     },
     graph::{BuildCompatibility, Description},
     state,
 };
-use serde::{
-    Deserialize, Serialize,
-    de::{DeserializeOwned, IgnoredAny},
-};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     sync::Arc,
 };
 
@@ -77,51 +73,6 @@ pub struct ModuleRecord {
     pub definition: String,
     pub schema_version: u32,
     pub members: Option<Vec<ModuleId>>,
-}
-
-// Format 1 included an optional graph description and acquisition metadata.
-// Import extracts state and canonical identities for the migration registry.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyModel {
-    format_version: u32,
-    model_definition: String,
-    model_schema_version: u32,
-    configuration_schema: String,
-    lineage: ModelLineageId,
-    implementation: String,
-    build_identity: Option<String>,
-    configuration: Json,
-    modules: Vec<ModuleRecord>,
-    inputs: Vec<ParamRecord>,
-    topology: Option<LegacyTopology>,
-    #[serde(default)]
-    retired: Retired,
-    #[serde(default)]
-    migrations: Vec<(u32, u32)>,
-    #[serde(default)]
-    module_migrations: Vec<ModuleUpgrade>,
-    #[serde(default)]
-    identity_migrations: Vec<IdentityMigration>,
-    #[serde(default, rename = "saved_scenario")]
-    _saved_scenario: Option<IgnoredAny>,
-    #[serde(default, rename = "external_artifacts")]
-    _external_artifacts: Option<IgnoredAny>,
-    #[serde(default, rename = "source_history")]
-    _source_history: Option<IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct LegacyTopology {
-    nodes: BTreeMap<NodeId, LegacyEntry>,
-}
-
-#[derive(Deserialize)]
-struct LegacyEntry {
-    input: Option<IgnoredAny>,
-    #[serde(default)]
-    constant: bool,
-    schema: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,48 +207,6 @@ impl ScenarioArtifact {
         Ok(blake3::hash(&serde_json::to_vec(&canonical)?)
             .to_hex()
             .to_string())
-    }
-
-    /// Import the retired model-save format for restoration or an explicit
-    /// schema upgrade. The import extracts parameters and persistent IDs.
-    pub fn import_v1(reader: impl Read) -> Result<Self> {
-        let legacy: LegacyModel = crate::persistence::read_json(reader)?;
-        if legacy.format_version != 1 {
-            return Err(state("expected a format 1 model save"));
-        }
-        let entries = legacy
-            .topology
-            .into_iter()
-            .flat_map(|topology| topology.nodes)
-            .filter(|(_, entry)| entry.input.is_none())
-            .map(|(id, entry)| EntryRecord {
-                id,
-                kind: EntryKind::of(entry.constant),
-                schema: entry.schema,
-            })
-            .collect();
-        let imported = Self {
-            format_version: FORMAT,
-            model_definition: legacy.model_definition,
-            model_schema_version: legacy.model_schema_version,
-            configuration_schema: legacy.configuration_schema,
-            lineage: legacy.lineage,
-            implementation: legacy.implementation,
-            build_identity: legacy.build_identity,
-            configuration: legacy.configuration,
-            modules: legacy.modules,
-            params: legacy.inputs,
-            entries,
-            retired: legacy.retired,
-            migrations: legacy.migrations,
-            module_migrations: legacy.module_migrations,
-            identity_migrations: legacy.identity_migrations,
-            param_migration_history: None,
-        };
-        imported.check_header()?;
-        imported.entry_index()?;
-        imported.module_index()?;
-        Ok(imported)
     }
 
     fn entry_index(&self) -> Result<BTreeMap<NodeId, EntryIdentity>> {
@@ -456,7 +365,10 @@ impl Engine {
                 .filter(|(_, node)| node.param.is_some())
                 .map(|(id, node)| {
                     let codec = graph.compiled(id).codec.as_ref().ok_or_else(|| {
-                        state(format!("no registered schema and codec for {}", node.path))
+                        state(format!(
+                            "{} cannot be saved: derive `graphwright::Value` for {} with #[graph(schema = \"…\")]",
+                            node.path, node.rust_type
+                        ))
                     })?;
                     let state = match scenario.params.values().get(id) {
                         Some(param) => ParamRecordState::Present(codec.encode(&param.value)?),

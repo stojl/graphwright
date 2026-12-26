@@ -1,4 +1,4 @@
-use graphwright::PersistedValue;
+use graphwright::Value;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{self, Display},
@@ -16,97 +16,67 @@ impl Display for ValueError {
 
 impl std::error::Error for ValueError {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, PersistedValue)]
-#[serde(try_from = "u32")]
-#[graph(schema = "workforce-headcount@1")]
-pub struct Headcount(u32);
+/// A whole number from 1 to a maximum. Parsing, decoding and construction
+/// all enforce the bounds.
+macro_rules! bounded {
+    ($name:ident, $schema:literal, $max:literal, $message:literal) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Value)]
+        #[serde(try_from = "u32")]
+        #[graph(schema = $schema)]
+        pub struct $name(u32);
 
-impl Headcount {
-    pub fn new(value: u32) -> Result<Self, ValueError> {
-        (1..=10_000)
-            .contains(&value)
-            .then_some(Self(value))
-            .ok_or(ValueError("Headcount must be between 1 and 10,000."))
-    }
+        impl $name {
+            pub fn new(value: u32) -> Result<Self, ValueError> {
+                (1..=$max)
+                    .contains(&value)
+                    .then_some(Self(value))
+                    .ok_or(ValueError($message))
+            }
 
-    pub fn get(self) -> u32 {
-        self.0
-    }
+            pub fn get(self) -> u32 {
+                self.0
+            }
+        }
+
+        impl TryFrom<u32> for $name {
+            type Error = ValueError;
+
+            fn try_from(value: u32) -> Result<Self, Self::Error> {
+                Self::new(value)
+            }
+        }
+
+        impl Display for $name {
+            fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(out)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = ValueError;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                let value = value.parse();
+                Self::new(value.map_err(|_| ValueError("Enter a whole number."))?)
+            }
+        }
+    };
 }
 
-impl TryFrom<u32> for Headcount {
-    type Error = ValueError;
+bounded!(
+    Headcount,
+    "workforce-headcount@1",
+    10_000,
+    "Headcount must be between 1 and 10,000."
+);
+bounded!(
+    Budget,
+    "workforce-budget@1",
+    1_000_000,
+    "Budget per employee must be between 1 and 1,000,000."
+);
 
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl Display for Headcount {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(out)
-    }
-}
-
-impl FromStr for Headcount {
-    type Err = ValueError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(
-            value
-                .parse()
-                .map_err(|_| ValueError("Enter a whole number."))?,
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, PersistedValue)]
-#[serde(try_from = "u32")]
-#[graph(schema = "workforce-budget@1")]
-pub struct Budget(u32);
-
-impl Budget {
-    pub fn new(value: u32) -> Result<Self, ValueError> {
-        (1..=1_000_000)
-            .contains(&value)
-            .then_some(Self(value))
-            .ok_or(ValueError(
-                "Budget per employee must be between 1 and 1,000,000.",
-            ))
-    }
-
-    pub fn get(self) -> u32 {
-        self.0
-    }
-}
-
-impl TryFrom<u32> for Budget {
-    type Error = ValueError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl Display for Budget {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(out)
-    }
-}
-
-impl FromStr for Budget {
-    type Err = ValueError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(
-            value
-                .parse()
-                .map_err(|_| ValueError("Enter a whole number."))?,
-        )
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, PersistedValue)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Value)]
 #[serde(try_from = "String")]
 #[graph(schema = "workforce-company-id@1")]
 pub struct CompanyId(String);
@@ -154,7 +124,7 @@ impl FromStr for CompanyId {
 }
 
 /// A saved choice can remain valid even if the directory no longer lists it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, PersistedValue)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Value)]
 #[serde(transparent)]
 #[graph(schema = "workforce-department-id@1")]
 pub struct DepartmentId(String);
@@ -171,7 +141,7 @@ impl Display for DepartmentId {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PersistedValue)]
+#[derive(Clone, Debug, Serialize, Deserialize, Value)]
 #[graph(schema = "workforce-department@1")]
 pub struct Department {
     pub id: DepartmentId,

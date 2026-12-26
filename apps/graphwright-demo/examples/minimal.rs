@@ -1,5 +1,5 @@
 use eframe::egui;
-use graphwright::{Engine, module};
+use graphwright::module;
 use graphwright_egui::Host;
 
 module! {
@@ -17,16 +17,14 @@ fn allocate(headcount: &u32, budget: &u32) -> u64 {
 fn main() -> eframe::Result {
     let mut host = None;
     eframe::run_ui_native("Minimal Graphwright", Default::default(), move |ui, _| {
-        let host = host.get_or_insert_with(|| {
-            Host::<Model>::configured(Engine::new(), || ())
-                .build(ui.ctx())
-                .expect("valid model")
-        });
-        host.show(ui, |gw| {
+        let host = host
+            .get_or_insert_with(|| Host::<Model>::with_defaults(ui.ctx()).expect("valid model"));
+        host.show(ui, |ui, gw| {
             let model = gw.model();
-            gw.scroll_area(egui::ScrollArea::vertical(), |gw| {
-                gw.edit_params((model.headcount, model.budget));
-                gw.show_result(model.allocation);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                gw.text(ui, model.headcount);
+                gw.text(ui, model.budget);
+                gw.show_result(ui, model.allocation);
             });
         });
     })

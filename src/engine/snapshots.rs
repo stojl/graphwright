@@ -1,10 +1,9 @@
 use super::{
-    EvaluationScope, Execution, ExecutionContext, ExecutionSettings, Migration, ParamState,
-    RetainedCache, Retention, RunRequest, ScopedEvaluation, StructureChange,
-    execution::{Cache, CacheKey, Cached, Prepared},
-    memory::{ActiveRequests, EngineMemoryUsage, Payloads},
+    EvaluationScope, Execution, ExecutionContext, ExecutionSettings, Migration, RetainedCache,
+    Retention, ScopedEvaluation, StructureChange,
+    execution::{Cache, CacheKey, Cached, Prepared, RunRequest},
     reconcile::{self, Retired},
-    scenario::{ParamEdit, ParamMigrationHistory},
+    scenario::{ParamEdit, ParamMigrationHistory, ParamState},
     scope::{Interrupted, ScopedRun},
 };
 use crate::{
@@ -243,10 +242,7 @@ impl<M: ModelDefinition> Scenario<M> {
                 } else {
                     readiness.potential_missing.insert(id);
                 }
-            } else if let Some(crate::graph::Computation::Conditional {
-                select,
-                inspectable,
-            }) = &compiled.operation
+            } else if let Some(crate::graph::Computation::Conditional(select)) = &compiled.operation
             {
                 readiness.conditional = true;
                 let (selector, alternatives) = compiled
@@ -266,7 +262,7 @@ impl<M: ModelDefinition> Scenario<M> {
                             .as_ref()
                             .map(|(value, _)| value)
                     });
-                if let Some(value) = source.filter(|_| *inspectable) {
+                if let Some(value) = source {
                     stack.push((alternatives[select(value)?].clone(), required));
                 } else {
                     readiness.unresolved_conditionals.insert(id);
@@ -470,46 +466,6 @@ target_tuples!(
     (A:0, B:1, C:2, D:3, E:4, F:5)
 );
 
-/// Optional optimistic publication of a typed scenario.
-pub struct Session<M: ModelDefinition> {
-    current: Mutex<Scenario<M>>,
-}
-
-impl<M: ModelDefinition> Session<M> {
-    pub fn new(initial: Scenario<M>) -> Self {
-        Self {
-            current: Mutex::new(initial),
-        }
-    }
-
-    pub fn snapshot(&self) -> Result<Scenario<M>> {
-        Ok(self
-            .current
-            .lock()
-            .map_err(|_| state("session lock poisoned"))?
-            .clone())
-    }
-
-    pub fn commit(&self, expected: ScenarioId, candidate: Scenario<M>) -> Result<()> {
-        let mut current = self
-            .current
-            .lock()
-            .map_err(|_| state("session lock poisoned"))?;
-        if current.id() != expected {
-            return Err(crate::Error::Conflict(
-                "session scenario changed during the transaction".into(),
-            ));
-        }
-        if candidate.lineage() != current.lineage() {
-            return Err(state("candidate belongs to a different model lineage"));
-        }
-        let previous = std::mem::replace(&mut *current, candidate);
-        drop(current);
-        drop(previous);
-        Ok(())
-    }
-}
-
 pub(super) struct RuntimeCache {
     partitions: BTreeMap<ModelLineageId, Arc<Cache>>,
     insertion_order: VecDeque<(ModelLineageId, CacheKey)>,
@@ -568,7 +524,6 @@ impl RuntimeCache {
 #[derive(Clone)]
 pub struct Engine {
     cache: Arc<Mutex<RuntimeCache>>,
-    active_requests: Arc<ActiveRequests>,
     context: ExecutionContext,
 }
 
@@ -598,7 +553,6 @@ impl Engine {
     pub fn with_context_and_cache_capacity(context: ExecutionContext, entries: usize) -> Self {
         Self {
             cache: Arc::new(Mutex::new(RuntimeCache::new(entries))),
-            active_requests: Arc::default(),
             context,
         }
     }
@@ -614,39 +568,12 @@ impl Engine {
             .map_err(|_| state("cache lock poisoned"))
     }
 
-    /// Sample cache and active request payloads. Each category deduplicates
-    /// shared outer allocations. The sample omits metadata, allocator overhead,
-    /// and heap sizes unavailable to Graphwright.
-    pub fn memory_usage(&self) -> Result<EngineMemoryUsage> {
-        let (cache_entries, cache) = {
-            let cache = self
-                .cache
-                .lock()
-                .map_err(|_| state("cache lock poisoned"))?;
-            let mut payloads = Payloads::default();
-            payloads.add_cached(
-                cache
-                    .partitions
-                    .values()
-                    .flat_map(|partition| partition.values()),
-            );
-            (cache.insertion_order.len(), payloads.usage())
-        };
-        let (active_requests, active) = self.active_requests.measure()?;
-        Ok(EngineMemoryUsage {
-            cache_entries,
-            active_requests,
-            cache,
-            active,
-        })
-    }
-
     pub fn create<M: ModelDefinition>(&self, config: M::Config) -> Result<Scenario<M>>
     where
         M::Config: Clone + Send + Sync + 'static,
     {
         let (graph, model) = self.compile::<M>(config.clone())?;
-        let params = ParamState::with_defaults(&graph)?;
+        let params = ParamState::new(graph.clone());
         Ok(Scenario {
             graph,
             model: Arc::new(model),
@@ -817,6 +744,7 @@ impl Engine {
         )
     }
 
+    #[doc(hidden)]
     /// Evaluate with verified realizations pinned to this scenario, retaining
     /// runtime evidence for verifying those realizations against later edits.
     pub fn evaluate_retaining<M: ModelDefinition>(
@@ -837,6 +765,7 @@ impl Engine {
         self.finish(scenario.lineage(), prepared)
     }
 
+    #[doc(hidden)]
     /// Resolve targets with shared, authoritative realizations within the
     /// supplied scope. An occupied dependency yields the calling worker.
     pub fn evaluate_in_scope<M: ModelDefinition>(
@@ -857,7 +786,6 @@ impl Engine {
             None,
         )?;
         prepared.retained = Some(scope.pins(scenario)?);
-        self.track_request(&prepared)?;
         let run = ScopedRun {
             scope,
             retry_after,
@@ -869,21 +797,6 @@ impl Engine {
             Err(Interrupted::Pending(waiting)) => ScopedEvaluation::Pending(waiting),
             Err(Interrupted::Superseded) => ScopedEvaluation::Superseded,
         })
-    }
-
-    /// Evaluate historical session params on a compatible graph with a fresh
-    /// cache. Typed scenarios use `evaluate` and `run_all` instead.
-    pub fn evaluate_params(
-        &self,
-        graph: &Graph,
-        params: &ParamState,
-        request: RunRequest,
-        settings: ExecutionSettings,
-    ) -> Result<Execution> {
-        let params = params.clone().restore(graph)?;
-        let prepared = Prepared::new(graph.clone(), params, request, settings, None)?;
-        self.track_request(&prepared)?;
-        Ok(prepared.execute().0)
     }
 
     /// Drop engine-owned cache references. Retained executions own their values.
@@ -946,14 +859,9 @@ impl Engine {
     }
 
     fn finish(&self, lineage: ModelLineageId, prepared: Prepared) -> Result<Execution> {
-        self.track_request(&prepared)?;
         let (execution, computed) = prepared.execute();
         self.store_cache(lineage, computed)?;
         Ok(execution)
-    }
-
-    pub(super) fn track_request(&self, prepared: &Prepared) -> Result<()> {
-        self.active_requests.track(&prepared.request)
     }
 
     pub(super) fn capture_cache(&self, lineage: ModelLineageId) -> Result<Option<Arc<Cache>>> {

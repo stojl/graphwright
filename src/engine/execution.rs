@@ -1,15 +1,14 @@
-use super::memory::{ActiveRequest, MemoryUsage, Payloads, encoded_payload_bytes};
 use super::reuse::Pinned;
 use super::scope::{Interrupted, ScopedRun, WorkClaim};
 use super::{
     ExecutionId, IdentityMigration, InvalidationGeneration, ModelLineageId, ModuleUpgrade,
-    ParamState, ScenarioId, SourceKind, SourceOrigin,
-    scenario::{ParamMigrationHistory, ParamValue},
+    ScenarioId, SourceKind, SourceOrigin,
+    scenario::{ParamMigrationHistory, ParamState, ParamValue},
 };
 use crate::identity::occurrence;
 use crate::{
-    Graph, ModuleId, Node, NodeId, Result, Value,
-    audit::{self, Alignment, Report, RunComparison},
+    Graph, Node, NodeId, Result, Value,
+    audit::{self, Comparison, Report, RunComparison},
     graph::{
         Computation, ComputedValue, Description, Diagnostic, GraphRevision, GraphRevisionId,
         OperationFailure, OperationSignature,
@@ -27,15 +26,9 @@ use std::{
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
-pub enum RunRequest {
+pub(crate) enum RunRequest {
     All,
     Nodes(Vec<NodeId>),
-}
-
-impl RunRequest {
-    pub fn node<T: Value>(graph: &Graph, node: impl Into<Node<T>>) -> Result<Self> {
-        Ok(Self::Nodes(vec![graph.node_id(node)?.clone()]))
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -107,7 +100,6 @@ pub struct Provenance {
     pub graph: GraphRevision,
     #[serde(default)]
     pub graph_revision_id: GraphRevisionId,
-    pub structure: Option<Uuid>,
     pub scenario: Uuid,
     pub value_revision: Uuid,
     pub dependencies: Vec<DependencyRevision>,
@@ -172,8 +164,6 @@ pub struct Snapshot {
     pub graph_revision_id: GraphRevisionId,
     #[serde(default)]
     pub lineage: Option<ModelLineageId>,
-    #[serde(default)]
-    pub structure: Option<Uuid>,
     pub scenario: Uuid,
     pub started_at: SystemTime,
     pub duration: Duration,
@@ -181,8 +171,6 @@ pub struct Snapshot {
     /// Present on runs tied to a specific saved model revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_model: Option<super::SavedRun>,
-    /// Whether a live run published when it completed. Standalone runs have no publication.
-    pub published: Option<bool>,
     pub settings: ExecutionSettings,
     #[serde(default)]
     pub requested: Vec<NodeId>,
@@ -198,14 +186,6 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Measure inline archived payloads without decoding them.
-    pub fn memory_usage(&self) -> MemoryUsage {
-        MemoryUsage {
-            encoded_payload_bytes: encoded_payload_bytes(self),
-            ..MemoryUsage::default()
-        }
-    }
-
     pub fn check_format(&self) -> Result<()> {
         if self.format_version > SNAPSHOT_FORMAT {
             return Err(query(format!(
@@ -350,10 +330,39 @@ impl Snapshot {
             .count()
     }
 
-    /// Compare saved results using built-in value comparators. Use
-    /// [Self::compare_using] for application-registered comparators.
+    /// Compare saved results. Types without a comparator are equal when their
+    /// encodings are. Use [Self::compare_using] for application comparators.
     pub fn compare(&self, candidate: &Self) -> Result<Report> {
-        self.compare_with(candidate, None, Alignment::Lineage)
+        self.compare_with(candidate, Comparison::default())
+    }
+
+    pub fn compare_with(&self, candidate: &Self, options: Comparison<'_>) -> Result<Report> {
+        self.compare_saved(candidate, options, None)
+    }
+
+    /// Compare saved results using codecs and comparators from a compatible graph.
+    pub fn compare_using(
+        &self,
+        candidate: &Self,
+        graph: &Graph,
+        options: Comparison<'_>,
+    ) -> Result<Report> {
+        self.compare_saved(candidate, options, Some(graph))
+    }
+
+    fn compare_saved(
+        &self,
+        candidate: &Self,
+        options: Comparison<'_>,
+        graph: Option<&Graph>,
+    ) -> Result<Report> {
+        let policy = RunComparison {
+            graph,
+            float_tolerance: None,
+        };
+        audit::compare(self, candidate, options, |old, new| {
+            self.compare_value(candidate, old, new, &policy)
+        })
     }
 
     /// Compare selected targets and their observed dependencies against an
@@ -390,11 +399,11 @@ impl Snapshot {
             self,
             candidate,
             audit::Selected { targets, mappings },
-            |old, new| self.compare_run_value(candidate, old, new, &policy),
+            |old, new| self.compare_value(candidate, old, new, &policy),
         )
     }
 
-    fn compare_run_value(
+    fn compare_value(
         &self,
         candidate: &Self,
         old: &NodeId,
@@ -415,11 +424,7 @@ impl Snapshot {
             .or(builtin);
         let raw = || serde_json::json!({ "baseline": before, "candidate": after });
         let Some((codec, compare)) = comparison else {
-            return Ok(Some(if before == after {
-                ValueComparison::Equal
-            } else {
-                ValueComparison::Different(raw())
-            }));
+            return Ok(Some(ValueComparison::of_encoded(before, after)));
         };
         let before = codec.decode(before)?;
         let after = codec.decode(after)?;
@@ -440,63 +445,6 @@ impl Snapshot {
             }
         }
         Ok(Some(result))
-    }
-
-    pub fn compare_module(&self, candidate: &Self, module: &ModuleId) -> Result<Report> {
-        self.compare_with(candidate, Some(module), Alignment::Lineage)
-    }
-
-    pub fn compare_with(
-        &self,
-        candidate: &Self,
-        module: Option<&ModuleId>,
-        alignment: Alignment,
-    ) -> Result<Report> {
-        audit::compare(self, candidate, module, alignment, |id, _| {
-            let comparison = candidate.graph.nodes[id]
-                .schema
-                .as_deref()
-                .and_then(Registry::builtin_comparison);
-            self.compare_encoded(candidate, id, comparison)
-        })
-    }
-
-    /// Compare saved results using codecs and comparators from a compatible graph.
-    pub fn compare_using(
-        &self,
-        candidate: &Self,
-        graph: &Graph,
-        module: Option<&ModuleId>,
-    ) -> Result<Report> {
-        self.compare_using_with(candidate, graph, module, Alignment::Lineage)
-    }
-
-    /// Compare saved domain values under an explicit alignment policy.
-    pub fn compare_using_with(
-        &self,
-        candidate: &Self,
-        graph: &Graph,
-        module: Option<&ModuleId>,
-        alignment: Alignment,
-    ) -> Result<Report> {
-        audit::compare(self, candidate, module, alignment, |id, _| {
-            self.compare_encoded(candidate, id, compatible_comparison(graph, candidate, id))
-        })
-    }
-
-    fn compare_encoded(
-        &self,
-        candidate: &Self,
-        id: &NodeId,
-        comparison: Option<(&Codec, &Compare)>,
-    ) -> Result<Option<ValueComparison>> {
-        let Some((codec, compare)) = comparison else {
-            return Ok(None);
-        };
-        let values = self.verified_value(id)?.zip(candidate.verified_value(id)?);
-        values
-            .map(|(a, b)| compare(&codec.decode(a)?, &codec.decode(b)?))
-            .transpose()
     }
 }
 
@@ -536,7 +484,6 @@ fn compatible_comparison<'a>(
 #[derive(Clone)]
 pub(super) struct Cached {
     pub(super) value: Erased,
-    pub(super) estimated_bytes: usize,
     pub(super) provenance: Provenance,
     diagnostics: Vec<Diagnostic>,
 }
@@ -594,24 +541,6 @@ pub struct Execution {
 }
 
 impl Execution {
-    /// Estimate payloads pinned by this execution, including graph constants and
-    /// defaults. Sharing is counted once per outer allocation in this report.
-    pub fn memory_usage(&self) -> MemoryUsage {
-        let mut payloads = Payloads::default();
-        payloads.add_graph_sources(&self.graph);
-        for value in self.values.values().chain(self.errors.values()) {
-            payloads.add_value(&self.graph, value);
-        }
-        if let Some(evidence) = &self.reuse_evidence {
-            payloads.add_cached(evidence.values());
-        }
-        let mut usage = payloads.usage();
-        if let Some(archive) = self.archive.get() {
-            usage.encoded_payload_bytes = encoded_payload_bytes(archive);
-        }
-        usage
-    }
-
     pub fn id(&self) -> ExecutionId {
         ExecutionId(self.observed.id)
     }
@@ -730,28 +659,6 @@ impl Execution {
         self.scenario_id() == scenario.id()
             && self.observed.graph_revision_id == scenario.graph().revision_id()
     }
-    pub(super) fn snapshot_arc(&self, archive: bool) -> Arc<Snapshot> {
-        if archive {
-            self.archive_snapshot().clone()
-        } else {
-            self.evidence_arc().clone()
-        }
-    }
-    pub(super) fn set_publication(&mut self, published: bool) {
-        Arc::make_mut(&mut self.observed).published = Some(published);
-        if let Some(evidence) = Arc::get_mut(&mut self.full_evidence)
-            .expect("publication precedes sharing the execution")
-            .get_mut()
-        {
-            Arc::make_mut(evidence).published = Some(published);
-        }
-        if let Some(archive) = Arc::get_mut(&mut self.archive)
-            .expect("publication precedes sharing the execution")
-            .get_mut()
-        {
-            Arc::make_mut(archive).published = Some(published);
-        }
-    }
 
     pub fn get<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&T> {
         downcast(self.retained_value(node)?)
@@ -794,22 +701,13 @@ impl Execution {
     }
 
     pub fn compare(&self, candidate: &Self) -> Result<Report> {
-        self.compare_with(candidate, None, Alignment::Lineage)
+        self.compare_with(candidate, Comparison::default())
     }
 
-    pub fn compare_module(&self, candidate: &Self, module: &ModuleId) -> Result<Report> {
-        self.compare_with(candidate, Some(module), Alignment::Lineage)
-    }
-
-    pub fn compare_with(
-        &self,
-        candidate: &Self,
-        module: Option<&ModuleId>,
-        alignment: Alignment,
-    ) -> Result<Report> {
+    pub fn compare_with(&self, candidate: &Self, options: Comparison<'_>) -> Result<Report> {
         let baseline = self.comparison_evidence();
         let next = candidate.comparison_evidence();
-        audit::compare(&baseline, &next, module, alignment, |id, _| {
+        audit::compare(&baseline, &next, options, |id, _| {
             let before_type = self.graph.compiled(id).type_id;
             let after_type = candidate.graph.compiled(id).type_id;
             if before_type == after_type
@@ -818,25 +716,24 @@ impl Execution {
             {
                 return compare(a, b).map(Some);
             }
-            let Some((codec, compare)) = compatible_comparison(&candidate.graph, &next, id) else {
+            let codecs = [&self.graph, &candidate.graph].map(|g| g.compiled(id).codec.as_ref());
+            let [Some(before_codec), Some(codec)] = codecs else {
                 return Ok(None);
             };
             let Some((before, after)) = self.values.get(id).zip(candidate.values.get(id)) else {
                 return Ok(None);
             };
-            let Some(before_codec) = &self.graph.compiled(id).codec else {
-                return Ok(None);
-            };
             if before_codec.schema != codec.schema {
                 return Ok(None);
             }
-            let Ok((before, after)) = before_codec
-                .encode(before)
-                .and_then(|before| codec.encode(after).map(|after| (before, after)))
-            else {
+            let (Ok(before), Ok(after)) = (before_codec.encode(before), codec.encode(after)) else {
                 return Ok(None);
             };
-            compare(&codec.decode(&before)?, &codec.decode(&after)?).map(Some)
+            match candidate.graph.comparator(after_type) {
+                Some(compare) => compare(&codec.decode(&before)?, &codec.decode(&after)?),
+                None => Ok(ValueComparison::of_encoded(&before, &after)),
+            }
+            .map(Some)
         })
     }
 
@@ -853,11 +750,12 @@ impl Execution {
 }
 
 pub(crate) struct Prepared {
-    pub(super) request: Arc<ActiveRequest>,
+    graph: Graph,
+    params: ParamState,
+    cache: Option<Arc<Cache>>,
     targets: Vec<NodeId>,
     settings: ExecutionSettings,
     context: Arc<str>,
-    pub(super) structure: Option<Uuid>,
     pub(super) retention: Retention,
     pub(super) migrations: Arc<[(u32, u32)]>,
     pub(super) module_migrations: Arc<[ModuleUpgrade]>,
@@ -886,11 +784,12 @@ impl Prepared {
         };
         let context = settings.cache_context()?;
         Ok(Self {
-            request: Arc::new(ActiveRequest::new(graph, scenario, cache)),
+            graph,
+            params: scenario,
+            cache,
             targets,
             settings,
             context,
-            structure: None,
             retention: Retention::All,
             migrations: Arc::default(),
             module_migrations: Arc::default(),
@@ -911,8 +810,8 @@ impl Prepared {
         self,
         scoped: Option<&ScopedRun<'_>>,
     ) -> std::result::Result<(Execution, Cache), Interrupted> {
-        let graph = &self.request.graph;
-        let scenario = &self.request.params;
+        let graph = &self.graph;
+        let scenario = &self.params;
         let instant = Instant::now();
         let mut run = Run {
             snapshot: Snapshot {
@@ -921,13 +820,11 @@ impl Prepared {
                 graph: graph.description_arc(),
                 graph_revision_id: graph.revision_id(),
                 lineage: Some(scenario.lineage()),
-                structure: self.structure,
                 scenario: scenario.revision(),
                 started_at: SystemTime::now(),
                 duration: Duration::ZERO,
                 engine_version: env!("CARGO_PKG_VERSION").into(),
                 saved_model: None,
-                published: None,
                 settings: self.settings,
                 requested: self.targets.clone(),
                 unavailable_producers: BTreeSet::new(),
@@ -940,14 +837,13 @@ impl Prepared {
             errors: BTreeMap::new(),
             computed: BTreeMap::new(),
             context: self.context,
-            request: &self.request,
             retained: self.retained.as_deref(),
             reuse_evidence: self.retained.as_ref().map(|_| Cache::new()),
             scoped,
         };
 
         for target in &self.targets {
-            run.demand(target, graph, scenario, self.request.cache.as_deref())?;
+            run.demand(target, graph, scenario, self.cache.as_deref())?;
         }
         for (id, history) in self.param_migration_history.iter() {
             if let Some(record) = run.snapshot.records.get_mut(id) {
@@ -1010,7 +906,6 @@ struct Run<'a> {
     errors: BTreeMap<NodeId, Erased>,
     computed: Cache,
     context: Arc<str>,
-    request: &'a ActiveRequest,
     retained: Option<&'a Pinned>,
     reuse_evidence: Option<Cache>,
     scoped: Option<&'a ScopedRun<'a>>,
@@ -1062,7 +957,7 @@ impl Run<'_> {
                                 stack.push(Work::Apply(id, None));
                                 stack.extend(nodes.iter().rev().map(Work::Demand));
                             }
-                            Computation::Conditional { .. } => {
+                            Computation::Conditional(_) => {
                                 stack.push(Work::Select(id));
                                 stack.push(Work::Demand(&nodes[0]));
                             }
@@ -1080,8 +975,7 @@ impl Run<'_> {
                     if let Some(blocked) = self.blocked(dependencies) {
                         (id, blocked)
                     } else {
-                        let Some(Computation::Conditional { select, .. }) = &compiled.operation
-                        else {
+                        let Some(Computation::Conditional(select)) = &compiled.operation else {
                             unreachable!("only conditionals select branches");
                         };
                         let recorded = self.retained.and_then(|pins| pins.branches.get(id));
@@ -1164,7 +1058,6 @@ impl Run<'_> {
             execution: self.snapshot.id,
             graph: self.snapshot.graph.revision.clone(),
             graph_revision_id: self.snapshot.graph_revision_id,
-            structure: self.snapshot.structure,
             scenario: self.snapshot.scenario,
             value_revision,
             dependency_producers: dependencies
@@ -1282,7 +1175,7 @@ impl Run<'_> {
         let instant = Instant::now();
         let result = match graph.compiled(id).operation.as_ref().unwrap() {
             Computation::Apply(operation) => operation(&args),
-            Computation::Conditional { .. } => Ok(ComputedValue {
+            Computation::Conditional(_) => Ok(ComputedValue {
                 value: args[1].clone(),
                 diagnostics: Vec::new(),
             }),
@@ -1290,13 +1183,10 @@ impl Run<'_> {
         let duration = instant.elapsed();
         Ok(match result {
             Ok(ComputedValue { value, diagnostics }) => {
-                let estimated_bytes = graph.estimated_value_bytes(&value);
-                self.request.record(&value, estimated_bytes);
                 let provenance = self.provenance(occurrence(), key.dependencies.clone());
                 self.values.insert(id.clone(), value.clone());
                 let cached = Cached {
                     value,
-                    estimated_bytes,
                     provenance: provenance.clone(),
                     diagnostics: diagnostics.clone(),
                 };
@@ -1356,10 +1246,6 @@ impl Run<'_> {
         duration: Duration,
     ) -> NodeRecord {
         if let Some(diagnostic) = error.diagnostic {
-            self.request.record(
-                &diagnostic,
-                self.request.graph.estimated_value_bytes(&diagnostic),
-            );
             self.errors.insert(id.clone(), diagnostic);
         }
         NodeRecord {

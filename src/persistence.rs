@@ -3,10 +3,7 @@
 
 use crate::Result;
 use serde::{Serialize, de::DeserializeOwned};
-use std::{
-    io::{Read, Write},
-    path::Path,
-};
+use std::{io::Write, path::Path};
 
 pub(crate) mod checked_json;
 
@@ -23,9 +20,10 @@ pub fn write_json(value: &impl Serialize, mut writer: impl Write) -> Result<()> 
     Ok(())
 }
 
-/// Read a portable JSON artifact.
-pub fn read_json<T: DeserializeOwned>(reader: impl Read) -> Result<T> {
-    Ok(serde_json::from_reader(reader)?)
+/// Read a portable JSON artifact from a file.
+pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
+    let file = std::fs::File::open(path)?;
+    Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
 }
 
 /// Write a JSON artifact through a sibling temporary file and atomically
@@ -96,80 +94,5 @@ pub(crate) mod optional_json {
         deserializer: D,
     ) -> Result<Option<Value>, D::Error> {
         Value::deserialize(deserializer).map(Some)
-    }
-}
-
-use crate::{
-    ParamState,
-    engine::{Commit, Snapshot},
-    graph::Description,
-};
-use serde::Deserialize;
-use std::sync::Arc;
-use uuid::Uuid;
-
-pub(crate) const CHECKPOINT_FORMAT: u32 = 2;
-
-/// A record of the configuration, graph, and scenario observed at a commit.
-#[derive(Serialize, Deserialize)]
-#[serde(bound(serialize = "C: Serialize"))]
-pub struct Revision<C> {
-    pub structure: Uuid,
-    pub topology: Arc<Description>,
-    #[serde(serialize_with = "serialize_configuration")]
-    pub configuration: Arc<C>,
-    pub scenario: ParamState,
-}
-
-fn serialize_configuration<C: Serialize, S: serde::Serializer>(
-    value: &C,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    checked_json::encode(value)
-        .map_err(serde::ser::Error::custom)?
-        .serialize(serializer)
-}
-
-impl<C> Clone for Revision<C> {
-    fn clone(&self) -> Self {
-        Self {
-            structure: self.structure,
-            topology: self.topology.clone(),
-            configuration: self.configuration.clone(),
-            scenario: self.scenario.clone(),
-        }
-    }
-}
-
-/// A portable live-model history. Reopen it with the original configuration
-/// type and a compiler that reproduces its most recent graph.
-#[derive(Serialize, Deserialize)]
-pub struct Checkpoint<C> {
-    pub format: u32,
-    pub revisions: Vec<Revision<C>>,
-    pub commits: Vec<Arc<Commit>>,
-    pub executions: Vec<Arc<Snapshot>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) latest: Option<Arc<Snapshot>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) retired: Option<crate::engine::Retired>,
-}
-
-impl<C> Checkpoint<C> {
-    pub fn current(&self) -> Option<&Revision<C>> {
-        self.revisions.last()
-    }
-
-    pub fn current_snapshot(&self) -> Option<&Arc<Snapshot>> {
-        let current = self.current()?;
-        self.latest
-            .iter()
-            .chain(self.executions.iter().rev())
-            .find(|snapshot| {
-                snapshot.published == Some(true)
-                    && snapshot.structure == Some(current.structure)
-                    && snapshot.scenario == current.scenario.revision()
-                    && snapshot.graph.revision == current.topology.revision
-            })
     }
 }

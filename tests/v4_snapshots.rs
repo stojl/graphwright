@@ -1,5 +1,5 @@
 use graphwright::{
-    Engine, Error, Graph, ModelDefinition, ModuleDefinition, Node, Param, Result, Targets,
+    Engine, Graph, GraphBuilder, ModelDefinition, ModuleDefinition, Node, Param, Result, Targets,
     engine::{ExecutionSettings, Outcome, ResultState, Retention},
     graph::{Argument, NodeOptions, ParamOptions},
     module,
@@ -141,35 +141,6 @@ fn independent_branches_are_atomic_and_retained_results_survive_eviction() -> Re
 }
 
 #[test]
-fn session_publication_checks_the_expected_scenario_and_lineage() -> Result<()> {
-    let engine = Engine::new();
-    let base = engine.create::<Interval>(())?;
-    let session = graphwright::Session::new(base.clone());
-    let earlier = engine.evaluate(&base, base.model().width)?;
-    let left = engine.edit(&base, |tx| tx.set(tx.model().low, 3))?;
-    let right = engine.edit(&base, |tx| tx.set(tx.model().low, 5))?;
-    std::thread::scope(|scope| {
-        let session = &session;
-        let expected = base.id();
-        let a = scope.spawn(move || session.commit(expected, left));
-        let b = scope.spawn(move || session.commit(expected, right));
-        let results = [a.join().unwrap(), b.join().unwrap()];
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        assert!(
-            results
-                .iter()
-                .any(|result| matches!(result, Err(Error::Conflict(_))))
-        );
-    });
-    let current = session.snapshot()?;
-    let unrelated = engine.create::<Interval>(())?;
-    assert!(session.commit(current.id(), unrelated).is_err());
-    assert_eq!(session.snapshot()?.id(), current.id());
-    assert_eq!(earlier.get(base.model().width)?, &7);
-    Ok(())
-}
-
-#[test]
 fn sweep_keeps_case_order_and_agrees_with_independent_evaluation() -> Result<()> {
     let engine = Engine::with_cache_capacity(3);
     let base = engine.create::<Interval>(())?;
@@ -216,7 +187,7 @@ fn sweep_keeps_case_order_and_agrees_with_independent_evaluation() -> Result<()>
 fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result<()> {
     use graphwright::{
         Computed, Diagnostic, Value,
-        audit::{Alignment, Status},
+        audit::{Alignment, Comparison, Status},
         value::ValueComparison,
     };
     struct Opaque(i64);
@@ -245,7 +216,7 @@ fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result
                 ParamOptions::default(),
             )?;
             let value = builder.reserve(&root, "value", "value", NodeOptions::new("report@1"))?;
-            builder.define_report(value, (amount,), |value: &i64| Computed {
+            builder.define(value, (amount,), |value: &i64| Computed {
                 value: Opaque(*value),
                 diagnostics: vec![Diagnostic {
                     code: "estimation".into(),
@@ -299,7 +270,13 @@ fn bounded_cache_and_opaque_typed_diagnostics_match_clean_evaluation() -> Result
     assert!(original.compare(&other_run).is_err());
     assert_eq!(
         original
-            .compare_with(&other_run, None, Alignment::StableKeys)?
+            .compare_with(
+                &other_run,
+                Comparison {
+                    alignment: Alignment::StableKeys,
+                    ..Comparison::default()
+                },
+            )?
             .nodes[id]
             .status,
         Status::Equal
@@ -944,24 +921,23 @@ fn macro_instances_can_embed_builder_authored_templates_and_vice_versa() -> Resu
     let target = scenario.model().child.output;
     assert_eq!(engine.evaluate(&scenario, target)?.get(target)?, &20);
 
-    let (graph, output) = Graph::build(|builder| {
-        let root = builder.root("hybrid", "Hybrid", "hybrid")?;
-        let child = builder.module(&root, "child", "child", HybridModel::DEFINITION)?;
-        let child = HybridModel::declare(builder, child, ())?;
-        HybridModel::bind(builder, &child, ())?;
-        Ok(child.child.output)
-    })?;
-    assert_eq!(
-        engine
-            .evaluate_params(
-                &graph,
-                &graphwright::ParamState::with_defaults(&graph)?,
-                graphwright::engine::RunRequest::node(&graph, output)?,
-                ExecutionSettings::default()
-            )?
-            .get(output)?,
-        &20
-    );
+    struct Wrapped(Node<i64>);
+
+    impl ModelDefinition for Wrapped {
+        type Config = ();
+
+        fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
+            let root = builder.root("hybrid", "Hybrid", "hybrid")?;
+            let child = builder.module(&root, "child", "child", HybridModel::DEFINITION)?;
+            let child = HybridModel::declare(builder, child, ())?;
+            HybridModel::bind(builder, &child, ())?;
+            Ok(Self(child.child.output))
+        }
+    }
+
+    let scenario = engine.create::<Wrapped>(())?;
+    let target = scenario.model().0;
+    assert_eq!(engine.evaluate(&scenario, target)?.get(target)?, &20);
     Ok(())
 }
 

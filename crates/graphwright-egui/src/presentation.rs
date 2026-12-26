@@ -1,10 +1,10 @@
-use crate::{Bindings, Frame};
+use crate::{Binding, Bindings, ModelUi};
 use egui::{Id, Label, Response, RichText, Ui};
 use graphwright_session::{
     Activity, ResultView, Status, ViewToken,
-    core::{ModelDefinition, Node, Param, Value, engine::ResultState},
+    core::{ModelDefinition, Node, Value, engine::ResultState},
 };
-use std::{collections::HashMap, fmt::Display, hash::Hash, str::FromStr, time::Duration};
+use std::{collections::HashMap, fmt::Display, str::FromStr, time::Duration};
 
 pub(super) struct Busy {
     token: Option<ViewToken>,
@@ -173,7 +173,7 @@ pub(super) fn field<R>(
     result
 }
 
-/// When the default text editor submits a draft.
+/// When a text editor submits a draft.
 #[derive(Clone, Copy, Default)]
 pub enum TextCommit {
     #[default]
@@ -181,138 +181,118 @@ pub enum TextCommit {
     Apply,
 }
 
-impl<'a, M: ModelDefinition> Frame<'a, M> {
-    /// Apply or Enter stages an ordinary draft. A conflicting draft requires
-    /// the explicit Reapply action.
-    pub fn text_at<T>(
-        &mut self,
-        ui: &mut Ui,
-        placement: impl Hash,
-        label: &str,
-        param: Param<T>,
-    ) -> Option<Response>
-    where
-        T: Value + Display + FromStr,
-        T::Err: Display,
-    {
-        self.text_with(ui, placement, label, param, TextCommit::default())
+/// Widths of the text input and of each of its buttons.
+pub(super) fn text_width(ui: &Ui) -> (f32, f32) {
+    if ui.available_width() < 300.0 {
+        (62.0, 55.0)
+    } else {
+        (80.0, 60.0)
     }
+}
 
-    pub(super) fn text_with<T>(
-        &mut self,
-        ui: &mut Ui,
-        placement: impl Hash,
-        label: &str,
-        param: Param<T>,
-        commit: TextCommit,
-    ) -> Option<Response>
-    where
-        T: Value + Display + FromStr,
-        T::Err: Display,
-    {
-        let narrow = ui.available_width() < 300.0;
-        let editor_width = if narrow { 62.0 } else { 80.0 };
-        let button_width = if narrow { 55.0 } else { 60.0 };
-        let mut binding = match self.bind_at(ui, placement, param) {
-            Ok(binding) => binding,
-            Err(error) => {
-                return field(ui, label, editor_width, |_| (None, Feedback::error(error)));
-            }
-        };
-        let committed = binding.committed().to_string();
-        let mut text = binding
-            .draft::<String>()
-            .cloned()
-            .unwrap_or_else(|| committed.clone());
-        let id = binding.id();
-        field(
-            ui,
-            label,
-            editor_width + button_width * 2.0 + ui.spacing().item_spacing.x * 2.0,
-            |ui| {
-                let size = [button_width, ui.spacing().interact_size.y];
-                let input = ui.add_sized(
-                    [editor_width, size[1]],
-                    egui::TextEdit::singleline(&mut text)
-                        .id(id.with("text"))
-                        .hint_text(label),
-                );
-                if input.changed() {
-                    if text == committed {
-                        binding.discard();
-                    } else {
-                        binding.set_draft(text.clone());
-                    }
-                }
-                let dirty = binding.draft::<String>().is_some();
-                let conflict = binding.conflicted();
-                let apply = ui
-                    .push_id(id.with("apply"), |ui| {
-                        ui.add_enabled_ui(dirty, |ui| {
-                            ui.add_sized(
-                                size,
-                                egui::Button::new(if conflict { "Reapply" } else { "Apply" }),
-                            )
-                        })
-                        .inner
-                    })
-                    .inner
-                    .clicked();
-                let discard = ui
-                    .push_id(id.with("discard"), |ui| {
-                        let builder = if dirty {
-                            egui::UiBuilder::new()
-                        } else {
-                            egui::UiBuilder::new().invisible()
-                        };
-                        ui.scope_builder(builder, |ui| {
-                            ui.add_sized(size, egui::Button::new("Discard"))
-                        })
-                        .inner
-                    })
-                    .inner
-                    .clicked();
-                let enter = matches!(commit, TextCommit::ApplyOrEnter)
-                    && input.lost_focus()
-                    && ui.input(|events| events.key_pressed(egui::Key::Enter));
-                if discard {
+/// Apply or Enter stages an ordinary draft. A conflicting draft requires the
+/// explicit Reapply action.
+pub(super) fn text_editor<M, T>(
+    ui: &mut Ui,
+    label: &str,
+    commit: TextCommit,
+    mut binding: Binding<'_, '_, M, T>,
+) -> Option<Response>
+where
+    M: ModelDefinition,
+    T: Value + Display + FromStr,
+    T::Err: Display,
+{
+    let (editor_width, button_width) = text_width(ui);
+    let committed = binding.committed().to_string();
+    let mut text = binding
+        .draft::<String>()
+        .cloned()
+        .unwrap_or_else(|| committed.clone());
+    let id = binding.id();
+    field(
+        ui,
+        label,
+        editor_width + button_width * 2.0 + ui.spacing().item_spacing.x * 2.0,
+        |ui| {
+            let size = [button_width, ui.spacing().interact_size.y];
+            let input = ui.add_sized(
+                [editor_width, size[1]],
+                egui::TextEdit::singleline(&mut text)
+                    .id(id.with("text"))
+                    .hint_text(label),
+            );
+            if input.changed() {
+                if text == committed {
                     binding.discard();
-                    ui.ctx().request_repaint();
-                } else if apply || (dirty && !conflict && enter) {
-                    match text.parse::<T>() {
-                        Ok(value) if conflict => binding.stage_overwrite(value),
-                        Ok(value) => binding.stage_write(value),
-                        Err(error) => binding.reject(format!("Invalid {label}: {error}")),
-                    }
+                } else {
+                    binding.set_draft(text.clone());
                 }
-                let feedback = match binding.error() {
-                    Some(error) => Feedback::error(error),
-                    None if binding.draft::<String>().is_some() => Feedback {
-                        text: format!("Committed {committed}"),
-                        ..Feedback::default()
-                    },
-                    None => Feedback::default(),
-                };
-                (Some(input), feedback)
-            },
-        )
-    }
+            }
+            let dirty = binding.draft::<String>().is_some();
+            let conflict = binding.conflicted();
+            let apply = ui
+                .push_id(id.with("apply"), |ui| {
+                    ui.add_enabled_ui(dirty, |ui| {
+                        ui.add_sized(
+                            size,
+                            egui::Button::new(if conflict { "Reapply" } else { "Apply" }),
+                        )
+                    })
+                    .inner
+                })
+                .inner
+                .clicked();
+            let discard = ui
+                .push_id(id.with("discard"), |ui| {
+                    let builder = if dirty {
+                        egui::UiBuilder::new()
+                    } else {
+                        egui::UiBuilder::new().invisible()
+                    };
+                    ui.scope_builder(builder, |ui| {
+                        ui.add_sized(size, egui::Button::new("Discard"))
+                    })
+                    .inner
+                })
+                .inner
+                .clicked();
+            let enter = matches!(commit, TextCommit::ApplyOrEnter)
+                && input.lost_focus()
+                && ui.input(|events| events.key_pressed(egui::Key::Enter));
+            if discard {
+                binding.discard();
+                ui.ctx().request_repaint();
+            } else if apply || (dirty && !conflict && enter) {
+                match text.parse::<T>() {
+                    Ok(value) if conflict => binding.stage_overwrite(value),
+                    Ok(value) => binding.stage_write(value),
+                    Err(error) => binding.reject(format!("Invalid {label}: {error}")),
+                }
+            }
+            let feedback = match binding.error() {
+                Some(error) => Feedback::error(error),
+                None if binding.draft::<String>().is_some() => Feedback {
+                    text: format!("Committed {committed}"),
+                    ..Feedback::default()
+                },
+                None => Feedback::default(),
+            };
+            (Some(input), feedback)
+        },
+    )
+}
 
-    pub fn value_at<T: Value>(
-        &mut self,
-        ui: &mut Ui,
-        placement: impl Hash,
-        label: &str,
-        node: Node<T>,
-        format: impl Fn(&T) -> String,
-    ) {
-        self.value_with(ui, placement, label, node, format, true);
+impl<M: ModelDefinition> ModelUi<'_, M> {
+    pub(super) fn busy<T>(&self, ui: &Ui, place: Id, result: &ResultView<'_, T>) -> bool {
+        let mut state = self.state.borrow_mut();
+        state.bindings.busy.visible(ui, place, result)
     }
 
     pub(super) fn value_with<T: Value>(
-        &mut self,
+        &self,
         ui: &mut Ui,
-        placement: impl Hash,
+        placement: Id,
         label: &str,
         node: Node<T>,
         format: impl Fn(&T) -> String,
@@ -322,7 +302,7 @@ impl<'a, M: ModelDefinition> Frame<'a, M> {
         let place = ui.make_persistent_id(("value", id, placement));
         let (text, feedback) = match self.request_result(node) {
             Ok(result) => {
-                let busy = self.bindings.busy.visible(ui, place, &result);
+                let busy = self.busy(ui, place, &result);
                 let value = result.current().or_else(|| {
                     result
                         .outdated

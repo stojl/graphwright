@@ -6,7 +6,7 @@ use graphwright::{
         SourceKind,
     },
     graph::{NodeOptions, ParamOptions},
-    persistence::{ScenarioArtifact, read_json, write_json},
+    persistence::{ScenarioArtifact, write_json},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -107,7 +107,7 @@ fn offline_migration_origins_round_trip_with_values_and_missing_state() -> Resul
     assert!(!history.contains("outcome"));
     let restored = engine.restore::<MigrationModel<2>>(&serde_json::from_value(wire.clone())?)?;
     let resaved = engine.save(&restored)?;
-    let resaved: ScenarioArtifact = read_json(serde_json::to_vec(&resaved)?.as_slice())?;
+    let resaved: ScenarioArtifact = serde_json::from_slice(&serde_json::to_vec(&resaved)?)?;
     let restored = engine.restore::<MigrationModel<2>>(&resaved)?;
     let model = restored.model();
     assert_ne!(
@@ -116,7 +116,7 @@ fn offline_migration_origins_round_trip_with_values_and_missing_state() -> Resul
     );
     let run = engine.run_all(&restored)?;
     let archive: graphwright::engine::Snapshot =
-        read_json(serde_json::to_vec(run.archive())?.as_slice())?;
+        serde_json::from_slice(&serde_json::to_vec(run.archive())?)?;
     for (param, kind, expected) in [
         (model.retained, ParamMigrationKind::Retained, 10),
         (model.converted, ParamMigrationKind::Transformed, 200),
@@ -273,7 +273,6 @@ impl ModelDefinition for MemoryModel {
     type Config = ();
 
     fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
-        builder.register_size_estimator::<Payload>(|payload| payload.bytes.capacity());
         let gate = builder.context().resource::<Arc<Gate>>()?;
         let root = builder.root("memory", "Memory", "memory-model")?;
         let buffer = builder.compute(&root, "buffer", NodeOptions::new("buffer@1"), (), || {
@@ -308,7 +307,7 @@ impl ModelDefinition for MemoryModel {
 }
 
 #[test]
-fn memory_reports_distinguish_evicted_active_and_retained_values() -> Result<()> {
+fn evicted_and_unretained_values_are_released() -> Result<()> {
     let (started, waiting) = mpsc::channel();
     let gate = Arc::new(Gate {
         started,
@@ -324,11 +323,6 @@ fn memory_reports_distinguish_evicted_active_and_retained_values() -> Result<()>
     let warm = engine.evaluate(&base, buffer)?;
     let warm_lifetime = Arc::downgrade(&warm.get(buffer)?.lifetime);
     drop(warm);
-    let payload_bytes = BUFFER_BYTES + std::mem::size_of::<Payload>();
-    assert_eq!(
-        engine.memory_usage()?.cache.estimated_payload_bytes,
-        payload_bytes
-    );
     let branch = engine.edit(&base, |tx| tx.invalidate(buffer))?;
     let unrelated = engine.create::<MemoryModel>(())?;
 
@@ -346,23 +340,8 @@ fn memory_reports_distinguish_evicted_active_and_retained_values() -> Result<()>
         let first = waiting.recv_timeout(Duration::from_secs(10)).unwrap();
         let second = waiting.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(!Weak::ptr_eq(&first, &second));
-        let overlap = engine.memory_usage()?;
-        assert_eq!(overlap.active_requests, 2);
-        assert_eq!(overlap.active.unique_payloads, 3);
-        assert_eq!(overlap.active.payload_references, 4);
-        assert_eq!(overlap.active.estimated_payload_bytes, 3 * payload_bytes);
-        assert_eq!(overlap.cache_entries, 1);
-
         drop(engine.evaluate(&unrelated, unrelated.model().buffer)?);
-        assert_eq!(
-            engine.memory_usage()?.cache.estimated_payload_bytes,
-            payload_bytes
-        );
         assert!(warm_lifetime.upgrade().is_some());
-        assert_eq!(
-            engine.memory_usage()?.active.estimated_payload_bytes,
-            3 * payload_bytes
-        );
         *gate.release.0.lock().unwrap() = true;
         gate.release.1.notify_all();
         Ok((
@@ -373,13 +352,10 @@ fn memory_reports_distinguish_evicted_active_and_retained_values() -> Result<()>
         ))
     })?;
 
-    assert_eq!(engine.memory_usage()?.active_requests, 0);
     assert!(warm_lifetime.upgrade().is_none());
-    assert_eq!(held.memory_usage().estimated_payload_bytes, payload_bytes);
-    assert_eq!(evidence.memory_usage().estimated_payload_bytes, 0);
-    assert_eq!(evidence.memory_usage().unique_payloads, 0);
+    assert!(evidence.get(buffer).is_err());
     engine.clear_cache()?;
-    assert_eq!(engine.memory_usage()?.cache.unique_payloads, 0);
+    assert_eq!(engine.cached_entry_count()?, 0);
     assert_eq!(
         [&first, &second]
             .into_iter()
@@ -443,7 +419,6 @@ fn archive_encodes_recorded_values_on_demand_without_evaluation() -> Result<()> 
     assert_eq!(warm.record(target)?.outcome, Outcome::Reused);
     assert_eq!(warm.get(target)?, &ArchiveValue(1));
     assert!(warm.evidence().records[id].value.is_none());
-    assert_eq!(warm.memory_usage().encoded_payload_bytes, 0);
     assert_eq!(counts.encoded.load(Ordering::SeqCst), 0);
     assert_eq!(counts.computed.load(Ordering::SeqCst), 1);
     let cold = engine.edit(&model, |tx| tx.invalidate(target))?;
@@ -453,7 +428,7 @@ fn archive_encodes_recorded_values_on_demand_without_evaluation() -> Result<()> 
     );
     let mut bytes = Vec::new();
     write_json(warm.archive(), &mut bytes)?;
-    let saved: graphwright::engine::Snapshot = read_json(bytes.as_slice())?;
+    let saved: graphwright::engine::Snapshot = serde_json::from_slice(&bytes)?;
     assert_eq!(
         saved.archived_value(id, "archive-value@1")?,
         Some(&1.into())
@@ -462,32 +437,10 @@ fn archive_encodes_recorded_values_on_demand_without_evaluation() -> Result<()> 
         saved.records[id].provenance,
         first.record(target)?.provenance
     );
-    assert_eq!(saved.memory_usage().encoded_payload_bytes, 1);
-    assert_eq!(warm.memory_usage().encoded_payload_bytes, 1);
     assert_eq!(warm.clone().archive(), warm.archive());
     assert_eq!(counts.encoded.load(Ordering::SeqCst), 1);
     assert_eq!(counts.computed.load(Ordering::SeqCst), 2);
 
-    let live = graphwright::LiveHistory::new(model.graph().clone())?;
-    let run = live
-        .begin_run(
-            graphwright::engine::RunRequest::node(model.graph(), target)?,
-            Default::default(),
-            false,
-        )?
-        .retain_archive(false)
-        .execute();
-    assert_eq!(run.execution.get(target)?, &ArchiveValue(3));
-    assert!(run.snapshot.records[id].value.is_none());
-    assert_eq!(counts.encoded.load(Ordering::SeqCst), 1);
-    let archived = run.execution.archive();
-    assert_eq!(archived.published, Some(true));
-    assert_eq!(
-        archived.archived_value(id, "archive-value@1")?,
-        Some(&3.into())
-    );
-    assert_eq!(counts.encoded.load(Ordering::SeqCst), 2);
-    assert_eq!(counts.computed.load(Ordering::SeqCst), 3);
     Ok(())
 }
 
@@ -524,7 +477,7 @@ impl ModelDefinition for FailureModel {
             Ok(12_u32)
         })?;
         let domain_attempts = AtomicUsize::new(0);
-        builder.try_define_report(domain, (), move || {
+        builder.try_define(domain, (), move || {
             if domain_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(DomainError(7));
             }
@@ -543,7 +496,7 @@ impl ModelDefinition for FailureModel {
             "independent",
             NodeOptions::new("independent@1"),
         )?;
-        builder.try_define_error_report(independent, (), || {
+        builder.try_define_error(independent, (), || {
             Ok::<_, std::io::Error>(graphwright::Computed::new(10_u32))
         })?;
         Ok(Self {

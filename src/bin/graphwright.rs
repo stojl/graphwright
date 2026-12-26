@@ -1,12 +1,12 @@
 use graphwright::{
     Error, NodeId, Result,
-    audit::{Alignment, RunComparison},
+    audit::{Alignment, Comparison, RunComparison},
     engine::Snapshot,
     graph::{Description, Inspection},
-    persistence::{Checkpoint, read_json, write_json},
+    persistence::{read_json, write_json},
 };
 use serde::Deserialize;
-use std::{collections::BTreeSet, fs::File, io, process::ExitCode};
+use std::{collections::BTreeSet, io, process::ExitCode};
 
 const USAGE: &str = "Usage
   graphwright inspect ARTIFACT [PATH]
@@ -15,41 +15,35 @@ const USAGE: &str = "Usage
   graphwright diff BASELINE_SNAPSHOT CANDIDATE_SNAPSHOT [--module PATH] [--align-stable-keys]
   graphwright graph ARTIFACT [--format dot] [--collapse MODULE_PATH]...
 
-ARTIFACT is a Graphwright topology, execution snapshot, or checkpoint JSON file.
+ARTIFACT is a Graphwright topology or execution snapshot JSON file.
 Omit PATH to inspect the whole topology. Use --limit for a bounded summary.";
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Artifact {
     Snapshot(Box<Snapshot>),
-    Checkpoint(Checkpoint<serde_json::Value>),
     Topology(Description),
 }
 
 impl Artifact {
     fn load(path: &str) -> Result<Self> {
-        let artifact: Self = read_json(io::BufReader::new(File::open(path)?))?;
+        let artifact: Self = read_json(path)?;
         if let Some(snapshot) = artifact.snapshot() {
             snapshot.check_format()?;
         }
         Ok(artifact)
     }
 
-    fn topology(&self) -> Result<&Description> {
+    fn topology(&self) -> &Description {
         match self {
-            Self::Snapshot(snapshot) => Ok(&snapshot.graph),
-            Self::Checkpoint(checkpoint) => checkpoint
-                .current()
-                .map(|revision| revision.topology.as_ref())
-                .ok_or_else(|| Error::Query("checkpoint contains no revisions".into())),
-            Self::Topology(topology) => Ok(topology),
+            Self::Snapshot(snapshot) => &snapshot.graph,
+            Self::Topology(topology) => topology,
         }
     }
 
     fn snapshot(&self) -> Option<&Snapshot> {
         match self {
             Self::Snapshot(snapshot) => Some(snapshot),
-            Self::Checkpoint(checkpoint) => checkpoint.current_snapshot().map(AsRef::as_ref),
             Self::Topology(_) => None,
         }
     }
@@ -75,7 +69,7 @@ fn inspect(file: &str, path: Option<&str>) -> Result<()> {
     }
 
     let artifact = Artifact::load(file)?;
-    let topology = artifact.topology()?;
+    let topology = artifact.topology();
     match path {
         None => output(topology),
         Some(path) => {
@@ -101,7 +95,7 @@ fn summary(file: &str, limit: &str) -> Result<()> {
         .parse::<usize>()
         .map_err(|_| Error::Query("expected a nonnegative node limit".into()))?;
     let artifact = Artifact::load(file)?;
-    let graph = artifact.topology()?;
+    let graph = artifact.topology();
     let evidence = artifact.snapshot();
     let nodes: Vec<_> = graph
         .nodes
@@ -121,7 +115,7 @@ fn summary(file: &str, limit: &str) -> Result<()> {
 
 fn impact(file: &str, path: &str) -> Result<()> {
     let artifact = Artifact::load(file)?;
-    let graph = artifact.topology()?;
+    let graph = artifact.topology();
     let id = match graph.inspect(path) {
         Some(Inspection::Node { id, .. }) => id,
         Some(Inspection::Port { port, .. }) => &port.resolved,
@@ -136,17 +130,16 @@ fn impact(file: &str, path: &str) -> Result<()> {
 }
 
 fn diff(baseline: &str, candidate: &str, mut options: &[&str]) -> Result<()> {
-    let baseline: Snapshot = read_json(io::BufReader::new(File::open(baseline)?))?;
-    let candidate: Snapshot = read_json(io::BufReader::new(File::open(candidate)?))?;
+    let baseline: Snapshot = read_json(baseline)?;
+    let candidate: Snapshot = read_json(candidate)?;
     if options.is_empty() && baseline.saved_model.is_some() && candidate.saved_model.is_some() {
         return output(&baseline.compare_run(&candidate, RunComparison::default())?);
     }
-    let mut module = None;
-    let mut alignment = Alignment::Lineage;
+    let mut comparison = Comparison::default();
     while !options.is_empty() {
         match options {
-            ["--module", path, rest @ ..] if module.is_none() => {
-                module = Some(
+            ["--module", path, rest @ ..] if comparison.module.is_none() => {
+                comparison.module = Some(
                     candidate
                         .graph
                         .find_module(path)
@@ -155,21 +148,21 @@ fn diff(baseline: &str, candidate: &str, mut options: &[&str]) -> Result<()> {
                 );
                 options = rest;
             }
-            ["--align-stable-keys", rest @ ..] if alignment == Alignment::Lineage => {
-                alignment = Alignment::StableKeys;
+            ["--align-stable-keys", rest @ ..] if comparison.alignment == Alignment::Lineage => {
+                comparison.alignment = Alignment::StableKeys;
                 options = rest;
             }
             _ => return Err(Error::Query(USAGE.into())),
         }
     }
-    let report = baseline.compare_with(&candidate, module, alignment)?;
+    let report = baseline.compare_with(&candidate, comparison)?;
     output(&report)
 }
 
 fn graph(file: &str, options: &[&str]) -> Result<()> {
     use std::io::Write;
     let artifact = Artifact::load(file)?;
-    let topology = artifact.topology()?;
+    let topology = artifact.topology();
     let mut collapsed = BTreeSet::new();
     let mut options = options;
     while !options.is_empty() {

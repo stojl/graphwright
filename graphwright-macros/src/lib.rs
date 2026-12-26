@@ -16,7 +16,6 @@ mod keyword {
     syn::custom_keyword!(node);
     syn::custom_keyword!(module);
     syn::custom_keyword!(alias);
-    syn::custom_keyword!(register);
 }
 
 struct Definition {
@@ -24,7 +23,6 @@ struct Definition {
     config_schema: Option<LitStr>,
     model_schema_version: Option<u32>,
     module_schema_version: Option<u32>,
-    registrations: Vec<Type>,
     visibility: Visibility,
     name: Ident,
     key: Option<LitStr>,
@@ -86,21 +84,14 @@ impl Parse for Definition {
         let body;
         braced!(body in input);
         let mut items = Vec::new();
-        let mut registrations = Vec::new();
         while !body.is_empty() {
-            if body.parse::<Option<keyword::register>>()?.is_some() {
-                registrations.push(body.parse()?);
-                body.parse::<Token![;]>()?;
-            } else {
-                items.push(body.parse()?);
-            }
+            items.push(body.parse()?);
         }
         Ok(Self {
             definition,
             config_schema,
             model_schema_version,
             module_schema_version,
-            registrations,
             visibility,
             name,
             key,
@@ -268,13 +259,21 @@ fn stable_key(input: ParseStream) -> Result<Option<LitStr>> {
 
 type GraphOptions = Vec<(Ident, Expr)>;
 
+/// A literal forwarded by an outer `macro_rules!` arrives in an invisible group.
+fn ungroup(mut value: Expr) -> Expr {
+    while let Expr::Group(group) = value {
+        value = *group.expr;
+    }
+    value
+}
+
 fn identity(value: Expr) -> Result<LitStr> {
-    match value {
+    match ungroup(value) {
         Expr::Lit(syn::ExprLit {
             lit: syn::Lit::Str(identity),
             ..
         }) if !identity.value().trim().is_empty() => Ok(identity),
-        _ => Err(Error::new_spanned(
+        value => Err(Error::new_spanned(
             value,
             "expected a nonempty string identity",
         )),
@@ -282,6 +281,7 @@ fn identity(value: Expr) -> Result<LitStr> {
 }
 
 fn schema_version(value: Expr) -> Result<u32> {
+    let value = ungroup(value);
     if let Expr::Lit(syn::ExprLit {
         lit: syn::Lit::Int(version),
         ..
@@ -478,16 +478,17 @@ pub fn module(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Opt in to immutable Graphwright values and Serde-backed registration.
-#[proc_macro_derive(PersistedValue, attributes(graph))]
-pub fn derive_persisted_value(input: TokenStream) -> TokenStream {
+/// Opt in to immutable Graphwright values. `#[graph(schema = "…")]` gives a
+/// Serde type a stable persisted identity in every graph that declares it.
+#[proc_macro_derive(Value, attributes(graph))]
+pub fn derive_value(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
-    expand_persisted_value(input)
+    expand_value(input)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
 
-fn expand_persisted_value(input: syn::DeriveInput) -> Result<Tokens> {
+fn expand_value(input: syn::DeriveInput) -> Result<Tokens> {
     let mut schema = None;
     for attribute in input
         .attrs
@@ -503,15 +504,17 @@ fn expand_persisted_value(input: syn::DeriveInput) -> Result<Tokens> {
         })?;
     }
     let name = input.ident;
-    let schema =
-        schema.ok_or_else(|| Error::new(name.span(), "expected #[graph(schema = \"…\")]"))?;
     let (generics, args, bounds) = input.generics.split_for_impl();
     let gw = graphwright_path();
-    Ok(quote! {
-        impl #generics #gw::Value for #name #args #bounds {}
-        impl #generics #gw::PersistedValue for #name #args #bounds {
-            const SCHEMA: &'static str = #schema;
+    let describe = schema.map(|schema| {
+        quote! {
+            fn describe(types: &mut #gw::value::Registry) -> #gw::Result<()> {
+                types.persisted::<Self>(#schema)
+            }
         }
+    });
+    Ok(quote! {
+        impl #generics #gw::Value for #name #args #bounds { #describe }
     })
 }
 
@@ -584,7 +587,6 @@ fn expand(definition: Definition) -> Result<Tokens> {
         config_schema,
         model_schema_version,
         module_schema_version,
-        registrations,
         visibility,
         name,
         key,
@@ -723,10 +725,10 @@ fn expand(definition: Definition) -> Result<Tokens> {
             }
         }
     } else {
-        if config_schema.is_some() || model_schema_version.is_some() || !registrations.is_empty() {
+        if config_schema.is_some() || model_schema_version.is_some() {
             return Err(Error::new(
                 name.span(),
-                "model schemas and registrations require a root without incoming ports",
+                "model schemas require a root without incoming ports",
             ));
         }
         quote!()
@@ -748,7 +750,6 @@ fn expand(definition: Definition) -> Result<Tokens> {
                 if let ::core::option::Option::Some(identity) = ::core::option_env!("GRAPHWRIGHT_BUILD_IDENTITY") {
                     #builder.build_identity(identity)?;
                 }
-                #(<#registrations as #gw::PersistedValue>::register(#builder)?;)*
                 let #scope = #builder.root(#root_key, #name_string, <Self as #gw::ModuleDefinition>::DEFINITION)?;
                 let #interface = <Self as #gw::ModuleDefinition>::declare(#builder, #scope, (#(#config_values,)*))?;
                 <Self as #gw::ModuleDefinition>::bind(#builder, &#interface, (#(#binding_values,)*))?;
@@ -942,6 +943,8 @@ impl Generator {
                     quote!(define)
                 };
                 let resource = item.options.iter().find(|(option, _)| option == "resource");
+                let params: Vec<_> = args.iter().map(|_| self.phases.slot()).collect();
+                // A closure lets functions borrow `&[T]` or `&str` from owned values.
                 let operation = if let Some((_, resource)) = resource {
                     let Expr::Path(resource) = resource else {
                         return Err(Error::new_spanned(
@@ -950,7 +953,6 @@ impl Generator {
                         ));
                     };
                     let capture = self.phases.slot();
-                    let params: Vec<_> = args.iter().map(|_| self.phases.slot()).collect();
                     self.phases.wire.push(quote! {
                         let #capture = #builder.context().resource::<#resource>()?;
                         #builder.operation_binding(#slot, ::core::concat!(
@@ -961,10 +963,13 @@ impl Generator {
                     });
                     quote!(move |#(#params),*| #function(#capture.as_ref() #(, #params)*))
                 } else {
-                    quote!(#function)
+                    quote!(|#(#params),*| #function(#(#params),*))
                 };
                 self.phases.wire.push(quote! {
                     #builder.#define(#slot, (#(#args,)*), #operation)?;
+                    #builder.__callable(#slot, ::core::concat!(
+                        ::core::module_path!(), "::", ::core::stringify!(#function)
+                    ))?;
                 });
                 Ok(quote!(#gw::Node<#ty>))
             }
@@ -997,7 +1002,7 @@ impl Generator {
                     #annotations
                 });
                 self.phases.wire.push(quote! {
-                    #builder.define_inspectable_conditional(
+                    #builder.define_conditional(
                         #slot,
                         #selector,
                         [#(::core::convert::Into::<#gw::Node<#ty>>::into(#alternatives)),*],

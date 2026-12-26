@@ -3,13 +3,13 @@ use crate::{
     model::{CompanyConfig, Config, GroupConfig, Plan},
 };
 use graphwright::{
-    Engine, Error, KeyedList, ModelDefinition, ModuleDefinition, PersistedValue, Result, Scenario,
+    Engine, Error, KeyedList, ModelDefinition, ModuleDefinition, Result, Scenario, Value,
     graph::Entry,
     persistence::{
         MigrationRegistry, ModuleMigration, ParamRecordState, ScenarioArtifact, UpgradePolicy,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,7 +96,10 @@ fn registry() -> Result<MigrationRegistry> {
     Ok(registry)
 }
 
-fn numeric_value<T: PersistedValue>(local: &mut ModuleMigration<'_>, name: &str) -> Result<()> {
+fn numeric_value<T: Value + Serialize + DeserializeOwned>(
+    local: &mut ModuleMigration<'_>,
+    name: &str,
+) -> Result<()> {
     let module = local.candidate().inspect_module(local.module_id())?;
     let Some(Entry::Param(id)) = module.entries.get(name) else {
         return Err(Error::State(format!(
@@ -104,7 +107,9 @@ fn numeric_value<T: PersistedValue>(local: &mut ModuleMigration<'_>, name: &str)
             module.path
         )));
     };
-    let path = &local.candidate().description().nodes[id].path;
+    let node = &local.candidate().description().nodes[id];
+    let path = &node.path;
+    let schema = node.schema.clone().expect("checked values are persistent");
     let mut record = local
         .param(id)?
         .cloned()
@@ -115,6 +120,6 @@ fn numeric_value<T: PersistedValue>(local: &mut ModuleMigration<'_>, name: &str)
             .map_err(|error| Error::State(format!("Invalid legacy value at {path}: {error}")))?;
         record.state = ParamRecordState::Present(serde_json::to_value(checked)?);
     }
-    record.schema = T::SCHEMA.into();
+    record.schema = schema;
     local.replace(record)
 }

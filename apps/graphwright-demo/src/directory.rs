@@ -35,7 +35,7 @@ impl Directory {
         *self.mode.lock().expect("directory mode lock poisoned") = mode;
     }
 
-    pub fn departments(&self, company: &CompanyId) -> std::result::Result<Vec<Department>, String> {
+    pub fn departments(&self, company: &CompanyId) -> Result<Vec<Department>, String> {
         let mode = self.mode();
         thread::sleep(self.delay);
         let ids = match (mode, company.as_str()) {

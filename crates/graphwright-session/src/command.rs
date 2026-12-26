@@ -220,7 +220,7 @@ impl<M: ModelDefinition> Commands<M> {
         restore: impl FnOnce(&Engine, &ScenarioArtifact) -> Result<Scenario<M>> + Send + 'static,
     ) {
         self.open_file(path.into(), |engine, path| {
-            let artifact = read_json(std::fs::File::open(path)?)?;
+            let artifact = read_json(path)?;
             restore(engine, &artifact)
         });
     }

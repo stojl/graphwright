@@ -34,11 +34,6 @@ module! {
     #[graph(definition = "workforce-plan@1", config_schema = "workforce-plan-configuration@2",
             model_schema_version = 2, module_schema_version = 2)]
     pub Plan @ "plan"(config spec: Config) {
-        register Headcount;
-        register Budget;
-        register CompanyId;
-        register DepartmentId;
-        register Department;
         #[graph(label = "Budget / employee")]
         pub param budget_per_employee @ "budget": Budget =
             Budget::new(1200).expect("valid workforce budget");
@@ -52,14 +47,7 @@ fn allocate(headcount: &Headcount, budget: &Budget) -> u64 {
     u64::from(headcount.get()) * u64::from(budget.get())
 }
 
-#[allow(
-    clippy::ptr_arg,
-    reason = "graph dependencies use the exact declared type"
-)]
-fn resolve_department(
-    id: &DepartmentId,
-    departments: &Vec<Department>,
-) -> std::result::Result<Department, String> {
+fn resolve_department(id: &DepartmentId, departments: &[Department]) -> Result<Department, String> {
     let mut matching = departments.iter().filter(|department| &department.id == id);
     let department = matching
         .next()

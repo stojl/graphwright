@@ -1,7 +1,7 @@
 use graphwright::{
-    Engine, ExecutionContext, Graph, LiveHistory, ParamState, Result,
-    audit::Status,
-    engine::{ExecutionSettings, Outcome, RunRequest},
+    Engine, ExecutionContext, Graph, Result,
+    audit::{Comparison, Status},
+    engine::Outcome,
     graph::NodeOptions,
     module,
 };
@@ -130,7 +130,9 @@ module! {
 
 #[test]
 fn mutual_module_references_follow_node_topology_and_preserve_unaffected_cache() -> Result<()> {
-    let (graph, model) = Graph::build(EconomicModel::build)?;
+    let engine = Engine::new();
+    let empty = engine.create::<EconomicModel>(())?;
+    let (graph, model) = (empty.graph(), empty.model());
     let positions: Vec<_> = graph
         .order()
         .iter()
@@ -143,48 +145,39 @@ fn mutual_module_references_follow_node_topology_and_preserve_unaffected_cache()
     assert_eq!(graph.description().ports.len(), 2);
     assert_eq!(graph.order().len(), 6);
 
-    let engine = LiveHistory::new(graph.clone())?;
-    let incomplete = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    let incomplete = engine.run_all(&empty)?;
     let missing = graph.node_id(model.economy.population)?;
     let report = graph.node_id(model.outputs.report)?;
     assert_eq!(
-        incomplete.snapshot.records[missing].outcome,
+        incomplete.evidence().records[missing].outcome,
         Outcome::MissingParam
     );
     assert_eq!(
-        incomplete.snapshot.records[report].blocked_by,
+        incomplete.evidence().records[report].blocked_by,
         std::slice::from_ref(missing)
     );
-    engine.transaction(|tx| tx.set(model.economy.population, 10))?;
-    let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    let populated = engine.edit(&empty, |tx| tx.set(tx.model().economy.population, 10))?;
+    let baseline = engine.run_all(&populated)?;
     assert_eq!(
-        baseline.execution.get(model.outputs.report)?,
+        baseline.get(model.outputs.report)?,
         "1000 gross, 750 net, 250 tax"
     );
 
-    let (_, subscription) = engine.subscribe();
-    engine.transaction(|tx| tx.set(model.taxation.rate, 0.4))?;
-    let event = subscription.try_recv().unwrap();
-    assert_eq!(
-        *event.invalidated,
-        [
-            graph.node_id(model.taxation.rate)?.clone(),
-            graph.node_id(model.taxation.taxes)?.clone(),
-            graph.node_id(model.economy.net_income)?.clone(),
-            graph.node_id(model.outputs.report)?.clone(),
-        ]
-        .into()
-    );
-    let candidate = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    let edited = engine.edit(&populated, |tx| tx.set(tx.model().taxation.rate, 0.4))?;
+    let candidate = engine.run_all(&edited)?;
     let gross = graph.node_id(model.economy.gross_income)?;
-    assert_eq!(candidate.snapshot.records[gross].outcome, Outcome::Reused);
+    assert_eq!(candidate.evidence().records[gross].outcome, Outcome::Reused);
     assert_eq!(
-        candidate.execution.get(model.outputs.report)?,
+        candidate.get(model.outputs.report)?,
         "1000 gross, 600 net, 400 tax"
     );
-    let scoped = baseline
-        .execution
-        .compare_module(&candidate.execution, model.economy.module_id())?;
+    let scoped = baseline.compare_with(
+        &candidate,
+        Comparison {
+            module: Some(model.economy.module_id()),
+            ..Comparison::default()
+        },
+    )?;
     let net = graph.node_id(model.economy.net_income)?;
     assert_eq!(scoped.nodes[gross].status, Status::Equal);
     assert_eq!(scoped.first_divergences(), &[net.clone()].into());
@@ -192,8 +185,7 @@ fn mutual_module_references_follow_node_topology_and_preserve_unaffected_cache()
     assert!(scoped.candidate_external_links[net].contains(graph.node_id(model.taxation.taxes)?));
     assert!(
         candidate
-            .execution
-            .compare(&run_all(&graph, &engine.view().scenario)?)?
+            .compare(&Engine::new().run_all(&edited)?)?
             .matches()
     );
     Ok(())
@@ -224,6 +216,7 @@ fn summarize(capacity: &f64, demands: &[&f64], labels: &[(&str, &String)]) -> St
     format!("{capacity}: {summary}")
 }
 
+#[derive(Clone)]
 struct GroupSpec {
     id: String,
     population: f64,
@@ -268,8 +261,9 @@ module! {
 
 #[test]
 fn ordered_wildcards_share_work_and_redistribute_across_the_same_instances() -> Result<()> {
-    let (graph, model) =
-        Graph::build(|g| Allocation::build(g, vec![spec("b", 20.0), spec("a.b", 30.0)]))?;
+    let engine = Engine::new();
+    let base = engine.create::<Allocation>(vec![spec("b", 20.0), spec("a.b", 30.0)])?;
+    let (graph, model) = (base.graph(), base.model());
     assert_eq!(CALLS.load(Ordering::Relaxed), 0);
     assert_eq!(
         model.groups.iter().map(|(key, _)| key).collect::<Vec<_>>(),
@@ -294,70 +288,49 @@ fn ordered_wildcards_share_work_and_redistribute_across_the_same_instances() -> 
         .unwrap();
     assert_eq!(members, &[b.module_id().clone(), a.module_id().clone()]);
 
-    let engine = LiveHistory::new(graph.clone())?;
-    let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    let baseline = engine.run_all(&base)?;
     assert_eq!(CALLS.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        *baseline
-            .execution
-            .get(model.outputs.nested.total_allocated)?,
-        60.0
-    );
-    assert_eq!(*baseline.execution.get(b.allocation)?, 24.0);
-    assert_eq!(
-        baseline.execution.get(model.outputs.table)?,
-        "60: b=40/40, a.b=60/60"
-    );
+    assert_eq!(*baseline.get(model.outputs.nested.total_allocated)?, 60.0);
+    assert_eq!(*baseline.get(b.allocation)?, 24.0);
+    assert_eq!(baseline.get(model.outputs.table)?, "60: b=40/40, a.b=60/60");
 
-    engine.transaction(|tx| tx.set(b.people, 30.0))?;
-    let candidate = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    let grown = engine.edit(&base, |tx| tx.set(b.people, 30.0))?;
+    let candidate = engine.run_all(&grown)?;
     assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(*candidate.get(model.outputs.nested.total_allocated)?, 60.0);
+    assert_eq!(*candidate.get(a.allocation)?, 30.0);
     assert_eq!(
-        *candidate
-            .execution
-            .get(model.outputs.nested.total_allocated)?,
-        60.0
-    );
-    assert_eq!(*candidate.execution.get(a.allocation)?, 30.0);
-    assert_eq!(
-        candidate.snapshot.records[a_demand].outcome,
+        candidate.evidence().records[a_demand].outcome,
         Outcome::Reused
     );
     assert_eq!(
-        candidate.snapshot.records[b_allocation].outcome,
+        candidate.evidence().records[b_allocation].outcome,
         Outcome::Evaluated
     );
     let a_allocation = graph.node_id(a.allocation)?;
     assert_eq!(
-        candidate.snapshot.records[a_allocation].outcome,
+        candidate.evidence().records[a_allocation].outcome,
         Outcome::Evaluated
     );
     let a_raw = graph.description().find(r#"groups["a.b"].raw"#).unwrap();
     assert!(!graph.description().nodes[a_raw].public);
-    assert_eq!(candidate.snapshot.records[a_raw].outcome, Outcome::Reused);
+    assert_eq!(candidate.evidence().records[a_raw].outcome, Outcome::Reused);
 
-    engine.transaction(|tx| tx.set(model.multiplier, 3.0))?;
-    let shared_edit = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    let scaled = engine.edit(&grown, |tx| tx.set(model.multiplier, 3.0))?;
+    let shared_edit = engine.run_all(&scaled)?;
     assert_eq!(CALLS.load(Ordering::Relaxed), 2);
-    assert_eq!(*shared_edit.execution.get(model.total_demand)?, 180.0);
+    assert_eq!(*shared_edit.get(model.total_demand)?, 180.0);
     assert_eq!(
-        shared_edit.snapshot.records[a_demand].outcome,
+        shared_edit.evidence().records[a_demand].outcome,
         Outcome::Evaluated
     );
 
-    let (empty, no_groups) = Graph::build(|g| Allocation::build(g, Vec::new()))?;
-    assert!(no_groups.groups.is_empty());
-    let empty_run = Engine::new().evaluate_params(
-        &empty,
-        &ParamState::with_defaults(&empty)?,
-        RunRequest::node(&empty, no_groups.outputs.nested.total_allocated)?,
-        ExecutionSettings::default(),
-    )?;
-    assert_eq!(
-        *empty_run.get(no_groups.outputs.nested.total_allocated)?,
-        0.0
-    );
-    assert!(empty_run.get(no_groups.outputs.table).is_err());
+    let empty = engine.create::<Allocation>(Vec::new())?;
+    let outputs = &empty.model().outputs;
+    assert!(empty.model().groups.is_empty());
+    let empty_run = engine.evaluate(&empty, outputs.nested.total_allocated)?;
+    assert_eq!(*empty_run.get(outputs.nested.total_allocated)?, 0.0);
+    assert!(empty_run.get(outputs.table).is_err());
     assert_eq!(CALLS.load(Ordering::Relaxed), 2);
     assert!(
         Graph::build(|g| Allocation::build(
@@ -397,29 +370,25 @@ fn declarations_can_reorder_without_changing_node_order_or_identity() -> Result<
         first.dependencies(original.output)?,
         second.dependencies(next.output)?
     );
-    let mut scenario = ParamState::with_defaults(&first)?;
-    assert!(scenario.set(next.value, 2.0).is_err());
-    assert!(RunRequest::node(&first, next.output).is_err());
+
+    let engine = Engine::new();
+    let scenario = engine.create::<First>(())?;
+    let other = engine.create::<Reordered>(())?;
+    assert_eq!(scenario.graph().revision(), first.revision());
+    let foreign = other.model();
     assert!(
-        run_all(&second, &ParamState::with_defaults(&second)?)?
-            .get(original.output)
+        engine
+            .edit(&scenario, |tx| tx.set(foreign.value, 2.0))
             .is_err()
     );
-    let (identical, other_interface) = Graph::build(First::build)?;
-    assert_eq!(identical.revision(), first.revision());
-    assert!(scenario.set(other_interface.value, 4.0).is_err());
-    scenario.set(original.value, 4.0)?;
-    let saved: ParamState = serde_json::from_slice(&serde_json::to_vec(&scenario)?)?;
-    assert_eq!(
-        *run_all(&identical, &saved)?.get(other_interface.output)?,
-        8.0
-    );
-    let mut restored = saved.restore(&identical)?;
-    restored.set(other_interface.value, 5.0)?;
-    assert_eq!(
-        *run_all(&identical, &restored)?.get(other_interface.output)?,
-        10.0
-    );
+    assert!(engine.evaluate(&scenario, foreign.output).is_err());
+    let run = engine.run_all(&other)?;
+    assert!(run.get(scenario.model().output).is_err());
+
+    let edited = engine.edit(&scenario, |tx| tx.set(tx.model().value, 4.0))?;
+    let restored = engine.restore::<Reordered>(&engine.save(&edited)?)?;
+    let output = restored.model().output;
+    assert_eq!(*engine.evaluate(&restored, output)?.get(output)?, 8.0);
     Ok(())
 }
 
@@ -493,13 +462,13 @@ module! {
 
 #[test]
 fn result_is_a_value_without_try() -> Result<()> {
-    let (graph, model) = Graph::build(ResultAsValue::build)?;
-    let execution = run_all(&graph, &ParamState::with_defaults(&graph)?)?;
-    assert_eq!(execution.get(model.result)?, &Err("domain value".into()));
+    let engine = Engine::new();
+    let scenario = engine.create::<ResultAsValue>(())?;
+    let execution = engine.run_all(&scenario)?;
+    assert_eq!(
+        execution.get(scenario.model().result)?,
+        &Err("domain value".into())
+    );
     assert!(!execution.archive().has_failures());
     Ok(())
-}
-
-fn run_all(graph: &Graph, params: &ParamState) -> Result<graphwright::Execution> {
-    Engine::new().evaluate_params(graph, params, RunRequest::All, ExecutionSettings::default())
 }

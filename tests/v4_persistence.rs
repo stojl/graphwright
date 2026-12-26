@@ -78,50 +78,6 @@ fn configured_manifest_matches_reviewed_fixture() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn format_one_import_extracts_state_and_identities_from_a_full_inventory() -> Result<()> {
-    let engine = Engine::new();
-    let scenario = engine.create::<Account>(())?;
-    let saved = engine.save(&scenario)?;
-    let mut legacy = serde_json::to_value(&saved)?;
-    let fields = legacy.as_object_mut().unwrap();
-    let params = fields.remove("params").unwrap();
-    fields.remove("entries");
-    fields.remove("param_migration_history");
-    fields.insert("inputs".into(), params);
-    fields.insert("format_version".into(), 1.into());
-    fields.insert(
-        "saved_scenario".into(),
-        serde_json::to_value(scenario.id())?,
-    );
-    fields.insert(
-        "external_artifacts".into(),
-        serde_json::json!({"retired_reference": {}}),
-    );
-    fields.insert(
-        "source_history".into(),
-        serde_json::json!({"retired_history": []}),
-    );
-    let mut topology = serde_json::to_value(scenario.graph().description())?;
-    for node in topology["nodes"].as_object_mut().unwrap().values_mut() {
-        let fields = node.as_object_mut().unwrap();
-        let param = fields.remove("param").unwrap();
-        fields.insert("input".into(), param);
-    }
-    fields.insert("topology".into(), topology);
-    let imported = ScenarioArtifact::import_v1(serde_json::to_vec(&legacy)?.as_slice())?;
-    let mut expected = serde_json::to_value(&saved)?;
-    expected
-        .as_object_mut()
-        .unwrap()
-        .remove("param_migration_history");
-    assert_eq!(serde_json::to_value(&imported)?, expected);
-    let restored = engine.restore::<Account>(&imported)?;
-    assert_eq!(restored.get(restored.model().balance)?, &500);
-    assert!(restored.get(restored.model().unused).is_err());
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "i64", into = "i64")]
 struct Balance<const SCALE: i64>(i64);
@@ -292,7 +248,7 @@ fn strict_restore_preserves_committed_records_and_rejects_tampering() -> Result<
     let result = engine.evaluate(&edited, model.net)?;
     let mut buffer = Vec::new();
     write_json(&engine.save(&edited)?, &mut buffer)?;
-    let artifact: ScenarioArtifact = read_json(buffer.as_slice())?;
+    let artifact: ScenarioArtifact = serde_json::from_slice(&buffer)?;
     let restored = engine.restore::<Account>(&artifact)?;
     assert_eq!(restored.lineage(), edited.lineage());
     assert_ne!(restored.id(), edited.id());
@@ -335,7 +291,12 @@ fn strict_restore_preserves_committed_records_and_rejects_tampering() -> Result<
 #[test]
 fn explicit_historical_upgrade_reports_changes_and_keeps_the_original() -> Result<()> {
     let engine = Engine::new();
-    let saved = ScenarioArtifact::import_v1(include_bytes!("fixtures/account-v1.json").as_slice())?;
+    let old = engine.create::<OldAccount>(())?;
+    let old = engine.edit(&old, |tx| {
+        tx.set(tx.model().balance, 17)?;
+        tx.set(tx.model().note, "legacy entry".into())
+    })?;
+    let saved = engine.save(&old)?;
     let original = engine.restore::<OldAccount>(&saved)?;
     let model = original.model();
     assert_eq!(original.get(model.balance)?, &17);
@@ -413,7 +374,7 @@ fn atomic_save_preserves_the_existing_file_if_serialization_fails() -> Result<()
     let file = temp.0.join("scenario.json");
     write_json_atomic(&17, &file)?;
     assert!(write_json_atomic(&Unserializable, &file).is_err());
-    assert_eq!(read_json::<i64>(std::fs::File::open(file)?)?, 17);
+    assert_eq!(read_json::<i64>(file)?, 17);
     assert_eq!(std::fs::read_dir(&temp.0)?.count(), 1);
     Ok(())
 }

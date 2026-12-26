@@ -1,4 +1,4 @@
-use crate::{Bindings, Frame, FrameWork, ModelUi};
+use crate::{Bindings, FrameWork, ModelUi};
 use egui::{Context, Ui, ViewportId};
 use graphwright_session::{
     Session, View,
@@ -28,6 +28,24 @@ type Restore<M> = dyn Fn(&Engine, &ScenarioArtifact) -> Result<Scenario<M>> + Se
 pub(crate) struct FileActions<M: ModelDefinition> {
     pub(crate) new: Option<Arc<Factory<M>>>,
     pub(crate) open: Option<Arc<Restore<M>>>,
+}
+
+impl<M: ModelDefinition> Default for FileActions<M> {
+    fn default() -> Self {
+        Self {
+            new: None,
+            open: None,
+        }
+    }
+}
+
+impl<M: ModelDefinition> Clone for FileActions<M> {
+    fn clone(&self) -> Self {
+        Self {
+            new: self.new.clone(),
+            open: self.open.clone(),
+        }
+    }
 }
 
 /// Prepare the initial model and supply the same factory for New.
@@ -77,6 +95,14 @@ impl<M: ModelDefinition + Send + Sync + 'static> Host<M>
 where
     M::Config: Send + Sync + 'static,
 {
+    /// Host the model's default configuration on a new engine.
+    pub fn with_defaults(ctx: &Context) -> Result<Self>
+    where
+        M::Config: Default + Clone,
+    {
+        Self::configured(Engine::new(), M::Config::default).build(ctx)
+    }
+
     /// Build a host from a factory using the supplied engine and resources.
     pub fn builder(
         engine: Engine,
@@ -158,10 +184,7 @@ where
             session,
             state,
             viewport,
-            files: FileActions {
-                new: None,
-                open: None,
-            },
+            files: FileActions::default(),
         })
     }
 
@@ -169,18 +192,8 @@ where
         &self.session
     }
 
-    /// Render native UI, bindings and commands against a single captured view.
-    pub fn show(&self, ui: &mut Ui, render: impl FnOnce(&mut ModelUi<'_, '_, '_, M>)) {
-        self.render(ui, |ui, _, frame, notice| {
-            render(&mut ModelUi::new(ui, frame, notice, &self.files));
-        });
-    }
-
-    pub fn render(
-        &self,
-        ui: &mut Ui,
-        render: impl FnOnce(&mut Ui, &View<M>, &mut Frame<'_, M>, Option<&Notice>),
-    ) {
+    /// Render native egui with typed controls from a single captured view.
+    pub fn show<R>(&self, ui: &mut Ui, render: impl FnOnce(&mut Ui, &ModelUi<'_, M>) -> R) -> R {
         debug_assert_eq!(ui.ctx().viewport_id(), self.viewport);
         let frame = ui.ctx().cumulative_frame_nr();
         let mut state = self.state.lock().expect("binding host lock poisoned");
@@ -189,22 +202,26 @@ where
             capture,
             notice,
         } = &mut *state;
-        if let Some(captured) = capture.as_mut().filter(|captured| captured.frame == frame) {
-            let mut pass = bindings.frame(&captured.view);
-            render(ui, &captured.view, &mut pass, notice.as_ref());
-            if let Some(work) = &mut captured.work {
-                work.demand = pass.demand;
-            }
-        } else {
-            let view = self.session.view();
-            let mut pass = bindings.frame(&view);
-            render(ui, &view, &mut pass, notice.as_ref());
-            let (_, work) = pass.collect();
+        let repeated = capture.as_ref().is_some_and(|last| last.frame == frame);
+        if !repeated {
             *capture = Some(Capture {
                 frame,
-                view,
-                work: Some(work),
+                view: self.session.view(),
+                work: None,
             });
         }
+        let captured = capture.as_mut().expect("captured above");
+        let mut gw = bindings.frame(&captured.view);
+        gw.notice = notice.as_ref();
+        gw.files = self.files.clone();
+        let result = render(ui, &gw);
+        let (_, work) = gw.collect();
+        if !repeated {
+            captured.work = Some(work);
+        } else if let Some(first) = &mut captured.work {
+            // Later passes repeat the layout, so keep the first pass's interactions.
+            first.demand = work.demand;
+        }
+        result
     }
 }

@@ -1,48 +1,51 @@
 use crate::{
     Binding, ModelUi, TextCommit,
-    presentation::{Feedback, field},
+    presentation::{Feedback, field, text_editor, text_width},
 };
 use egui::{Id, Response, Ui};
-use graphwright_session::core::{ModelDefinition, Node, Param, Value};
+use graphwright_session::core::{ModelDefinition, Node, Param, Result, Value};
 use std::{collections::HashSet, fmt::Display, hash::Hash, str::FromStr};
 
-/// Opt in to a default egui editor for a value type. Domain types may delegate
-/// to the text editor or render an arbitrary native widget over their binding.
-pub trait DefaultEditor: Value + Sized {
-    fn edit<M: ModelDefinition>(editor: ParamEditor<'_, '_, '_, '_, M, Self>) -> Option<Response>;
-}
-
-/// Presentation options for a writable parameter in a captured view.
-pub struct ParamEditor<'a, 'ui, 'frame, 'view, M: ModelDefinition, T> {
-    gw: &'a mut ModelUi<'ui, 'frame, 'view, M>,
+/// Presentation options for a writable parameter in a captured view. A
+/// terminal method chooses the widget and renders it.
+#[must_use = "call a method such as text or select to render the editor"]
+pub struct ParamEditor<'a, 'view, M: ModelDefinition, T> {
+    gw: &'a ModelUi<'view, M>,
     param: Param<T>,
     label: &'a str,
     placement: Id,
 }
 
-impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
-    /// Configure an editor for a parameter. A terminal method renders it.
-    pub fn param_editor<T: Value>(
-        &mut self,
-        param: Param<T>,
-    ) -> ParamEditor<'_, 'ui, 'frame, 'view, M, T> {
-        let label = self.label(param.node());
+impl<'view, M: ModelDefinition> ModelUi<'view, M> {
+    /// Configure an editor for a parameter.
+    pub fn editor<T: Value>(&self, param: Param<T>) -> ParamEditor<'_, 'view, M, T> {
         ParamEditor {
             gw: self,
             param,
-            label,
+            label: self.label(param.node()),
             placement: Id::NULL,
         }
     }
 
-    /// Show the parameter's default editor and return its native response when available.
-    pub fn edit_param<T: DefaultEditor>(&mut self, param: Param<T>) -> Option<Response> {
-        self.param_editor(param).show()
+    /// Edit a parameter as text, committed with Apply or Enter.
+    pub fn text<T>(&self, ui: &mut Ui, param: Param<T>) -> Option<Response>
+    where
+        T: Value + Display + FromStr,
+        T::Err: Display,
+    {
+        self.editor(param).text(ui)
     }
 
-    /// Show a selected tuple of owned parameters using their default editors.
-    pub fn edit_params(&mut self, params: impl Params) {
-        params.render(self);
+    pub fn checkbox(&self, ui: &mut Ui, param: Param<bool>) -> Option<Response> {
+        self.editor(param).checkbox(ui)
+    }
+
+    /// Select from explicitly supplied variants, including unit enums.
+    pub fn select<T>(&self, ui: &mut Ui, param: Param<T>, choices: &[T]) -> Option<Response>
+    where
+        T: Value + Clone + Display + Eq + Hash,
+    {
+        self.editor(param).select(ui, choices)
     }
 
     pub(crate) fn label<T: Value>(&self, node: Node<T>) -> &'view str {
@@ -54,13 +57,13 @@ impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
                 let label = node
                     .param
                     .as_ref()
-                    .map_or_else(|| node.label.as_str(), |param| &param.label);
+                    .map_or(node.label.as_str(), |param| &param.label);
                 if label.is_empty() { &node.name } else { label }
             })
     }
 }
 
-impl<'a, 'view, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, 'view, M, T> {
+impl<'a, 'view, M: ModelDefinition, T: Value> ParamEditor<'a, 'view, M, T> {
     pub fn label(mut self, label: &'a str) -> Self {
         self.label = label;
         self
@@ -72,35 +75,36 @@ impl<'a, 'view, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, 'view, M, 
         self
     }
 
-    pub fn show(self) -> Option<Response>
-    where
-        T: DefaultEditor,
-    {
-        T::edit(self)
+    fn bind(&self, ui: &Ui) -> Result<Binding<'a, 'view, M, T>> {
+        self.gw.bind_at(ui, self.placement, self.param)
     }
 
-    pub fn text(self) -> Option<Response>
+    pub fn text(self, ui: &mut Ui) -> Option<Response>
     where
         T: Display + FromStr,
         T::Err: Display,
     {
-        self.text_with(TextCommit::default())
+        self.text_with(ui, TextCommit::default())
     }
 
-    pub fn text_with(self, commit: TextCommit) -> Option<Response>
+    pub fn text_with(self, ui: &mut Ui, commit: TextCommit) -> Option<Response>
     where
         T: Display + FromStr,
         T::Err: Display,
     {
-        self.gw
-            .frame
-            .text_with(self.gw.ui, self.placement, self.label, self.param, commit)
+        match self.bind(ui) {
+            Ok(binding) => text_editor(ui, self.label, commit, binding),
+            Err(error) => field(ui, self.label, text_width(ui).0, |_| {
+                (None, Feedback::error(error))
+            }),
+        }
     }
 
     /// Select a stable ID from records in a current graph result. The
     /// parameter stores only the ID. Labels can change independently.
     pub fn select_from<C: Value>(
-        mut self,
+        self,
+        ui: &mut Ui,
         choices: Node<Vec<C>>,
         id: impl Fn(&C) -> T,
         label: impl Fn(&C) -> String,
@@ -108,18 +112,19 @@ impl<'a, 'view, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, 'view, M, 
     where
         T: Display + Eq + Hash,
     {
-        let (choices, feedback) = self.choice_result(choices);
-        self.render_choices(choices, feedback, id, label, |value| {
+        let (choices, feedback) = self.choice_result(ui, choices);
+        self.render_choices(ui, choices, feedback, id, label, |value| {
             Some(value.to_string())
         })
     }
 
     /// Select from explicitly supplied variants, including unit enums.
-    pub fn select(self, choices: &[T]) -> Option<Response>
+    pub fn select(self, ui: &mut Ui, choices: &[T]) -> Option<Response>
     where
         T: Clone + Display + Eq + Hash,
     {
         self.render_choices(
+            ui,
             Some(choices),
             Feedback::default(),
             Clone::clone,
@@ -128,16 +133,19 @@ impl<'a, 'view, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, 'view, M, 
         )
     }
 
-    fn choice_result<C: Value>(&mut self, choices: Node<Vec<C>>) -> (Option<&'view [C]>, Feedback) {
-        let place = self.gw.ui.make_persistent_id((
+    fn choice_result<C: Value>(
+        &self,
+        ui: &Ui,
+        choices: Node<Vec<C>>,
+    ) -> (Option<&'view [C]>, Feedback) {
+        let place = ui.make_persistent_id((
             "selector",
             self.gw.view.scenario().graph().node_id(self.param).ok(),
             self.placement,
         ));
-        let frame = &mut self.gw.frame;
-        match frame.request_result(choices) {
+        match self.gw.request_result(choices) {
             Ok(result) => {
-                let busy = frame.bindings.busy.visible(self.gw.ui, place, &result);
+                let busy = self.gw.busy(ui, place, &result);
                 (
                     result.current().map(Vec::as_slice),
                     Feedback::from_result(&result, busy, false),
@@ -149,6 +157,7 @@ impl<'a, 'view, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, 'view, M, 
 
     fn render_choices<C>(
         self,
+        ui: &mut Ui,
         choices: Option<&[C]>,
         mut feedback: Feedback,
         id: impl Fn(&C) -> T,
@@ -158,17 +167,11 @@ impl<'a, 'view, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, 'view, M, 
     where
         T: Eq + Hash,
     {
-        let width = self.gw.ui.spacing().combo_width;
-        let mut binding = match self
-            .gw
-            .frame
-            .bind_at(self.gw.ui, self.placement, self.param)
-        {
+        let width = ui.spacing().combo_width;
+        let mut binding = match self.bind(ui) {
             Ok(binding) => binding,
             Err(error) => {
-                return field(self.gw.ui, self.label, width, |_| {
-                    (None, Feedback::error(error))
-                });
+                return field(ui, self.label, width, |_| (None, Feedback::error(error)));
             }
         };
         let current = binding.committed();
@@ -194,7 +197,7 @@ impl<'a, 'view, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, 'view, M, 
             feedback = Feedback::error(error);
         }
         let selected = selected.as_deref().unwrap_or("Select an option");
-        field(self.gw.ui, self.label, width, |ui| {
+        field(ui, self.label, width, |ui| {
             let response = ui
                 .add_enabled_ui(!entries.is_empty(), |ui| {
                     egui::ComboBox::from_id_salt(binding.id())
@@ -219,35 +222,35 @@ impl<'a, 'view, M: ModelDefinition, T: Value> ParamEditor<'a, '_, '_, 'view, M, 
     }
 
     /// Supply a custom widget using the same draft store and edit commands.
-    pub fn edit<R>(self, render: impl FnOnce(&mut Ui, &mut Binding<'_, M, T>) -> R) -> Option<R> {
-        match self
-            .gw
-            .frame
-            .bind_at(self.gw.ui, self.placement, self.param)
-        {
-            Ok(mut binding) => Some(render(self.gw.ui, &mut binding)),
+    pub fn show<R>(
+        self,
+        ui: &mut Ui,
+        render: impl FnOnce(&mut Ui, &mut Binding<'_, 'view, M, T>) -> R,
+    ) -> Option<R> {
+        match self.bind(ui) {
+            Ok(mut binding) => Some(render(ui, &mut binding)),
             Err(error) => {
-                self.gw.ui.label(self.label);
-                Feedback::error(error).show(self.gw.ui);
+                ui.label(self.label);
+                Feedback::error(error).show(ui);
                 None
             }
         }
     }
 }
 
-impl<'view, M: ModelDefinition, T: Value + Display + Eq + Hash>
-    ParamEditor<'_, '_, '_, 'view, M, Option<T>>
-{
+impl<M: ModelDefinition, T: Value + Display + Eq + Hash> ParamEditor<'_, '_, M, Option<T>> {
     /// Select an ID for an optional parameter. A committed `None` displays
     /// a placeholder. Applications clear the selection with an explicit edit.
     pub fn select_optional_from<C: Value>(
-        mut self,
+        self,
+        ui: &mut Ui,
         choices: Node<Vec<C>>,
         id: impl Fn(&C) -> T,
         label: impl Fn(&C) -> String,
     ) -> Option<Response> {
-        let (choices, feedback) = self.choice_result(choices);
+        let (choices, feedback) = self.choice_result(ui, choices);
         self.render_choices(
+            ui,
             choices,
             feedback,
             |choice| Some(id(choice)),
@@ -257,31 +260,10 @@ impl<'view, M: ModelDefinition, T: Value + Display + Eq + Hash>
     }
 }
 
-/// Opt application-owned value types into the standard text editor.
-///
-/// Each type must implement `Value`, `Display` and `FromStr` with a
-/// displayable parse error. Parsing and validation stay with the type.
-#[macro_export]
-macro_rules! text_editors {
-    ($($type:ty),+ $(,)?) => {$(
-        impl $crate::DefaultEditor for $type {
-            fn edit<M: $crate::session::core::ModelDefinition>(
-                editor: $crate::ParamEditor<'_, '_, '_, '_, M, Self>,
-            ) -> ::core::option::Option<$crate::egui::Response> {
-                editor.text()
-            }
-        }
-    )+};
-}
-
-text_editors!(
-    String, char, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64
-);
-
-impl DefaultEditor for bool {
-    fn edit<M: ModelDefinition>(editor: ParamEditor<'_, '_, '_, '_, M, Self>) -> Option<Response> {
-        let label = editor.label;
-        editor.edit(|ui, binding| {
+impl<M: ModelDefinition> ParamEditor<'_, '_, M, bool> {
+    pub fn checkbox(self, ui: &mut Ui) -> Option<Response> {
+        let label = self.label;
+        self.show(ui, |ui, binding| {
             let mut value = *binding.committed();
             field(ui, label, ui.spacing().interact_size.y, |ui| {
                 let response = ui
@@ -301,12 +283,13 @@ impl DefaultEditor for bool {
     }
 }
 
-impl DefaultEditor for Vec<String> {
-    fn edit<M: ModelDefinition>(editor: ParamEditor<'_, '_, '_, '_, M, Self>) -> Option<Response> {
-        let label = editor.label;
-        editor.edit(|ui, binding| {
+impl<M: ModelDefinition> ParamEditor<'_, '_, M, Vec<String>> {
+    /// Edit a list of text items, returning the Apply button's response.
+    pub fn text_list(self, ui: &mut Ui) -> Option<Response> {
+        let label = self.label;
+        self.show(ui, |ui, binding| {
             let mut values = binding
-                .draft::<Self>()
+                .draft::<Vec<String>>()
                 .unwrap_or_else(|| binding.committed())
                 .clone();
             let mut changed = false;
@@ -338,7 +321,7 @@ impl DefaultEditor for Vec<String> {
                         binding.set_draft(values.clone());
                     }
                 }
-                let dirty = binding.draft::<Self>().is_some();
+                let dirty = binding.draft::<Vec<String>>().is_some();
                 let conflict = binding.conflicted();
                 let apply = ui
                     .horizontal(|ui| {
@@ -371,26 +354,3 @@ impl DefaultEditor for Vec<String> {
         })
     }
 }
-
-/// A tuple of one to four owned parameters with default editors.
-pub trait Params: sealed::Params {
-    #[doc(hidden)]
-    fn render<M: ModelDefinition>(self, gw: &mut ModelUi<'_, '_, '_, M>);
-}
-
-mod sealed {
-    pub trait Params {}
-}
-
-macro_rules! forms {
-    ($(($($type:ident : $index:tt),+)),+ $(,)?) => {$(
-        impl<$($type: DefaultEditor),+> sealed::Params for ($(Param<$type>,)+) {}
-        impl<$($type: DefaultEditor),+> Params for ($(Param<$type>,)+) {
-            fn render<M: ModelDefinition>(self, gw: &mut ModelUi<'_, '_, '_, M>) {
-                $(gw.edit_param(self.$index);)+
-            }
-        }
-    )+};
-}
-
-forms!((A:0), (A:0, B:1), (A:0, B:1, C:2), (A:0, B:1, C:2, D:3));

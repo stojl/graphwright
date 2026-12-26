@@ -1,12 +1,11 @@
 use graphwright::{
-    Graph, GraphBuilder, LiveHistory, NodeId, Param, Result, Value,
+    Engine, NodeId, Param, Result, Scenario, Transaction, Value,
     audit::Status,
-    engine::{Execution, ExecutionSettings, LiveTransaction, Outcome, Provenance, RunRequest},
+    engine::{Execution, Outcome, Provenance},
     graph::ParamDescription,
     module,
-    value::ValueComparison,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -16,7 +15,7 @@ struct Finite(f64);
 impl TryFrom<f64> for Finite {
     type Error = &'static str;
 
-    fn try_from(value: f64) -> std::result::Result<Self, Self::Error> {
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
         value
             .is_finite()
             .then_some(Self(value))
@@ -24,70 +23,70 @@ impl TryFrom<f64> for Finite {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[graph(schema = "solar-capacity-kw@1")]
 struct CapacityKw(Finite);
-impl Value for CapacityKw {}
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[graph(schema = "solar-annual-yield@1")]
 struct AnnualYield(Finite);
-impl Value for AnnualYield {}
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[graph(schema = "solar-annual-kwh@1")]
 struct AnnualGeneration(Finite);
-impl Value for AnnualGeneration {}
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[graph(schema = "solar-usd-per-kwh@1")]
 struct ElectricityPrice(Finite);
-impl Value for ElectricityPrice {}
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[graph(schema = "solar-annual-usd@1")]
 struct AnnualDollars(Finite);
-impl Value for AnnualDollars {}
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[graph(schema = "solar-usd-per-kw@1")]
 struct InstallationPrice(Finite);
-impl Value for InstallationPrice {}
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[graph(schema = "solar-usd@1")]
 struct Dollars(Finite);
-impl Value for Dollars {}
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[graph(schema = "solar-years@1")]
 struct Years(Finite);
-impl Value for Years {}
 
 fn annual_generation(
     CapacityKw(size): &CapacityKw,
     AnnualYield(yield_per_kw): &AnnualYield,
-) -> std::result::Result<AnnualGeneration, &'static str> {
+) -> Result<AnnualGeneration, &'static str> {
     Finite::try_from(size.0 * yield_per_kw.0).map(AnnualGeneration)
 }
 
 fn gross_savings(
     AnnualGeneration(generation): &AnnualGeneration,
     ElectricityPrice(rate): &ElectricityPrice,
-) -> std::result::Result<AnnualDollars, &'static str> {
+) -> Result<AnnualDollars, &'static str> {
     Finite::try_from(generation.0 * rate.0).map(AnnualDollars)
 }
 
 fn net_savings(
     AnnualDollars(gross): &AnnualDollars,
     AnnualDollars(upkeep): &AnnualDollars,
-) -> std::result::Result<AnnualDollars, &'static str> {
+) -> Result<AnnualDollars, &'static str> {
     Finite::try_from(gross.0 - upkeep.0).map(AnnualDollars)
 }
 
 fn upfront_cost(
     CapacityKw(size): &CapacityKw,
     InstallationPrice(price_per_kw): &InstallationPrice,
-) -> std::result::Result<Dollars, &'static str> {
+) -> Result<Dollars, &'static str> {
     Finite::try_from(size.0 * price_per_kw.0).map(Dollars)
 }
 
 fn payback(
     Dollars(cost): &Dollars,
     AnnualDollars(savings): &AnnualDollars,
-) -> std::result::Result<Years, &'static str> {
+) -> Result<Years, &'static str> {
     if savings.0 <= 0.0 {
         return Err("Annual net savings must be positive to calculate payback.");
     }
@@ -101,13 +100,13 @@ module! {
                 label = "System size",
                 description = "Rated capacity of the rooftop solar array."
             )]
-            pub param system_size: CapacityKw = CapacityKw(Finite::try_from(80.0).expect("finite default"));
+            pub param system_size: CapacityKw = CapacityKw(Finite(80.0));
 
             #[graph(
                 label = "Solar yield",
                 description = "Annual generation per kilowatt of installed capacity."
             )]
-            pub param solar_yield: AnnualYield = AnnualYield(Finite::try_from(1350.0).expect("finite default"));
+            pub param solar_yield: AnnualYield = AnnualYield(Finite(1350.0));
 
             pub try node annual_generation: AnnualGeneration = annual_generation(system_size, solar_yield);
         }
@@ -117,19 +116,19 @@ module! {
                 label = "Electricity rate",
                 description = "Value of each kilowatt-hour generated by the array."
             )]
-            pub param electricity_rate: ElectricityPrice = ElectricityPrice(Finite::try_from(0.18).expect("finite default"));
+            pub param electricity_rate: ElectricityPrice = ElectricityPrice(Finite(0.18));
 
             #[graph(
                 label = "Annual upkeep",
                 description = "Annual operating and maintenance costs."
             )]
-            pub param annual_upkeep: AnnualDollars = AnnualDollars(Finite::try_from(2400.0).expect("finite default"));
+            pub param annual_upkeep: AnnualDollars = AnnualDollars(Finite(2400.0));
 
             #[graph(
                 label = "Installation cost",
                 description = "Initial installation cost per kilowatt of capacity."
             )]
-            pub param installation_cost: InstallationPrice = InstallationPrice(Finite::try_from(1250.0).expect("finite default"));
+            pub param installation_cost: InstallationPrice = InstallationPrice(Finite(1250.0));
 
             pub try node gross_savings: AnnualDollars = gross_savings(production.annual_generation, electricity_rate);
 
@@ -153,46 +152,35 @@ pub struct Assumptions {
 }
 
 pub struct Lab {
-    graph: Graph,
-    model: SolarModel,
+    reference: Scenario<SolarModel>,
 }
 
 impl Lab {
     pub fn new() -> Result<Self> {
-        let (graph, model) = Graph::build(|builder| {
-            register_value::<CapacityKw>(builder, "solar-capacity-kw@1")?;
-            register_value::<AnnualYield>(builder, "solar-annual-yield@1")?;
-            register_value::<AnnualGeneration>(builder, "solar-annual-kwh@1")?;
-            register_value::<ElectricityPrice>(builder, "solar-usd-per-kwh@1")?;
-            register_value::<AnnualDollars>(builder, "solar-annual-usd@1")?;
-            register_value::<InstallationPrice>(builder, "solar-usd-per-kw@1")?;
-            register_value::<Dollars>(builder, "solar-usd@1")?;
-            register_value::<Years>(builder, "solar-years@1")?;
-            SolarModel::build(builder)
-        })?;
-        Ok(Self { graph, model })
+        Ok(Self {
+            reference: Engine::new().create(())?,
+        })
     }
 
     pub fn run(&self, assumptions: Option<Assumptions>) -> Result<Vec<u8>> {
-        // Each candidate forks from a freshly evaluated reference, so requests
-        // are independent and cache reuse is always measured against the baseline.
-        let engine = LiveHistory::new(self.graph.clone())?;
-        let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+        // A fresh engine per request keeps requests independent, so cache reuse
+        // is always measured against the reference run.
+        let engine = Engine::new();
+        let baseline = engine.run_all(&self.reference)?;
         let Some(values) = assumptions else {
-            return self.encode(&baseline.execution, &baseline.execution, true);
+            return self.encode(&baseline, &baseline, true);
         };
 
-        let production = &self.model.production;
-        let economics = &self.model.economics;
-        engine.transaction(|edit| {
-            set_if_changed(edit, production.system_size, values.system_size)?;
-            set_if_changed(edit, production.solar_yield, values.solar_yield)?;
-            set_if_changed(edit, economics.electricity_rate, values.electricity_rate)?;
-            set_if_changed(edit, economics.annual_upkeep, values.annual_upkeep)?;
-            set_if_changed(edit, economics.installation_cost, values.installation_cost)
+        let candidate = engine.edit(&self.reference, |tx| {
+            let production = &self.reference.model().production;
+            let economics = &self.reference.model().economics;
+            set_if_changed(tx, production.system_size, values.system_size)?;
+            set_if_changed(tx, production.solar_yield, values.solar_yield)?;
+            set_if_changed(tx, economics.electricity_rate, values.electricity_rate)?;
+            set_if_changed(tx, economics.annual_upkeep, values.annual_upkeep)?;
+            set_if_changed(tx, economics.installation_cost, values.installation_cost)
         })?;
-        let candidate = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
-        self.encode(&baseline.execution, &candidate.execution, false)
+        self.encode(&baseline, &engine.run_all(&candidate)?, false)
     }
 
     fn encode(
@@ -201,17 +189,16 @@ impl Lab {
         current: &Execution,
         reference: bool,
     ) -> Result<Vec<u8>> {
+        let (graph, model) = (self.reference.graph(), self.reference.model());
         let report = baseline.compare(current)?;
         let baseline = baseline.archive();
         let current = current.archive();
         let metrics = [
-            self.graph
-                .node_id(self.model.production.annual_generation)?,
-            self.graph.node_id(self.model.economics.net_savings)?,
-            self.graph.node_id(self.model.economics.simple_payback)?,
+            graph.node_id(model.production.annual_generation)?,
+            graph.node_id(model.economics.net_savings)?,
+            graph.node_id(model.economics.simple_payback)?,
         ];
-        let nodes = self
-            .graph
+        let nodes = graph
             .order()
             .iter()
             .map(|id| {
@@ -247,23 +234,8 @@ impl Lab {
     }
 }
 
-fn register_value<T>(builder: &mut GraphBuilder, schema: &str) -> Result<()>
-where
-    T: Value + Serialize + DeserializeOwned + PartialEq,
-{
-    builder.register::<T>(schema)?;
-    builder.register_comparator::<T>(|a, b| {
-        if a == b {
-            ValueComparison::Equal
-        } else {
-            ValueComparison::Different(Json::Null)
-        }
-    });
-    Ok(())
-}
-
 fn set_if_changed<T: Value + PartialEq>(
-    tx: &mut LiveTransaction,
+    tx: &mut Transaction<SolarModel>,
     param: Param<T>,
     value: T,
 ) -> Result<()> {

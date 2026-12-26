@@ -25,6 +25,32 @@ pub enum Status {
     NotRecorded,
 }
 
+/// The overall result of a comparison, ordered by severity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Verdict {
+    Unchanged,
+    Changed,
+    /// At least one value has no counterpart or no usable evidence.
+    Incomparable,
+    Failed,
+}
+
+impl From<Status> for Verdict {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Equal | Status::WithinTolerance => Self::Unchanged,
+            Status::Changed => Self::Changed,
+            Status::Added
+            | Status::Removed
+            | Status::Incompatible
+            | Status::Unavailable
+            | Status::NotRecorded => Self::Incomparable,
+            Status::Failed => Self::Failed,
+        }
+    }
+}
+
 /// Align by lineage, or explicitly compare relative stable keys within one
 /// model definition across independent lineages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +58,13 @@ pub enum Alignment {
     #[default]
     Lineage,
     StableKeys,
+}
+
+/// Scope and alignment of a comparison. Defaults to whole graphs of one lineage.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Comparison<'a> {
+    pub module: Option<&'a ModuleId>,
+    pub alignment: Alignment,
 }
 
 /// Comparison policy for a saved run. Defaults to exact comparison.
@@ -151,11 +184,22 @@ impl Report {
     /// Value equivalence under the recorded policies. Structural and settings
     /// differences remain available independently in the report.
     pub fn matches(&self) -> bool {
-        let matches = |status| matches!(status, Status::Equal | Status::WithinTolerance);
+        self.verdict() == Verdict::Unchanged
+    }
+
+    /// The most severe status among the selected targets, or among all nodes
+    /// when the comparison selected none.
+    pub fn verdict(&self) -> Verdict {
+        let worst = |statuses: &mut dyn Iterator<Item = Status>| {
+            statuses
+                .map(Verdict::from)
+                .max()
+                .unwrap_or(Verdict::Unchanged)
+        };
         if self.targets.is_empty() {
-            self.nodes.values().all(|node| matches(node.status))
+            worst(&mut self.nodes.values().map(|node| node.status))
         } else {
-            self.targets.values().copied().all(matches)
+            worst(&mut self.targets.values().copied())
         }
     }
 
@@ -167,11 +211,10 @@ impl Report {
 pub(crate) fn compare(
     a: &Snapshot,
     b: &Snapshot,
-    scope: Option<&ModuleId>,
-    alignment: Alignment,
+    options: Comparison<'_>,
     compare_values: impl Fn(&NodeId, &NodeId) -> Result<Option<ValueComparison>>,
 ) -> Result<Report> {
-    compare_inner(a, b, scope, alignment, None, compare_values)
+    compare_inner(a, b, options, None, compare_values)
 }
 
 pub(crate) struct Selected<'a> {
@@ -185,21 +228,16 @@ pub(crate) fn compare_run(
     selected: Selected<'_>,
     compare_values: impl Fn(&NodeId, &NodeId) -> Result<Option<ValueComparison>>,
 ) -> Result<Report> {
-    compare_inner(
-        a,
-        b,
-        None,
-        Alignment::Lineage,
-        Some(selected),
-        compare_values,
-    )
+    compare_inner(a, b, Comparison::default(), Some(selected), compare_values)
 }
 
 fn compare_inner(
     a: &Snapshot,
     b: &Snapshot,
-    scope: Option<&ModuleId>,
-    alignment: Alignment,
+    Comparison {
+        module: scope,
+        alignment,
+    }: Comparison<'_>,
     selected: Option<Selected<'_>>,
     compare_values: impl Fn(&NodeId, &NodeId) -> Result<Option<ValueComparison>>,
 ) -> Result<Report> {

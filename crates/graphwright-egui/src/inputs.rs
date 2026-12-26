@@ -1,4 +1,4 @@
-use crate::{Frame, ModelUi, presentation::Feedback};
+use crate::{ModelUi, presentation::Feedback};
 use egui::{Id, Ui};
 use graphwright_session::{
     Status,
@@ -35,7 +35,7 @@ pub trait Inputs: sealed::Inputs {
     #[doc(hidden)]
     fn read<'view, M: ModelDefinition>(
         self,
-        frame: &mut Frame<'view, M>,
+        gw: &ModelUi<'view, M>,
     ) -> Result<Self::Values<'view>, Placeholder>;
 }
 
@@ -49,9 +49,9 @@ impl<T: Value> Inputs for Node<T> {
 
     fn read<'view, M: ModelDefinition>(
         self,
-        frame: &mut Frame<'view, M>,
+        gw: &ModelUi<'view, M>,
     ) -> Result<&'view T, Placeholder> {
-        let result = frame
+        let result = gw
             .request_result(self)
             .map_err(|error| Placeholder::Failed(error.to_string()))?;
         match result.status {
@@ -70,10 +70,9 @@ impl<T: Value> Inputs for Param<T> {
 
     fn read<'view, M: ModelDefinition>(
         self,
-        frame: &mut Frame<'view, M>,
+        gw: &ModelUi<'view, M>,
     ) -> Result<&'view T, Placeholder> {
-        frame
-            .view
+        gw.view
             .get(self)
             .map_err(|error| Placeholder::Failed(error.to_string()))
     }
@@ -85,9 +84,9 @@ macro_rules! tuples {
         impl<$($type: Inputs),+> Inputs for ($($type,)+) {
             type Values<'view> = ($($type::Values<'view>,)+);
 
-            fn read<'view, M: ModelDefinition>(self, frame: &mut Frame<'view, M>) -> Result<Self::Values<'view>, Placeholder> {
+            fn read<'view, M: ModelDefinition>(self, gw: &ModelUi<'view, M>) -> Result<Self::Values<'view>, Placeholder> {
                 let ($($value,)+) = self;
-                $(let $value = $value.read(frame);)+
+                $(let $value = $value.read(gw);)+
                 // Read every input even when an earlier one is unavailable.
                 $(if let Err(Placeholder::Failed(message)) = &$value {
                     return Err(Placeholder::Failed(message.clone()));
@@ -100,59 +99,23 @@ macro_rules! tuples {
 
 tuples!((A:a), (A:a, B:b), (A:a, B:b, C:c), (A:a, B:b, C:c, D:d));
 
-impl<'ui, 'frame, 'view, M: ModelDefinition> ModelUi<'ui, 'frame, 'view, M> {
+impl<'view, M: ModelDefinition> ModelUi<'view, M> {
     /// Request computed inputs and render when every input is current in this view.
     /// Show a placeholder while an input is pending or has failed.
     pub fn show_when_ready<I: Inputs>(
-        &mut self,
+        &self,
+        ui: &mut Ui,
         inputs: I,
         render: impl FnOnce(&mut Ui, I::Values<'view>),
     ) {
-        self.show_when_ready_with(
-            inputs,
-            self.ui.spacing().interact_size.y,
-            |ui, state| state.show(ui),
-            render,
-        );
+        let height = ui.spacing().interact_size.y;
+        self.show_when_ready_with(ui, inputs, height, |ui, state| state.show(ui), render);
     }
 
     /// Request computed inputs and render when every input is current in this view.
     /// Set a minimum height and provide a placeholder for pending or failed inputs.
     pub fn show_when_ready_with<I: Inputs>(
-        &mut self,
-        inputs: I,
-        height: f32,
-        placeholder: impl FnOnce(&mut Ui, Placeholder),
-        render: impl FnOnce(&mut Ui, I::Values<'view>),
-    ) {
-        self.frame
-            .show_inputs(self.ui, inputs, height, placeholder, render);
-    }
-
-    /// Configure how a computed result will be displayed. Showing the widget requests it.
-    pub fn result_widget<T: Value>(
-        &mut self,
-        node: Node<T>,
-    ) -> ResultWidget<'_, 'ui, 'frame, 'view, M, T> {
-        let label = self.label(node);
-        ResultWidget {
-            gw: self,
-            node,
-            label,
-            placement: Id::NULL,
-            historical: false,
-        }
-    }
-
-    /// Request a computed result and display its current state from this view.
-    pub fn show_result<T: Value + Display>(&mut self, node: Node<T>) {
-        self.result_widget(node).show();
-    }
-}
-
-impl<'view, M: ModelDefinition> Frame<'view, M> {
-    pub(super) fn show_inputs<I: Inputs>(
-        &mut self,
+        &self,
         ui: &mut Ui,
         inputs: I,
         height: f32,
@@ -168,20 +131,36 @@ impl<'view, M: ModelDefinition> Frame<'view, M> {
             }
         });
     }
+
+    /// Configure how a computed result will be displayed. Showing the widget requests it.
+    pub fn result_widget<T: Value>(&self, node: Node<T>) -> ResultWidget<'_, 'view, M, T> {
+        ResultWidget {
+            gw: self,
+            node,
+            label: self.label(node),
+            placement: Id::NULL,
+            historical: false,
+        }
+    }
+
+    /// Request a computed result and display its current state from this view.
+    pub fn show_result<T: Value + Display>(&self, ui: &mut Ui, node: Node<T>) {
+        self.result_widget(node).show(ui);
+    }
 }
 
 /// Display options for a computed result. Use [`show`](Self::show) or
 /// [`show_formatted`](Self::show_formatted) to request and display the result.
 #[must_use = "call show or show_formatted to render the result widget"]
-pub struct ResultWidget<'a, 'ui, 'frame, 'view, M: ModelDefinition, T> {
-    gw: &'a mut ModelUi<'ui, 'frame, 'view, M>,
+pub struct ResultWidget<'a, 'view, M: ModelDefinition, T> {
+    gw: &'a ModelUi<'view, M>,
     node: Node<T>,
     label: &'a str,
     placement: Id,
     historical: bool,
 }
 
-impl<'a, M: ModelDefinition, T: Value> ResultWidget<'a, '_, '_, '_, M, T> {
+impl<'a, M: ModelDefinition, T: Value> ResultWidget<'a, '_, M, T> {
     pub fn label(mut self, label: &'a str) -> Self {
         self.label = label;
         self
@@ -199,9 +178,9 @@ impl<'a, M: ModelDefinition, T: Value> ResultWidget<'a, '_, '_, '_, M, T> {
     }
 
     /// Request the result and render its value using the formatter when available.
-    pub fn show_formatted(self, display: impl Fn(&T) -> String) {
-        self.gw.frame.value_with(
-            self.gw.ui,
+    pub fn show_formatted(self, ui: &mut Ui, display: impl Fn(&T) -> String) {
+        self.gw.value_with(
+            ui,
             self.placement,
             self.label,
             self.node,
@@ -210,10 +189,10 @@ impl<'a, M: ModelDefinition, T: Value> ResultWidget<'a, '_, '_, '_, M, T> {
         );
     }
 
-    pub fn show(self)
+    pub fn show(self, ui: &mut Ui)
     where
         T: Display,
     {
-        self.show_formatted(ToString::to_string);
+        self.show_formatted(ui, ToString::to_string);
     }
 }

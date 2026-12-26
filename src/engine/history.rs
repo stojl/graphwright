@@ -1,6 +1,6 @@
 use super::{
-    Engine, Execution, ExecutionSettings, MigrationRegistry, ModelDefinition, Retention,
-    RunRequest, Scenario, ScenarioArtifact, Snapshot, Targets, UpgradeReport,
+    Engine, Execution, ExecutionSettings, MigrationRegistry, ModelDefinition, Retention, Scenario,
+    ScenarioArtifact, Snapshot, Targets, UpgradeReport, execution::RunRequest,
 };
 use crate::{NodeId, Result, graph::NodeDescription, query};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

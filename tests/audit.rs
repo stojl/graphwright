@@ -1,21 +1,19 @@
 use graphwright::{
-    Engine, Graph, LiveHistory, ParamState, Result,
-    audit::Status,
-    engine::{ExecutionSettings, Outcome, RunRequest, Snapshot},
-    graph::ParamOptions,
+    Engine, GraphBuilder, ModelDefinition, Result,
+    audit::{Comparison, Status},
+    engine::{ExecutionSettings, Outcome, Retention, Snapshot},
     module,
-    persistence::{read_json, write_json},
+    persistence::write_json,
     value::ValueComparison,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, graphwright::Value)]
+#[graph(schema = "solver-error@1")]
 struct SolverError {
     iterations: u32,
 }
-
-impl graphwright::Value for SolverError {}
 
 impl std::fmt::Display for SolverError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -51,18 +49,16 @@ fn fallible_nodes_preserve_diagnostics_and_block_only_their_consumers() -> Resul
     assert_eq!(solve(&5), Err(SolverError { iterations: 5 }));
     assert_eq!(solve(&10), Ok(10));
 
-    let (graph, model) = Graph::build(|g| {
-        g.register::<SolverError>("solver-error@1")?;
-        Solver::build(g)
-    })?;
-    let engine = LiveHistory::new(graph.clone())?;
-    let baseline = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    assert_eq!(*baseline.execution.get(model.total)?, 12);
+    let engine = Engine::new();
+    let base = engine.create::<Solver>(())?;
+    let (graph, model) = (base.graph(), base.model());
+    let baseline = engine.run_all(&base)?;
+    assert_eq!(*baseline.get(model.total)?, 12);
 
-    engine.transaction(|tx| tx.set(model.iterations, 5))?;
-    let failed = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
+    let edited = engine.edit(&base, |tx| tx.set(model.iterations, 5))?;
+    let failed = engine.run_all(&edited)?;
     let id = graph.node_id(model.solution)?;
-    let record = &failed.snapshot.records[id];
+    let record = &failed.archive().records[id];
     assert_eq!(record.outcome, Outcome::Failed);
     assert_eq!(
         record.error.as_deref(),
@@ -73,30 +69,27 @@ fn fallible_nodes_preserve_diagnostics_and_block_only_their_consumers() -> Resul
         Some(serde_json::json!({ "iterations": 5 }))
     );
     assert_eq!(
-        failed.execution.error::<SolverError, _>(model.solution)?,
+        failed.error::<SolverError, _>(model.solution)?,
         &SolverError { iterations: 5 }
     );
-    assert!(failed.snapshot.has_failures());
+    assert!(failed.evidence().has_failures());
     assert_eq!(
-        failed.snapshot.records[graph.node_id(model.total)?].blocked_by,
+        failed.evidence().records[graph.node_id(model.total)?].blocked_by,
         std::slice::from_ref(id)
     );
     let total = graph.node_id(model.total)?;
     assert_eq!(
-        failed.snapshot.blocked_paths(total)?[id],
+        failed.evidence().blocked_paths(total)?[id],
         [total.clone(), id.clone()]
     );
-    assert!(failed.execution.get(model.total).is_err());
-    assert_eq!(*failed.execution.get(model.independent)?, 5);
-    assert_eq!(
-        baseline.execution.compare(&failed.execution)?.nodes[id].status,
-        Status::Failed
-    );
+    assert!(failed.get(model.total).is_err());
+    assert_eq!(*failed.get(model.independent)?, 5);
+    assert_eq!(baseline.compare(&failed)?.nodes[id].status, Status::Failed);
 
-    engine.transaction(|tx| tx.set(model.iterations, 20))?;
-    let recovered = engine.run(RunRequest::All, ExecutionSettings::default(), false)?;
-    assert_eq!(*recovered.execution.get(model.total)?, 20);
-    assert!(!recovered.snapshot.has_failures());
+    let edited = engine.edit(&edited, |tx| tx.set(model.iterations, 20))?;
+    let recovered = engine.run_all(&edited)?;
+    assert_eq!(*recovered.get(model.total)?, 20);
+    assert!(!recovered.evidence().has_failures());
     Ok(())
 }
 
@@ -131,9 +124,13 @@ fn not_a_number() -> f64 {
     f64::NAN
 }
 
-#[test]
-fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
-    let (graph, model) = Graph::build(|g| {
+/// Reading with an application comparator for measurements.
+struct ComparedReading(Reading);
+
+impl ModelDefinition for ComparedReading {
+    type Config = ();
+
+    fn build(g: &mut GraphBuilder, (): ()) -> Result<Self> {
         g.register_codec::<Measurement>(
             "measurement@1",
             |measurement| Ok(serde_json::to_value(measurement)?),
@@ -150,12 +147,29 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
                 ValueComparison::WithinTolerance(detail)
             }
         });
-        Reading::build(g)
-    })?;
-    let mut scenario = ParamState::with_defaults(&graph)?;
-    let baseline = run_all(&graph, &scenario)?;
-    scenario.set(model.amount, 10.05)?;
-    let candidate = run_all(&graph, &scenario)?;
+        Ok(Self(Reading::build(g)?))
+    }
+}
+
+struct SerdeReading(Reading);
+
+impl ModelDefinition for SerdeReading {
+    type Config = ();
+
+    fn build(g: &mut GraphBuilder, (): ()) -> Result<Self> {
+        g.register::<Measurement>("measurement@1")?;
+        Ok(Self(Reading::build(g)?))
+    }
+}
+
+#[test]
+fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
+    let engine = Engine::new();
+    let base = engine.create::<ComparedReading>(())?;
+    let (graph, model) = (base.graph(), &base.model().0);
+    let baseline = engine.run_all(&base)?;
+    let edited = engine.edit(&base, |tx| tx.set(model.amount, 10.05))?;
+    let candidate = engine.run_all(&edited)?;
     let id = graph.node_id(model.measurement)?;
     let report = baseline.compare(&candidate)?;
     assert_eq!(report.nodes[id].status, Status::WithinTolerance);
@@ -171,33 +185,35 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
     );
     assert_eq!(
         saved
-            .compare_using(candidate.archive(), &graph, None)?
+            .compare_using(candidate.archive(), graph, Comparison::default())?
             .nodes[id]
             .status,
         Status::WithinTolerance
     );
     assert_eq!(
         saved.compare(candidate.archive())?.nodes[id].status,
-        Status::Unavailable
+        Status::Changed
     );
     let mut historical = saved.clone();
     historical.format_version = 1;
     historical.check_format()?;
     assert!(historical.compare(candidate.archive()).is_err());
 
-    let (serde_only, serde_only_model) = Graph::build(|g| {
-        g.register::<Measurement>("measurement@1")?;
-        Reading::build(g)
-    })?;
-    let run = run_all(&serde_only, &ParamState::with_defaults(&serde_only)?)?;
-    assert_eq!(run.get(serde_only_model.measurement)?.amount, 10.0);
-    assert_eq!(run.compare(&run)?.nodes[id].status, Status::Unavailable);
+    // Without a comparator, equal encodings are equal values.
+    let serde_only = engine.create::<SerdeReading>(())?;
+    let run = engine.run_all(&serde_only)?;
+    assert_eq!(run.get(serde_only.model().0.measurement)?.amount, 10.0);
+    assert_eq!(run.compare(&run)?.nodes[id].status, Status::Equal);
     assert_eq!(
         saved
-            .compare_using(candidate.archive(), &serde_only, None)?
+            .compare_using(
+                candidate.archive(),
+                serde_only.graph(),
+                Comparison::default()
+            )?
             .nodes[id]
             .status,
-        Status::Unavailable
+        Status::Changed
     );
 
     assert_eq!(
@@ -205,25 +221,32 @@ fn domain_comparison_is_independent_of_value_encoding() -> Result<()> {
         Status::Equal
     );
 
-    let engine = LiveHistory::with_scenario(graph.clone(), scenario)?;
-    let request = RunRequest::node(&graph, model.measurement)?;
-    let first = engine.run(request.clone(), ExecutionSettings::default(), false)?;
+    let engine = Engine::new();
+    let run = |settings: &ExecutionSettings| {
+        engine.evaluate_with(
+            &edited,
+            model.measurement,
+            settings.clone(),
+            Retention::Targets,
+        )
+    };
     let context = ExecutionSettings {
         context: [("seed".into(), serde_json::json!(42))].into(),
     };
-    let second = engine.run(request.clone(), context.clone(), false)?;
-    assert_eq!(first.snapshot.records[id].outcome, Outcome::Evaluated);
-    assert_eq!(second.snapshot.records[id].outcome, Outcome::Evaluated);
-    let third = engine.run(request, context, false)?;
-    assert_eq!(third.snapshot.records[id].outcome, Outcome::Reused);
+    let first = run(&ExecutionSettings::default())?;
+    let second = run(&context)?;
+    assert_eq!(first.record(model.measurement)?.outcome, Outcome::Evaluated);
     assert_eq!(
-        third.snapshot.records[id].provenance,
-        second.snapshot.records[id].provenance
+        second.record(model.measurement)?.outcome,
+        Outcome::Evaluated
     );
+    let third = run(&context)?;
+    assert_eq!(third.record(model.measurement)?.outcome, Outcome::Reused);
     assert_eq!(
-        third.snapshot.records[graph.node_id(model.null)?].outcome,
-        Outcome::Skipped
+        third.record(model.measurement)?.provenance,
+        second.record(model.measurement)?.provenance
     );
+    assert_eq!(third.record(model.null)?.outcome, Outcome::Skipped);
     Ok(())
 }
 
@@ -262,20 +285,16 @@ module! {
 
 #[test]
 fn nested_hierarchy_is_used_for_inspection_impact_and_cli() -> Result<()> {
-    let (graph, model) = Graph::build(|g| {
-        Pension::build(
-            g,
-            vec![
-                (
-                    "north".into(),
-                    vec![("active".into(), 5), ("retired".into(), 8)],
-                ),
-                ("south".into(), vec![("active".into(), 10)]),
-            ],
-        )
-    })?;
-    let scenario = ParamState::with_defaults(&graph)?;
-    let run = run_all(&graph, &scenario)?;
+    let engine = Engine::new();
+    let scenario = engine.create::<Pension>(vec![
+        (
+            "north".into(),
+            vec![("active".into(), 5), ("retired".into(), 8)],
+        ),
+        ("south".into(), vec![("active".into(), 10)]),
+    ])?;
+    let (graph, model) = (scenario.graph(), scenario.model());
+    let run = engine.run_all(&scenario)?;
     let north = model.companies.get("north")?;
     assert_eq!(
         north.groups.iter().map(|(key, _)| key).collect::<Vec<_>>(),
@@ -298,11 +317,11 @@ fn nested_hierarchy_is_used_for_inspection_impact_and_cli() -> Result<()> {
     std::fs::create_dir(&directory.0)?;
     let saved = directory.0.join("baseline.json");
     write_json(run.archive(), std::fs::File::create(&saved)?)?;
-    let mut edited = scenario;
-    edited.set(north.groups.get("active")?.param, 30)?;
+    let active = north.groups.get("active")?.param;
+    let edited = engine.edit(&scenario, |tx| tx.set(active, 30))?;
     let candidate = directory.0.join("candidate.json");
     write_json(
-        run_all(&graph, &edited)?.archive(),
+        engine.run_all(&edited)?.archive(),
         std::fs::File::create(&candidate)?,
     )?;
     let saved = saved.to_str().unwrap();
@@ -320,13 +339,13 @@ fn nested_hierarchy_is_used_for_inspection_impact_and_cli() -> Result<()> {
         Ok(output.stdout)
     };
     let stdout = cli(&["inspect", saved, "output.total"])?;
-    let inspected: serde_json::Value = read_json(stdout.as_slice())?;
+    let inspected: serde_json::Value = serde_json::from_slice(&stdout)?;
     assert_eq!(inspected["execution"]["value"], 23);
     let stdout = cli(&["impact", saved, "companies.north.groups.active.param"])?;
-    let impacted: Vec<String> = read_json(stdout.as_slice())?;
+    let impacted: Vec<String> = serde_json::from_slice(&stdout)?;
     assert!(impacted.contains(&"output.total".into()));
     let stdout = cli(&["diff", saved, candidate, "--module", "companies.north"])?;
-    let report: graphwright::audit::Report = read_json(stdout.as_slice())?;
+    let report: graphwright::audit::Report = serde_json::from_slice(&stdout)?;
     assert_eq!(report.first_divergences(), &[param.clone()].into());
     let stdout = cli(&[
         "graph",
@@ -342,23 +361,25 @@ fn nested_hierarchy_is_used_for_inspection_impact_and_cli() -> Result<()> {
     Ok(())
 }
 
+module! {
+    WideInteger() {
+        pub param amount: u128 = 0;
+    }
+}
+
 #[test]
 fn wide_integer_params_round_trip_without_float_rounding() -> Result<()> {
-    let (graph, param) = Graph::build(|g| {
-        let root = g.root("check", "Check", "check@1")?;
-        g.param(
-            &root,
-            "amount",
-            "amount",
-            Some(0_u128),
-            ParamOptions::default(),
-        )
+    let engine = Engine::new();
+    let scenario = engine.create::<WideInteger>(())?;
+    let edited = engine.edit(&scenario, |tx| {
+        tx.set(tx.model().amount, 9_007_199_254_740_993)
     })?;
-    let mut scenario = ParamState::with_defaults(&graph)?;
-    scenario.set(param, 9_007_199_254_740_993)?;
-    let saved: ParamState = serde_json::from_slice(&serde_json::to_vec(&scenario)?)?;
-    let restored = saved.restore(&graph)?;
-    assert_eq!(*restored.get(param)?, 9_007_199_254_740_993);
+    let saved = serde_json::from_slice(&serde_json::to_vec(&engine.save(&edited)?)?)?;
+    let restored = engine.restore::<WideInteger>(&saved)?;
+    assert_eq!(
+        *restored.get(restored.model().amount)?,
+        9_007_199_254_740_993
+    );
     Ok(())
 }
 
@@ -388,41 +409,29 @@ module! {
 
 #[test]
 fn saved_scenarios_and_private_intermediates_align_across_model_releases() -> Result<()> {
-    let (old, original) = Graph::build(|builder| {
-        builder.build_version("projection@1");
-        OldProjection::build(builder)
-    })?;
-    let (new, updated) = Graph::build(|builder| {
-        builder.build_version("projection@2");
-        NewProjection::build(builder)
-    })?;
-    let mut baseline_scenario = ParamState::with_defaults(&old)?;
-    baseline_scenario.set(original.amount, 10)?;
-    let saved: graphwright::ParamState =
-        serde_json::from_slice(&serde_json::to_vec(&baseline_scenario)?)?;
-    let migrated = saved.migrate_saved(&new)?;
-
+    let engine = Engine::new();
+    let old = engine.create::<OldProjection>(())?;
+    let old = engine.edit(&old, |tx| tx.set(tx.model().amount, 10))?;
+    let saved = serde_json::from_slice(&serde_json::to_vec(&engine.save(&old)?)?)?;
+    let new = engine.restore::<NewProjection>(&saved)?;
+    let (original, updated) = (old.model(), new.model());
     assert_ne!(
-        migrated.param_revision(updated.amount)?,
-        baseline_scenario.param_revision(original.amount)?
+        new.param_version(updated.amount)?,
+        old.param_version(original.amount)?
     );
-    let baseline = run_all(&old, &baseline_scenario)?;
-    let candidate = run_all(&new, &migrated)?;
+    let baseline = engine.run_all(&old)?;
+    let candidate = engine.run_all(&new)?;
     assert_eq!(*baseline.get(original.total)?, 20);
     assert_eq!(*candidate.get(updated.total)?, 30);
     let saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(baseline.archive())?)?;
     let differences = saved.compare(candidate.archive())?;
-    let intermediate = new.description().find("adjusted").unwrap();
+    let intermediate = new.graph().description().find("adjusted").unwrap();
     assert_eq!(
         differences.first_divergences(),
         &[intermediate.clone()].into()
     );
     assert_eq!(differences.nodes[intermediate].status, Status::Changed);
     assert!(differences.nodes[intermediate].metadata_changed);
-    assert!(!new.description().nodes[intermediate].public);
+    assert!(!new.graph().description().nodes[intermediate].public);
     Ok(())
-}
-
-fn run_all(graph: &Graph, params: &ParamState) -> Result<graphwright::Execution> {
-    Engine::new().evaluate_params(graph, params, RunRequest::All, ExecutionSettings::default())
 }

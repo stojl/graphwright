@@ -5,7 +5,7 @@ use graphwright::audit::Status;
 use graphwright::engine::{ExecutionSettings, MigrationRegistry, Outcome};
 use graphwright::graph::{Module, NodeOptions, ParamOptions};
 use graphwright::{
-    Engine, Error, Graph, GraphBuilder, LiveHistory, ModelDefinition, Node, Param, Result, module,
+    Engine, Error, Graph, GraphBuilder, ModelDefinition, Node, Param, Result, module,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -339,22 +339,31 @@ fn evidence_only_comparison_identifies_a_changed_param_version() -> Result<()> {
     let unrelated = engine.create::<VersionedParam>(1)?;
     let unrelated = engine.run_all(&unrelated)?.archive().evidence_only();
     assert!(before.compare(&unrelated).is_err());
-    let aligned =
-        before.compare_with(&unrelated, None, graphwright::audit::Alignment::StableKeys)?;
+    let aligned = before.compare_with(
+        &unrelated,
+        graphwright::audit::Comparison {
+            alignment: graphwright::audit::Alignment::StableKeys,
+            ..Default::default()
+        },
+    )?;
     assert_eq!(aligned.nodes[id].param_occurrence_changed, None);
     Ok(())
 }
 
+module! {
+    NoDefault() {
+        pub param source: i64;
+    }
+}
+
 #[test]
-fn live_reset_without_default_rejects_the_transaction() -> Result<()> {
-    let (graph, param) = Graph::build(|builder| {
-        let root = builder.root("root", "Root", "root")?;
-        builder.param::<i64>(&root, "source", "source", None, ParamOptions::default())
-    })?;
-    let live = LiveHistory::new(graph)?;
-    live.transaction(|tx| tx.set(param, 42))?;
-    assert!(live.transaction(|tx| tx.reset(param)).is_err());
-    assert_eq!(*live.view().scenario.get(param)?, 42);
+fn reset_without_default_rejects_the_transaction() -> Result<()> {
+    let engine = Engine::new();
+    let base = engine.create::<NoDefault>(())?;
+    let source = base.model().source;
+    let edited = engine.edit(&base, |tx| tx.set(source, 42))?;
+    assert!(engine.edit(&edited, |tx| tx.reset(source)).is_err());
+    assert_eq!(*edited.get(source)?, 42);
     Ok(())
 }
 
@@ -479,39 +488,6 @@ fn a_second_definition_is_rejected_with_the_node_path() {
     assert!(
         matches!(error, Err(Error::Build(message)) if message.contains("multiple definitions for child.net"))
     );
-}
-
-#[test]
-fn two_typed_session_writers_cannot_publish_from_the_same_base() -> Result<()> {
-    use graphwright::Session;
-    use std::{sync::Barrier, thread};
-
-    let engine = Engine::new();
-    let base = engine.create::<VersionedParam>(1)?;
-    let source = base.model().value;
-    let session = Session::new(base.clone());
-    let first = engine.edit(&base, |tx| tx.set(source, 40))?;
-    let second = engine.edit(&base, |tx| tx.set(source, 50))?;
-    let start = Barrier::new(2);
-    let wins = thread::scope(|scope| {
-        let publish = |candidate| {
-            start.wait();
-            session.commit(base.id(), candidate)
-        };
-        let left = scope.spawn(move || publish(first));
-        let right = scope.spawn(move || publish(second));
-        [left.join().unwrap(), right.join().unwrap()]
-    });
-    assert_eq!(wins.iter().filter(|result| result.is_ok()).count(), 1);
-    assert_eq!(
-        wins.iter()
-            .filter(|result| matches!(result, Err(Error::Conflict(_))))
-            .count(),
-        1
-    );
-    assert_eq!(*base.get(source)?, 12);
-    assert!([40, 50].contains(session.snapshot()?.get(source)?));
-    Ok(())
 }
 
 struct AccountView {

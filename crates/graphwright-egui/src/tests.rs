@@ -1,7 +1,10 @@
 use super::*;
 use crate::binding::Draft;
+use egui::Ui;
 use session::Status;
-use session::core::{Engine, ExecutionContext, GraphBuilder, ModuleId, Param, graph::NodeOptions};
+use session::core::{
+    Engine, ExecutionContext, GraphBuilder, ModuleId, Node, Param, Value, graph::NodeOptions,
+};
 use std::{
     sync::{
         Arc,
@@ -12,11 +15,6 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const TEST_FILES: host::FileActions<TestModel> = host::FileActions {
-    new: None,
-    open: None,
-};
-
 type Reply = Sender<std::result::Result<Vec<String>, &'static str>>;
 struct Reader(Sender<Reply>);
 
@@ -32,15 +30,14 @@ struct TestModel {
     groups: Vec<(ModuleId, Param<u32>)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, Value)]
+#[graph(schema = "test-mode@1")]
 enum Mode {
     #[serde(rename = "draft")]
     Draft,
     #[serde(rename = "approved")]
     Approved,
 }
-
-impl Value for Mode {}
 
 impl std::fmt::Display for Mode {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -56,8 +53,6 @@ impl ModelDefinition for TestModel {
 
     fn build(builder: &mut GraphBuilder, config: Self::Config) -> Result<Self> {
         let root = builder.root("sample", "sample", "egui-layout-test")?;
-        builder.register::<Mode>("test-mode@1")?;
-        builder.register::<Option<String>>("test-choice@1")?;
         let budget = builder.param(&root, "budget", "budget", Some(1200), Default::default())?;
         let input = builder.param(&root, "input", "input", Some(3), Default::default())?;
         let selected = builder.param(
@@ -131,22 +126,20 @@ fn choices_and_static_enum_restore_through_one_transaction_and_reject_stale_resu
         let mut enabled = false;
         time += 0.1;
         let output = ctx.run_ui(input(650.0, time, vec![]), |ui| {
-            let mut frame = bindings.frame(&view);
-            let mut gw = ModelUi::new(ui, &mut frame, None, &TEST_FILES);
+            let gw = bindings.frame(&view);
             let id = |row: &String| row.split_once('|').unwrap().0.to_owned();
             let label = |row: &String| row.split_once('|').unwrap().1.to_owned();
-            gw.param_editor(model.mode)
-                .select(&[Mode::Draft, Mode::Approved]);
+            gw.select(ui, model.mode, &[Mode::Draft, Mode::Approved]);
             for placement in [0, 1] {
                 enabled = gw
-                    .param_editor(model.optional)
+                    .editor(model.optional)
                     .placement(placement)
-                    .select_optional_from(model.choices, id, label)
+                    .select_optional_from(ui, model.choices, id, label)
                     .unwrap()
                     .enabled();
             }
-            gw.show_result(model.count);
-            frame.finish(&session).unwrap();
+            gw.show_result(ui, model.count);
+            gw.finish(&session).unwrap();
         });
         let labels: Vec<_> = output
             .shapes
@@ -416,21 +409,28 @@ fn layout(ctx: &egui::Context, bindings: &mut Bindings, view: &View<TestModel>) 
         ..Default::default()
     };
     let _ = ctx.run_ui(input, |ui| {
-        let mut frame = bindings.frame(view);
-        frame.text_at(ui, "main", "Headcount", model.input);
+        let gw = bindings.frame(view);
+        let headcount = |placement| {
+            gw.editor(model.input)
+                .placement(placement)
+                .label("Headcount")
+        };
+        headcount("main").text(ui);
         positions[0] = ui.cursor().min;
         ui.scope(|ui| {
             ui.set_width(254.0);
-            frame.text_at(ui, "sidebar", "Headcount", model.input);
+            headcount("sidebar").text(ui);
             positions[1] = ui.cursor().min;
         });
-        ModelUi::new(ui, &mut frame, None, &TEST_FILES)
-            .param_editor(model.selected)
+        gw.editor(model.selected)
             .placement("department")
             .label("Department")
-            .select_from(model.choices, Clone::clone, ToString::to_string);
+            .select_from(ui, model.choices, Clone::clone, ToString::to_string);
         positions[2] = ui.cursor().min;
-        frame.value_at(ui, (), "Group allocation", model.count, ToString::to_string);
+        gw.result_widget(model.count)
+            .label("Group allocation")
+            .with_last_known()
+            .show(ui);
         positions[3] = ui.cursor().min;
     });
     positions
@@ -571,45 +571,43 @@ fn nested_layouts_capture_edits_and_demand_across_passes() -> Result<()> {
     let mut renders = 0;
     let mut render = |ui: &mut Ui| {
         renders += 1;
-        host.show(ui, |gw| {
+        host.show(ui, |ui, gw| {
             let captured = gw.view();
-            let frame = std::ptr::from_ref(&*gw.frame);
             assert_eq!(captured.token(), start.token());
-            gw.panel(egui::Panel::left("test sidebar"), |gw| {
-                gw.ui.label("Sidebar");
+            egui::Panel::left("test sidebar").show_inside(ui, |ui| {
+                ui.label("Sidebar");
             });
-            gw.central_panel(egui::CentralPanel::default(), |gw| {
-                gw.scroll_area(egui::ScrollArea::vertical(), |gw| {
-                    gw.frame(egui::Frame::NONE, |gw| {
-                        gw.vertical(|gw| {
-                            let row = gw.horizontal_wrapped(|gw| {
-                                assert!(std::ptr::eq(gw.view(), captured));
-                                assert!(std::ptr::eq(&*gw.frame, frame));
-                                let model = gw.model();
-                                let response = gw.ui.button("Apply and add group");
-                                if response.clicked() {
-                                    assert!(gw.frame.demand.is_empty());
-                                    gw.show_result(model.count);
-                                    assert!(!gw.frame.demand.is_empty());
-                                    gw.param_editor(model.budget).edit(|_, editor| {
-                                        editor.set_draft(1450_u32);
-                                        editor.stage_write(1450);
-                                    });
-                                    let calls = calls.clone();
-                                    gw.edit_config(move |groups| {
-                                        calls.fetch_add(1, Ordering::SeqCst);
-                                        groups.push("second".into());
-                                        Ok(())
-                                    });
-                                    gw.ui.ctx().request_discard("discard the input pass");
-                                    assert_eq!(host.session().view().token(), start.token());
-                                }
-                                response
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let row = ui.horizontal_wrapped(|ui| {
+                        let model = gw.model();
+                        let response = ui.button("Apply and add group");
+                        if response.clicked() {
+                            assert!(gw.state.borrow().demand.is_empty());
+                            gw.show_result(ui, model.count);
+                            assert!(!gw.state.borrow().demand.is_empty());
+                            gw.editor(model.budget).show(ui, |ui, editor| {
+                                editor.set_draft(1450_u32);
+                                // A custom editor can use other controls while it renders.
+                                gw.show_result(ui, model.count);
+                                gw.editor(model.input).show(ui, |_, other| {
+                                    assert_eq!(other.committed(), &3);
+                                });
+                                editor.stage_write(1450);
                             });
-                            assert!(row.response.rect.contains(row.inner.rect.center()));
-                            button.set(row.inner.rect.center());
-                        });
+                            let calls = calls.clone();
+                            gw.commands().edit_config(move |groups| {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                groups.push("second".into());
+                                Ok(())
+                            });
+                            ui.ctx().request_discard("discard the input pass");
+                            assert_eq!(host.session().view().token(), start.token());
+                        }
+                        response
                     });
+                    assert!(row.response.rect.contains(row.inner.rect.center()));
+                    button.set(row.inner.rect.center());
                 });
             });
         });
@@ -639,19 +637,12 @@ fn nested_layouts_capture_edits_and_demand_across_passes() -> Result<()> {
     assert!(reads.try_recv().is_err());
 
     let _ = ctx.run_ui(input(500.0, 0.03, vec![]), |ui| {
-        host.show(ui, |gw| {
-            let captured = gw.view();
-            let result = gw.with_ui(
-                |ui, render| ui.group(|ui| (render(ui), render(ui))),
-                |gw| {
-                    assert!(std::ptr::eq(gw.view(), captured));
-                    assert_eq!(captured.token(), committed.token());
-                    gw.show_result(captured.model().count);
-                    1450
-                },
-            );
-            assert_eq!(result.inner, (Some(1450), None));
+        let result = host.show(ui, |ui, gw| {
+            assert_eq!(gw.view().token(), committed.token());
+            gw.show_result(ui, gw.model().count);
+            1450
         });
+        assert_eq!(result, 1450);
     });
     reads
         .recv_timeout(TIMEOUT)
@@ -673,23 +664,25 @@ fn conflicting_native_drafts_survive_and_rejected_frame_still_requests_results()
     let host = Host::new(&ctx, engine, initial)?;
     let start = host.session().view();
     let _ = ctx.run_ui(input(500.0, 0.0, vec![]), |ui| {
-        host.render(ui, |ui, view, pass, _| {
+        host.show(ui, |ui, gw| {
+            let view = gw.view();
             for (placement, edited) in [("left", 1400_u32), ("right", 1800_u32)] {
-                let mut editor = pass.bind_at(ui, placement, view.model().budget).unwrap();
+                let mut editor = gw.bind_at(ui, placement, view.model().budget).unwrap();
                 assert_eq!(editor.committed(), &1200);
                 editor.set_draft(edited);
                 editor.stage_write(edited);
             }
-            pass.request_result(view.model().choices).unwrap();
+            gw.request_result(view.model().choices).unwrap();
         });
     });
     let read = reads.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(host.session().view().token(), start.token());
     read.send(Ok(vec!["operations".into()])).unwrap();
     let _ = ctx.run_ui(input(500.0, 0.01, vec![]), |ui| {
-        host.render(ui, |ui, view, pass, notice| {
-            assert!(notice.is_some_and(|notice| notice.error));
-            let mut first = pass.bind_at(ui, "left", view.model().budget).unwrap();
+        host.show(ui, |ui, gw| {
+            let view = gw.view();
+            assert!(gw.notice().is_some_and(|notice| notice.error));
+            let mut first = gw.bind_at(ui, "left", view.model().budget).unwrap();
             assert_eq!(first.draft::<u32>(), Some(&1400));
             assert!(
                 first
@@ -700,8 +693,9 @@ fn conflicting_native_drafts_survive_and_rejected_frame_still_requests_results()
         });
     });
     let _ = ctx.run_ui(input(500.0, 0.02, vec![]), |ui| {
-        host.render(ui, |ui, view, pass, _| {
-            let mut second = pass.bind_at(ui, "right", view.model().budget).unwrap();
+        host.show(ui, |ui, gw| {
+            let view = gw.view();
+            let mut second = gw.bind_at(ui, "right", view.model().budget).unwrap();
             assert_eq!(second.committed(), &1400);
             assert_eq!(second.draft::<u32>(), Some(&1800));
             assert!(second.conflicted());
@@ -727,10 +721,11 @@ fn native_text_focus_follows_the_group_and_reopen_starts_new_drafts() -> Result<
     host.session().save(&host.session().view(), &path)?;
     let original_editor = std::cell::Cell::new(None);
     let draw = |ui: &mut Ui, check_order: Option<usize>, expect_draft: bool| {
-        host.render(ui, |ui, view, pass, _| {
+        host.show(ui, |ui, gw| {
+            let view = gw.view();
             for (position, (module, param)) in view.model().groups.iter().enumerate() {
-                pass.scope(ui, module, |ui, pass| {
-                    let mut binding = pass.bind(ui, *param).unwrap();
+                gw.scope(ui, module, |ui| {
+                    let mut binding = gw.bind(ui, *param).unwrap();
                     let mut text = binding
                         .draft::<String>()
                         .cloned()
@@ -811,11 +806,10 @@ fn cosmetic_spinner_waits_for_the_clock_and_settled_demand_is_quiet() -> Result<
     let mut spinner_frame = |time| {
         let view = session.view();
         let output = ctx.run_ui(input(500.0, time, vec![]), |ui| {
-            let mut frame = bindings.frame(&view);
-            frame.value_at(ui, (), "Choices", view.model().choices, |items| {
-                items.join(", ")
-            });
-            frame.finish(&session).unwrap();
+            let gw = bindings.frame(&view);
+            gw.result_widget(view.model().choices)
+                .show_formatted(ui, |items| items.join(", "));
+            gw.finish(&session).unwrap();
         });
         output
             .shapes
@@ -915,10 +909,10 @@ fn selector_slider_and_coherent_section_keep_geometry_across_layouts() -> Result
         {
             let mut geometry = Vec::new();
             let _ = ctx.run_ui(input(width, index as f64 * 0.21, vec![]), |ui| {
-                let mut frame = bindings.frame(view);
+                let gw = bindings.frame(view);
                 let model = view.model();
-                let editors = |ui: &mut Ui, frame: &mut Frame<'_, TestModel>| {
-                    let mut editor = frame.bind(ui, model.input).unwrap();
+                let editors = |ui: &mut Ui| {
+                    let mut editor = gw.bind(ui, model.input).unwrap();
                     if index == 6 {
                         editor.set_draft(32_u32);
                     }
@@ -931,17 +925,18 @@ fn selector_slider_and_coherent_section_keep_geometry_across_layouts() -> Result
                             ui.add(egui::Slider::new(&mut proposal, 1..=99).fixed_decimals(0))
                         })
                         .inner;
-                    let selector = ModelUi::new(ui, frame, None, &TEST_FILES)
-                        .param_editor(model.selected)
+                    let selector = gw
+                        .editor(model.selected)
                         .label("Department")
-                        .select_from(model.choices, Clone::clone, ToString::to_string)
+                        .select_from(ui, model.choices, Clone::clone, ToString::to_string)
                         .unwrap();
                     assert_eq!(selector.enabled(), matches!(index, 2 | 6));
                     [slider.rect, selector.rect]
                 };
-                let section = |ui: &mut Ui, frame: &mut Frame<'_, TestModel>| {
+                let section = |ui: &mut Ui| {
                     let mut coherent = false;
-                    ModelUi::new(ui, frame, None, &TEST_FILES).show_when_ready_with(
+                    gw.show_when_ready_with(
+                        ui,
                         (model.choices, model.count),
                         30.0,
                         |ui, state| state.show(ui),
@@ -956,12 +951,12 @@ fn selector_slider_and_coherent_section_keep_geometry_across_layouts() -> Result
                 };
                 if joined {
                     ui.columns(2, |columns| {
-                        geometry.extend(editors(&mut columns[0], &mut frame));
-                        geometry.push(section(&mut columns[1], &mut frame));
+                        geometry.extend(editors(&mut columns[0]));
+                        geometry.push(section(&mut columns[1]));
                     });
                 } else {
-                    geometry.extend(editors(ui, &mut frame));
-                    geometry.push(section(ui, &mut frame));
+                    geometry.extend(editors(ui));
+                    geometry.push(section(ui));
                 }
             });
             if let Some(baseline) = &baseline {

@@ -1,18 +1,18 @@
-use graphwright::{GraphBuilder, ModelDefinition, Result, Value, module, value::ValueComparison};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use graphwright::{Result, Value, module};
+use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::ops::Deref;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct InvalidAssumption(&'static str);
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Value)]
 #[serde(try_from = "f64")]
+#[graph(schema = "annual-payment-usd@1")]
 pub struct AnnualPayment(f64);
 
 impl AnnualPayment {
-    pub fn from_usd(value: f64) -> std::result::Result<Self, InvalidAssumption> {
+    pub fn from_usd(value: f64) -> Result<Self, InvalidAssumption> {
         Self::try_from(value)
     }
 }
@@ -20,7 +20,7 @@ impl AnnualPayment {
 impl TryFrom<f64> for AnnualPayment {
     type Error = InvalidAssumption;
 
-    fn try_from(value: f64) -> std::result::Result<Self, Self::Error> {
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
         (0.0..=1.0e12)
             .contains(&value)
             .then_some(Self(value))
@@ -29,30 +29,30 @@ impl TryFrom<f64> for AnnualPayment {
             ))
     }
 }
-impl Value for AnnualPayment {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Value)]
 #[serde(try_from = "u32")]
+#[graph(schema = "projection-years@1")]
 pub struct ProjectionYears(u32);
 
 impl TryFrom<u32> for ProjectionYears {
     type Error = InvalidAssumption;
 
-    fn try_from(value: u32) -> std::result::Result<Self, Self::Error> {
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
         (1..=100)
             .contains(&value)
             .then_some(Self(value))
             .ok_or(InvalidAssumption("projection must cover 1 to 100 years"))
     }
 }
-impl Value for ProjectionYears {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Value)]
 #[serde(try_from = "f64")]
+#[graph(schema = "portfolio-rate-fraction@1")]
 pub struct Rate(f64);
 
 impl Rate {
-    pub fn from_fraction(value: f64) -> std::result::Result<Self, InvalidAssumption> {
+    pub fn from_fraction(value: f64) -> Result<Self, InvalidAssumption> {
         Self::try_from(value)
     }
 }
@@ -60,14 +60,13 @@ impl Rate {
 impl TryFrom<f64> for Rate {
     type Error = InvalidAssumption;
 
-    fn try_from(value: f64) -> std::result::Result<Self, Self::Error> {
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
         (0.0..=0.25)
             .contains(&value)
             .then_some(Self(value))
             .ok_or(InvalidAssumption("rate must be between 0% and 25%"))
     }
 }
-impl Value for Rate {}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GroupSpec {
@@ -82,16 +81,16 @@ pub struct CompanySpec {
     pub groups: Vec<GroupSpec>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Value)]
+#[graph(schema = "portfolio-basis@1")]
 pub enum Basis {
     Base,
     Stress,
 }
-impl Value for Basis {}
 
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize, Value)]
+#[graph(schema = "liability-usd@1")]
 pub struct UsdLiability(f64);
-impl Value for UsdLiability {}
 impl UsdLiability {
     pub fn as_usd(self) -> f64 {
         self.0
@@ -104,8 +103,8 @@ impl fmt::Display for UsdLiability {
     }
 }
 
+#[derive(Value)]
 struct Cashflows(Vec<f64>);
-impl Value for Cashflows {}
 
 fn project(payment: &AnnualPayment, inflation: &Rate, years: &ProjectionYears) -> Cashflows {
     Cashflows(
@@ -157,7 +156,8 @@ module! {
 }
 
 module! {
-    pub PortfolioModel @ "Portfolio"(config companies: Vec<CompanySpec>) {
+    #[graph(config_schema = "portfolio-companies@1")]
+    pub Portfolio(config companies: Vec<CompanySpec>) {
         pub module market {
             pub param inflation: Rate = Rate::from_fraction(0.02).expect("valid inflation");
             pub param discount: Rate = Rate::from_fraction(0.05).expect("valid discount");
@@ -174,45 +174,6 @@ module! {
         };
         pub node liability: UsdLiability = sum(companies[*].liability);
     }
-}
-
-pub struct Portfolio(PortfolioModel);
-
-impl Deref for Portfolio {
-    type Target = PortfolioModel;
-
-    fn deref(&self) -> &PortfolioModel {
-        &self.0
-    }
-}
-
-impl ModelDefinition for Portfolio {
-    type Config = Vec<CompanySpec>;
-    const CONFIG_SCHEMA: &'static str = "portfolio-companies@1";
-
-    fn build(builder: &mut GraphBuilder, companies: Self::Config) -> Result<Self> {
-        register_value::<AnnualPayment>(builder, "annual-payment-usd@1")?;
-        register_value::<ProjectionYears>(builder, "projection-years@1")?;
-        register_value::<Rate>(builder, "portfolio-rate-fraction@1")?;
-        register_value::<Basis>(builder, "portfolio-basis@1")?;
-        register_value::<UsdLiability>(builder, "liability-usd@1")?;
-        Ok(Self(PortfolioModel::build(builder, companies)?))
-    }
-}
-
-fn register_value<T>(builder: &mut GraphBuilder, schema: &str) -> Result<()>
-where
-    T: Value + Serialize + DeserializeOwned + PartialEq,
-{
-    builder.register::<T>(schema)?;
-    builder.register_comparator::<T>(|a, b| {
-        if a == b {
-            ValueComparison::Equal
-        } else {
-            ValueComparison::Different(serde_json::Value::Null)
-        }
-    });
-    Ok(())
 }
 
 pub fn groups(company_count: usize, group_count: usize) -> Vec<CompanySpec> {

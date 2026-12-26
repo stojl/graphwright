@@ -1,7 +1,7 @@
 //! Regression coverage for the v4 conformance audit findings.
 
 use graphwright::{
-    Engine, Error, GraphBuilder, ModelDefinition, Node, Param, ParamState, Result, Targets,
+    Engine, Error, GraphBuilder, ModelDefinition, Node, Param, Result, Targets,
     engine::MigrationRegistry,
     graph::{NodeOptions, ParamOptions},
 };
@@ -221,15 +221,14 @@ impl ModelDefinition for OwnedParam {
 }
 
 #[test]
-fn portable_param_migration_must_check_the_owning_module_contract() -> Result<()> {
+fn saved_params_and_handles_must_match_the_owning_module_contract() -> Result<()> {
     let engine = Engine::new();
     let old = engine.create::<OwnedParam>(OwnerConfig::default())?;
     let new = engine.create::<OwnedParam>(OwnerConfig {
         owner_version: 2,
         ..old.config().clone()
     })?;
-    let mut params = ParamState::with_defaults(old.graph())?;
-    params.set(old.model().amount, 42)?;
+    let old = engine.edit(&old, |tx| tx.set(tx.model().amount, 42))?;
     let mut saved = engine.save(&old)?;
     saved.configuration = serde_json::to_value(new.config())?;
     assert!(matches!(
@@ -240,53 +239,41 @@ fn portable_param_migration_must_check_the_owning_module_contract() -> Result<()
         new.graph().refresh_param(old.graph(), old.model().amount),
         Err(Error::IncompatibleHandle { .. })
     ));
-    let lineage = params.lineage();
-    let encoded = serde_json::to_vec(&params)?;
-    let portable: ParamState = serde_json::from_slice(&encoded)?;
-    match portable.migrate_saved(new.graph()) {
-        Ok(migrated) => {
-            assert_eq!(migrated.lineage(), lineage);
-            panic!(
-                "incompatible owner accepted the old amount {} in the same lineage",
-                migrated.get(new.model().amount)?
-            );
-        }
-        Err(error) => assert!(
-            matches!(&error, Error::State(message) if message.contains("incompatible saved owner contract")),
-            "{error}"
-        ),
-    }
     Ok(())
 }
 
 #[test]
-fn portable_param_migration_checks_ancestors_and_allows_stable_key_renames() -> Result<()> {
+fn saved_params_check_ancestors_and_survive_stable_key_renames() -> Result<()> {
     let engine = Engine::new();
     let old = engine.create::<OwnedParam>(OwnerConfig::default())?;
-    let mut params = ParamState::with_defaults(old.graph())?;
-    params.set(old.model().amount, 42)?;
-    params.set(old.model().unaffected, 8)?;
-    params.clear(old.model().optional)?;
-    let saved: ParamState = serde_json::from_slice(&serde_json::to_vec(&params)?)?;
-    let changed = engine.create::<OwnedParam>(OwnerConfig {
+    let old = engine.edit(&old, |tx| {
+        tx.set(tx.model().amount, 42)?;
+        tx.set(tx.model().unaffected, 8)?;
+        tx.clear(tx.model().optional)
+    })?;
+    let configured = |config: OwnerConfig| -> Result<_> {
+        let mut saved = engine.save(&old)?;
+        saved.configuration = serde_json::to_value(config)?;
+        Ok(saved)
+    };
+    let changed = OwnerConfig {
         ancestor_version: 2,
         ..old.config().clone()
-    })?;
+    };
+    let graph = engine.create::<OwnedParam>(changed.clone())?;
     assert!(matches!(
-        changed
-            .graph()
-            .refresh_param(old.graph(), old.model().amount),
+        graph.graph().refresh_param(old.graph(), old.model().amount),
         Err(Error::IncompatibleHandle { .. })
     ));
     assert!(matches!(
-        saved.clone().migrate_saved(changed.graph()),
-        Err(Error::State(message)) if message.contains("incompatible saved owner contract")
+        engine.restore::<OwnedParam>(&configured(changed)?),
+        Err(Error::State(message)) if message.contains("membership or schema")
     ));
 
-    let renamed = engine.create::<OwnedParam>(OwnerConfig {
+    let renamed = engine.restore::<OwnedParam>(&configured(OwnerConfig {
         renamed: true,
         ..old.config().clone()
-    })?;
+    })?)?;
     assert_ne!(old.graph().revision(), renamed.graph().revision());
     let refreshed = renamed
         .graph()
@@ -295,25 +282,10 @@ fn portable_param_migration_checks_ancestors_and_allows_stable_key_renames() -> 
         renamed.graph().node_id(refreshed)?,
         renamed.graph().node_id(renamed.model().amount)?
     );
-    let migrated = saved.migrate_saved(renamed.graph())?;
-    assert_eq!(migrated.lineage(), params.lineage());
-    assert_eq!(*migrated.get(renamed.model().amount)?, 42);
-    assert_eq!(*migrated.get(renamed.model().unaffected)?, 8);
-    assert_eq!(migrated.param_revision(renamed.model().optional)?, None);
-
-    let mut legacy = serde_json::to_value(&params)?;
-    legacy.as_object_mut().unwrap().remove("modules").unwrap();
-    for param in legacy["params"].as_object_mut().unwrap().values_mut() {
-        param.as_object_mut().unwrap().remove("owner").unwrap();
-    }
-    let legacy: ParamState = serde_json::from_value(legacy)?;
-    assert!(matches!(
-        legacy.clone().migrate_saved(renamed.graph()),
-        Err(Error::State(message)) if message.contains("lacks owner contracts")
-    ));
-    let restored = legacy.migrate_saved(old.graph())?;
-    assert_eq!(*restored.get(old.model().amount)?, 42);
-    assert_eq!(restored.param_revision(old.model().optional)?, None);
+    assert_eq!(renamed.lineage(), old.lineage());
+    assert_eq!(*renamed.get(renamed.model().amount)?, 42);
+    assert_eq!(*renamed.get(renamed.model().unaffected)?, 8);
+    assert_eq!(renamed.param_version(renamed.model().optional)?, None);
     Ok(())
 }
 
@@ -370,7 +342,6 @@ fn domain_initializer_can_reject_clears_and_keep_the_original() -> Result<()> {
         config.owner_version = 2;
         Ok(())
     };
-    let session = graphwright::Session::new(base.clone());
     let clear_amount = |tx: &mut graphwright::Transaction<OwnedParam>| {
         tx.clear(tx.model().amount)?;
         if *tx.get(tx.model().unaffected)? > 0 {
@@ -382,13 +353,11 @@ fn domain_initializer_can_reject_clears_and_keep_the_original() -> Result<()> {
     assert!(
         matches!(result, Err(Error::State(message)) if message == "amount required above zero")
     );
-    let active = session.snapshot()?;
-    assert_eq!(active.id(), base.id());
-    assert_eq!(*active.get(active.model().amount)?, 42);
-    assert_eq!(active.param_version(active.model().amount)?, old_version);
-    assert_eq!(*active.get(active.model().unaffected)?, 3);
+    assert_eq!(*base.get(base.model().amount)?, 42);
+    assert_eq!(base.param_version(base.model().amount)?, old_version);
+    assert_eq!(*base.get(base.model().unaffected)?, 3);
     assert_eq!(
-        active.param_version(active.model().unaffected)?,
+        base.param_version(base.model().unaffected)?,
         unaffected_version
     );
 
@@ -398,7 +367,6 @@ fn domain_initializer_can_reject_clears_and_keep_the_original() -> Result<()> {
     })?;
     assert_eq!(repaired.param_version(repaired.model().amount)?, None);
     assert_eq!(*repaired.get(repaired.model().unaffected)?, 0);
-    session.commit(base.id(), repaired)?;
     assert_eq!(*recorded.get(base.model().output)?, 45);
     Ok(())
 }

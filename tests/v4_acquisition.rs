@@ -1,10 +1,10 @@
 use graphwright::{
-    Engine, Error, ExecutionContext, Graph, GraphBuilder, LiveHistory, ModuleDefinition, Node,
-    NodeId, Param, Result, Targets, Value,
-    engine::{ExecutionSettings, Outcome, ResultState, Retention, RunRequest, Snapshot},
+    Engine, Error, ExecutionContext, GraphBuilder, ModuleDefinition, Node, NodeId, Param, Result,
+    Targets, Value,
+    engine::{ExecutionSettings, Outcome, ResultState, Retention, Snapshot},
     graph::{Module, NodeOptions, ParamOptions},
     module,
-    persistence::{ScenarioArtifact, read_json, write_json},
+    persistence::{ScenarioArtifact, write_json},
 };
 use std::{
     collections::BTreeMap,
@@ -239,7 +239,7 @@ fn nested_model_roundtrip_refresh_and_eviction_preserve_recorded_observations() 
     assert_eq!(reader.computations(), (2, 2));
     let mut bytes = Vec::new();
     write_json(&original_engine.save(&original)?, &mut bytes)?;
-    let wire: serde_json::Value = read_json(bytes.as_slice())?;
+    let wire: serde_json::Value = serde_json::from_slice(&bytes)?;
     let north = original.model().companies.get("north")?;
     let graph = original.graph();
     let discount_id = graph.node_id(north.assumptions.discount)?;
@@ -310,7 +310,7 @@ fn nested_model_roundtrip_refresh_and_eviction_preserve_recorded_observations() 
         ExecutionContext::new().with_resource(reader.clone(), "reader@1")?,
         32,
     );
-    let saved: ScenarioArtifact = read_json(bytes.as_slice())?;
+    let saved: ScenarioArtifact = serde_json::from_slice(&bytes)?;
     let restored = engine.restore::<NestedPension>(&saved)?;
     assert_eq!(restored.lineage(), original.lineage());
     assert_eq!(reader.reads(), [(1, 2026), (2, 2026)]);
@@ -461,41 +461,34 @@ fn nested_model_roundtrip_refresh_and_eviction_preserve_recorded_observations() 
 }
 
 #[test]
-fn live_cache_bypass_and_late_publication_respect_explicit_invalidation() -> Result<()> {
+fn invalidation_refreshes_only_the_edited_branch() -> Result<()> {
     let reader = Reader::default();
     reader.insert(1, 2026, 50);
     let context = ExecutionContext::new().with_resource(reader.clone(), "reader@1")?;
-    let (graph, model) =
-        Graph::build_with_context(context, |builder| Pension::build(builder, vec!["a".into()]))?;
-    let a = model.groups.get("a")?;
-    let request = RunRequest::node(&graph, a.liability)?;
-    let live = LiveHistory::new(graph)?;
-    live.transaction(|tx| {
+    let engine = Engine::with_context(context);
+    let empty = engine.create::<Pension>(vec!["a".into()])?;
+    let a = empty.model().groups.get("a")?;
+    let liability = a.liability;
+    let base = engine.edit(&empty, |tx| {
         tx.set(a.company, 1)?;
         tx.set(a.date, 2026)
     })?;
-    let settings = ExecutionSettings::default();
-    let original = live.run(request.clone(), settings.clone(), false)?;
-    assert_eq!(*original.execution.get(a.liability)?, 90);
-    let old_pending = live.begin_run(request.clone(), settings.clone(), false)?;
+    let original = engine.evaluate(&base, liability)?;
+    assert_eq!(*original.get(liability)?, 90);
 
     reader.insert(1, 2026, 80);
-    live.transaction(|tx| tx.invalidate(a.employees))?;
+    let refreshed = engine.edit(&base, |tx| tx.invalidate(a.employees))?;
     assert_eq!(reader.reads().len(), 1);
-    let fresh = live.run(request.clone(), settings.clone(), true)?;
-    assert!(fresh.published);
-    assert_eq!(*fresh.execution.get(a.liability)?, 150);
-    let stale = old_pending.execute();
-    assert!(!stale.published);
-    assert_eq!(*stale.execution.get(a.liability)?, 90);
-    assert_eq!(live.view().latest.unwrap().id, fresh.snapshot.id);
+    let fresh = engine.evaluate(&refreshed, liability)?;
+    assert_eq!(*fresh.get(liability)?, 150);
+    assert_eq!(*engine.evaluate(&base, liability)?.get(liability)?, 90);
 
     reader.insert(1, 2026, 100);
-    let warm = live.run(request, settings, false)?;
-    assert_eq!(*warm.execution.get(a.liability)?, 150);
+    let warm = engine.evaluate(&refreshed, liability)?;
+    assert_eq!(*warm.get(liability)?, 150);
     assert_eq!(reader.reads(), [(1, 2026), (1, 2026)]);
     assert_eq!(reader.computations(), (2, 2));
-    assert_eq!(*original.execution.get(a.liability)?, 90);
+    assert_eq!(*original.get(liability)?, 90);
     Ok(())
 }
 
@@ -709,7 +702,7 @@ fn model_saves_hold_parameter_state_and_restore_into_a_cold_cache_namespace() ->
         assert!(!wire.contains(forbidden), "{forbidden}: {wire}");
     }
     assert_eq!(reader.reads().len(), 1);
-    let loaded: ScenarioArtifact = read_json(bytes.as_slice())?;
+    let loaded: ScenarioArtifact = serde_json::from_slice(&bytes)?;
     reader.insert(1, 2026, 300);
     let restored = engine.restore::<Pension>(&loaded)?;
     assert_eq!(restored.lineage(), base.lineage());
@@ -914,7 +907,7 @@ fn ordinary_failures_retry_and_historical_observations_survive_eviction() -> Res
     let record = original.archive().records[id].clone();
     let mut bytes = Vec::new();
     write_json(original.archive(), &mut bytes)?;
-    let archive: Snapshot = read_json(bytes.as_slice())?;
+    let archive: Snapshot = serde_json::from_slice(&bytes)?;
     assert_eq!(archive.records[id], record);
     let evidence = engine.evaluate_with(
         &base,
@@ -1014,41 +1007,6 @@ fn reusable_receivers_are_agnostic_about_dependency_origin() -> Result<()> {
     assert_eq!(save.params.len(), 4);
     assert_eq!(*local.get(model.from_const.local)?, 12);
     assert_eq!(*base.get(model.from_param.local)?, 12);
-    Ok(())
-}
-
-#[test]
-fn independently_declared_schemas_need_no_archive_codec() -> Result<()> {
-    struct Model(Node<Fallback>);
-
-    impl graphwright::ModelDefinition for Model {
-        type Config = ();
-
-        fn build(builder: &mut GraphBuilder, (): ()) -> Result<Self> {
-            builder.register_schema::<Fallback>("fallback@1")?;
-            let root = builder.root("model", "model", "model")?;
-            let output = builder.compute(
-                &root,
-                "fallback",
-                NodeOptions::new("fallback@1"),
-                (),
-                || Fallback(42),
-            )?;
-            Ok(Self(output))
-        }
-    }
-
-    let engine = Engine::new();
-    let initial = engine.create::<Model>(())?;
-    let saved = engine.save(&initial)?;
-    assert!(saved.params.is_empty());
-    assert_eq!(saved.entries[0].schema.as_deref(), Some("fallback@1"));
-    let loaded = engine.restore::<Model>(&saved)?;
-    let handle = loaded.model().0;
-    let run = engine.evaluate(&loaded, handle)?;
-    assert_eq!(run.get(handle)?.0, 42);
-    let id = loaded.graph().node_id(handle)?;
-    assert_eq!(run.archive().archived_value(id, "fallback@1")?, None);
     Ok(())
 }
 

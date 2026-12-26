@@ -8,7 +8,7 @@ use graphwright::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs,
     path::PathBuf,
     process::Command,
     sync::atomic::{AtomicI64, AtomicUsize, Ordering},
@@ -241,8 +241,8 @@ fn recorded_runs_survive_migration_and_compare_in_a_separate_process() -> Result
         engine.clear_cache()?;
     }
     let baseline_bytes = fs::read(&baseline_path)?;
-    let saved: ScenarioArtifact = read_json(File::open(&model_path)?)?;
-    let baseline: Snapshot = read_json(baseline_bytes.as_slice())?;
+    let saved: ScenarioArtifact = read_json(&model_path)?;
+    let baseline: Snapshot = serde_json::from_slice(&baseline_bytes)?;
     let mut migrations = MigrationRegistry::default();
     migrations.register("history-test", 1, 2, |draft| {
         draft.configuration = serde_json::json!([draft.configuration]);
@@ -370,7 +370,7 @@ fn recorded_runs_survive_migration_and_compare_in_a_separate_process() -> Result
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let restarted: graphwright::audit::Report = read_json(output.stdout.as_slice())?;
+    let restarted: graphwright::audit::Report = serde_json::from_slice(&output.stdout)?;
     assert_eq!(restarted, report);
     let output = Command::new(env!("CARGO_BIN_EXE_graphwright"))
         .arg("inspect")
@@ -378,7 +378,7 @@ fn recorded_runs_survive_migration_and_compare_in_a_separate_process() -> Result
         .args(["--limit", "2"])
         .output()?;
     assert!(output.status.success());
-    let summary: serde_json::Value = read_json(output.stdout.as_slice())?;
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(summary["nodes"].as_array().unwrap().len(), 2);
     assert_eq!(summary["node_count"], current.graph.nodes.len());
     assert_eq!(fs::read(baseline_path)?, baseline_bytes);
