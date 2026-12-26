@@ -99,6 +99,8 @@ The engine's bounded cache partitions entries by model lineage. Its key includes
 
 Mark a node `#[graph(cutoff = true)]`, or call `GraphBuilder::cutoff`, to stop a change that recomputes to an equal value. The node still runs, but it keeps the version of the earlier value and its consumers are reused. The record's `unchanged_from` names the execution that first produced that version. This suits clamps, roundings, lookups and refreshed external data. It needs `PartialEq`, and equal values must be interchangeable for every consumer.
 
+Use `Engine::with_workers` to run independent operations of one evaluation on several threads. Results and evidence match a sequential run. It pays off when operations take tens of microseconds or more. Prefer `Engine::sweep` for many cases of a cheap model.
+
 ## Compose modules and test the model
 
 Use modules for namespaces, typed ports, reusable instances and ordered keyed collections. A stable key preserves a declaration's identity when its display name changes. Use `try node` for fallible operations and `match` for a lazy conditional dependency. [Module composition, structural changes and persistence](docs/advanced.md)

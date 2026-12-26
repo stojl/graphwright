@@ -19,6 +19,7 @@ use serde_json::Value as Json;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
     sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
@@ -841,6 +842,7 @@ pub(crate) struct Prepared {
     targets: Vec<NodeId>,
     settings: ExecutionSettings,
     context: Arc<str>,
+    pub(super) workers: NonZeroUsize,
     pub(super) retention: Retention,
     pub(super) migrations: Arc<[(u32, u32)]>,
     pub(super) module_migrations: Arc<[ModuleUpgrade]>,
@@ -874,6 +876,7 @@ impl Prepared {
             targets,
             settings,
             context,
+            workers: NonZeroUsize::MIN,
             retention: Retention::All,
             migrations: Arc::default(),
             module_migrations: Arc::default(),
@@ -907,7 +910,7 @@ impl Prepared {
         run.retained = self.retained.as_deref();
         run.evidence = self.retained.as_ref().map(|_| Vec::new());
         run.scoped = scoped;
-        run.demand(&targets)?;
+        run.demand(&targets, self.workers)?;
         let Run {
             id,
             mut visits,

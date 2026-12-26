@@ -32,6 +32,7 @@ impl Engine {
         K: Send,
         C: Send,
     {
+        let engine = &self.clone().with_workers(NonZeroUsize::MIN);
         let worker_count = workers.get().min(cases.len());
         let queue = Mutex::new(cases.into_iter().enumerate());
         thread::scope(|scope| {
@@ -52,14 +53,16 @@ impl Engine {
                             return Ok(completed);
                         };
                         let evaluation =
-                            self.edit(base, |tx| change(tx, case)).and_then(|scenario| {
-                                let execution =
-                                    self.evaluate(&scenario, targets(scenario.model()))?;
-                                Ok(SweepEvaluation {
-                                    scenario,
-                                    execution,
-                                })
-                            });
+                            engine
+                                .edit(base, |tx| change(tx, case))
+                                .and_then(|scenario| {
+                                    let execution =
+                                        engine.evaluate(&scenario, targets(scenario.model()))?;
+                                    Ok(SweepEvaluation {
+                                        scenario,
+                                        execution,
+                                    })
+                                });
                         completed.push((index, SweepCase { key, evaluation }));
                     }
                 });

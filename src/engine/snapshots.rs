@@ -16,6 +16,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -477,6 +478,7 @@ target_tuples!(
 pub struct Engine {
     cache: Arc<Mutex<RuntimeCache>>,
     context: ExecutionContext,
+    workers: NonZeroUsize,
 }
 
 impl Default for Engine {
@@ -506,7 +508,21 @@ impl Engine {
         Self {
             cache: Arc::new(Mutex::new(RuntimeCache::new(entries))),
             context,
+            workers: NonZeroUsize::MIN,
         }
+    }
+
+    /// Run independent operations of one evaluation on up to this many
+    /// threads. Results and evidence are the same as with one, the default.
+    ///
+    /// This pays off when operations take much longer than the few
+    /// microseconds of handing them over. Threads start only once two
+    /// operations can run at the same time. The returned engine shares this
+    /// one's cache. A [sweep](Self::sweep) runs whole cases in parallel and
+    /// evaluates each on one thread.
+    pub fn with_workers(mut self, workers: NonZeroUsize) -> Self {
+        self.workers = workers;
+        self
     }
 
     fn compile<M: ModelDefinition>(&self, config: M::Config) -> Result<(Graph, M)> {
@@ -810,7 +826,8 @@ impl Engine {
         Ok(prepared)
     }
 
-    fn finish(&self, lineage: ModelLineageId, prepared: Prepared) -> Result<Execution> {
+    fn finish(&self, lineage: ModelLineageId, mut prepared: Prepared) -> Result<Execution> {
+        prepared.workers = self.workers;
         let (execution, computed) = prepared.execute();
         self.store_cache(lineage, computed)?;
         Ok(execution)

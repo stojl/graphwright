@@ -1,6 +1,8 @@
 //! One evaluation of a scenario: which nodes to visit, what to reuse and what
 //! to compute.
 
+mod parallel;
+
 use super::{
     DependencyRevision, InvalidationGeneration, Outcome, Provenance, SourceOrigin,
     cache::{CacheKey, Cached, Origin, Partition},
@@ -15,6 +17,7 @@ use crate::{
     value::Erased,
 };
 use std::{
+    num::NonZeroUsize,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -124,8 +127,17 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Visit the targets and whatever they need.
-    pub(super) fn demand(&mut self, targets: &[u32]) -> std::result::Result<(), Interrupted> {
+    /// Visit the targets and whatever they need. Scoped runs share work with
+    /// other requests instead of using `workers`.
+    pub(super) fn demand(
+        &mut self,
+        targets: &[u32],
+        workers: NonZeroUsize,
+    ) -> std::result::Result<(), Interrupted> {
+        if workers.get() > 1 && self.scoped.is_none() {
+            self.demand_parallel(targets, workers);
+            return Ok(());
+        }
         let graph = self.graph;
         let mut stack: Vec<_> = targets.iter().rev().copied().map(Work::Demand).collect();
         while let Some(work) = stack.pop() {
