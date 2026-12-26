@@ -1,10 +1,10 @@
 use super::{
-    DependencyRevision, Execution, ExecutionId, ExecutionSettings, ModelDefinition, ModelLineageId,
-    Provenance, Scenario, ScenarioId,
-    execution::{Cache, CacheKey},
+    Execution, ExecutionId, ExecutionSettings, ModelDefinition, ModelLineageId, Provenance,
+    Scenario, ScenarioId,
+    cache::{Cache, CacheKey},
     scenario::ParamState,
 };
-use crate::{Graph, GraphRevisionId, Node, NodeId, Result, Value, graph::Computation, query};
+use crate::{Graph, GraphRevisionId, Node, NodeId, Result, Value, query};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -13,7 +13,7 @@ use std::{
 #[derive(Clone, Default)]
 pub(super) struct Pinned {
     pub(super) cache: Cache,
-    pub(super) branches: BTreeMap<NodeId, usize>,
+    pub(super) branches: BTreeMap<NodeId, u32>,
 }
 
 /// Realizations pinned for one interactive scenario. Later demand uses these
@@ -66,7 +66,7 @@ pub struct ReuseVerifier<'scenario> {
     graph: &'scenario Graph,
     params: &'scenario ParamState,
     retained: RetainedCache,
-    checked: HashMap<(ExecutionId, NodeId), bool>,
+    checked: HashMap<(ExecutionId, u32), bool>,
     context: Arc<str>,
 }
 
@@ -97,13 +97,14 @@ impl<'scenario> ReuseVerifier<'scenario> {
         execution: &'execution Execution,
         node: Node<T>,
     ) -> Result<Option<VerifiedResult<'execution, T>>> {
-        let id = execution.graph().node_id(node)?;
+        let index = execution.graph().node_index(node)?;
         let Ok(value) = execution.get(node) else {
             return Ok(None);
         };
-        if execution.observed.lineage != Some(self.retained.lineage)
-            || !execution.observed.settings.context.is_empty()
-            || !self.check(execution, id)
+        let header = execution.header();
+        if header.lineage != Some(self.retained.lineage)
+            || !header.settings.context.is_empty()
+            || !self.check(execution, index)
         {
             return Ok(None);
         }
@@ -123,93 +124,99 @@ impl<'scenario> ReuseVerifier<'scenario> {
         self.retained
     }
 
-    fn check(&mut self, execution: &Execution, target: &NodeId) -> bool {
-        let records = &execution.observed.records;
+    /// Node indices refer to the execution's graph unless named otherwise.
+    fn check(&mut self, execution: &Execution, target: u32) -> bool {
         let run = execution.id();
-        let same_graph = self.graph.revision_id() == execution.graph().revision_id();
         let mut pending = vec![(target, false)];
-        while let Some((id, expanded)) = pending.pop() {
-            let key = (run, id.clone());
-            if self.checked.contains_key(&key) {
+        while let Some((index, expanded)) = pending.pop() {
+            if self.checked.contains_key(&(run, index)) {
                 continue;
             }
-            if (!same_graph && !self.graph.compatible_node(execution.graph(), id))
-                || records
-                    .get(id)
-                    .is_none_or(|record| record.provenance.is_none())
-            {
-                self.checked.insert(key, false);
+            let visit = execution.visit(index);
+            let Some((visit, candidate)) = visit
+                .filter(|visit| visit.version.is_some())
+                .zip(self.candidate(execution, index))
+            else {
+                self.checked.insert((run, index), false);
                 continue;
-            }
-            let dependencies = &records[id].actual_dependencies;
-            if expanded || dependencies.is_empty() {
-                let ready = dependencies
-                    .iter()
-                    .all(|id| self.checked[&(run, id.clone())])
-                    && self.check_occurrence(execution, id);
-                self.checked.insert(key, ready);
+            };
+            let node = execution.graph().node_at(index);
+            let mut dependencies = node.operands(visit.branch);
+            if expanded || dependencies.clone().next().is_none() {
+                let ready = dependencies.all(|index| self.checked[&(run, index)])
+                    && self.check_occurrence(execution, index, candidate);
+                self.checked.insert((run, index), ready);
             } else {
-                pending.push((id, true));
-                pending.extend(dependencies.iter().rev().map(|id| (id, false)));
+                pending.push((index, true));
+                pending.extend(dependencies.map(|index| (index, false)));
             }
         }
-        self.checked[&(run, target.clone())]
+        self.checked[&(run, target)]
     }
 
-    fn check_occurrence(&mut self, execution: &Execution, id: &NodeId) -> bool {
-        let record = &execution.observed.records[id];
-        let origin = record.provenance.as_ref().expect("checked above");
-        let graph = self.graph;
-        let compiled = graph.compiled(id);
+    /// The same node in the candidate's graph.
+    fn candidate(&self, execution: &Execution, index: u32) -> Option<u32> {
+        let previous = execution.graph();
+        if self.graph.revision_id() == previous.revision_id() {
+            return Some(index);
+        }
+        let id = previous.id_at(index);
+        self.graph
+            .index(id)
+            .filter(|_| self.graph.compatible_node(previous, id))
+    }
+
+    fn check_occurrence(&mut self, execution: &Execution, index: u32, candidate: u32) -> bool {
+        let visit = execution.visit(index).expect("checked above");
+        let (graph, previous) = (self.graph, execution.graph());
+        let id = graph.id_at(candidate);
         if let Some(param) = self.params.values().get(id) {
-            return param.revision == origin.value_revision;
+            return Some(param.revision) == visit.version;
         }
-        if let Some((_, revision)) = &compiled.constant {
-            return *revision == origin.value_revision;
+        let node = graph.node_at(candidate);
+        if let Some((_, version)) = &node.constant {
+            return Some(*version) == visit.version;
         }
-        let arguments = &compiled.argument_nodes;
-        let dependencies = &record.actual_dependencies;
-        let branch = record.selected_branch;
-        match (&compiled.operation, branch) {
-            (Some(Computation::Apply(_)), None) if arguments == dependencies => {}
-            (Some(Computation::Conditional(_)), Some(arm))
-                if arguments.get(arm + 1).is_some_and(|argument| {
-                    dependencies == &[arguments[0].clone(), argument.clone()]
-                }) => {}
-            _ => return false,
+        let branch = visit.branch;
+        if node.operation.is_none()
+            || node.is_conditional() != branch.is_some()
+            || branch.is_some_and(|arm| arm as usize + 1 >= node.arguments.len())
+        {
+            return false;
         }
-        let dependencies = dependencies
-            .iter()
-            .map(|dependency| DependencyRevision {
-                node: dependency.clone(),
-                value_revision: execution.observed.records[dependency]
-                    .provenance
-                    .as_ref()
+        let dependencies = previous.node_at(index).operands(branch);
+        if !node
+            .operands(branch)
+            .map(|index| graph.id_at(index))
+            .eq(dependencies.clone().map(|index| previous.id_at(index)))
+        {
+            return false;
+        }
+        let versions = dependencies
+            .map(|index| {
+                execution
+                    .visit(index)
+                    .and_then(|visit| visit.version)
                     .expect("verified dependency")
-                    .value_revision,
             })
             .collect();
         let key = CacheKey::new(
             graph,
-            id,
+            candidate,
             &self.context,
             self.params.generation(id),
             branch,
-            dependencies,
+            versions,
         );
-        let Some(cached) = execution
-            .reuse_evidence
-            .as_ref()
-            .and_then(|cache| cache.get(&key))
+        let Some((key, cached)) = execution
+            .realization(index)
+            .filter(|(known, _)| **known == key)
         else {
             return false;
         };
-        if &cached.provenance != origin {
-            return false;
-        }
         let pinned = &mut self.retained.pinned;
-        if let Some(old) = pinned.cache.get(&key) {
-            return &old.provenance == origin;
+        if let Some(old) = pinned.cache.get(key) {
+            return old.origin.provenance == cached.origin.provenance;
         }
         if let Some(branch) = branch
             && pinned.branches.get(id).is_some_and(|&old| old != branch)
@@ -217,7 +224,7 @@ impl<'scenario> ReuseVerifier<'scenario> {
             return false;
         }
         let pinned = Arc::make_mut(pinned);
-        pinned.cache.insert(key, cached.clone());
+        pinned.cache.insert(key.clone(), cached.clone());
         if let Some(branch) = branch {
             pinned.branches.insert(id.clone(), branch);
         }

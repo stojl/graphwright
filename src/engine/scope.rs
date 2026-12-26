@@ -1,12 +1,11 @@
 use super::{
     Execution, ModelDefinition, ModelLineageId, RetainedCache, Scenario,
-    execution::{Cache, CacheKey, Cached},
+    cache::{Cache, CacheKey, Cached, Keyed, RuntimeCache},
     reuse::Pinned,
-    snapshots::RuntimeCache,
 };
 use crate::{NodeId, Result, graph::OperationFailure};
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -25,10 +24,10 @@ struct Pool {
 
 struct PoolState {
     cache: RuntimeCache,
-    flights: BTreeMap<FlightKey, Flight>,
+    flights: HashMap<FlightKey, Flight>,
 }
 
-type FlightKey = (ModelLineageId, CacheKey);
+type FlightKey = (ModelLineageId, Arc<CacheKey>);
 
 struct Flight {
     pending: PendingEvaluation,
@@ -38,7 +37,7 @@ struct Flight {
 #[derive(Default)]
 struct Outcomes {
     successes: Cache,
-    failures: BTreeMap<CacheKey, (u64, OperationFailure)>,
+    failures: Keyed<(u64, OperationFailure)>,
 }
 
 impl EvaluationPool {
@@ -46,7 +45,7 @@ impl EvaluationPool {
         Self(Arc::new(Pool {
             state: Mutex::new(PoolState {
                 cache: RuntimeCache::new(cache_capacity),
-                flights: BTreeMap::new(),
+                flights: HashMap::new(),
             }),
             completion: AtomicU64::new(0),
         }))
@@ -141,7 +140,7 @@ pub(super) enum WorkClaim<'a> {
 }
 
 impl ScopedRun<'_> {
-    pub(super) fn claim(&self, lineage: ModelLineageId, key: &CacheKey) -> WorkClaim<'_> {
+    pub(super) fn claim(&self, lineage: ModelLineageId, key: &Arc<CacheKey>) -> WorkClaim<'_> {
         let pool = &self.scope.pool.0;
         let mut state = pool.state.lock().expect("evaluation pool lock poisoned");
         let mut outcomes = self
@@ -157,7 +156,8 @@ impl ScopedRun<'_> {
         {
             return WorkClaim::Failed(failure.clone());
         }
-        if let Some(value) = state.cache.get(lineage, key) {
+        let partition = state.cache.partition(lineage);
+        if let Some((_, value)) = partition.and_then(|cache| cache.get(key)) {
             outcomes.successes.insert(key.clone(), value.clone());
             return WorkClaim::Reuse(value.clone());
         }
@@ -223,10 +223,7 @@ impl Claim<'_> {
                         .entry(key.clone())
                         .or_insert_with(|| value.clone());
                 }
-                (
-                    state.cache.insert(lineage, Cache::from([(key, value)])),
-                    None,
-                )
+                (state.cache.insert(lineage, [(key, value)]), None)
             }
             Some(Err(failure)) => {
                 let sequence = self.pool.completion.fetch_add(1, Ordering::AcqRel) + 1;

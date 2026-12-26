@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::{
     any::TypeId,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     marker::PhantomData,
     sync::Arc,
@@ -30,9 +30,13 @@ macro_rules! id {
     ($name:ident) => {
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
-        pub struct $name(String);
+        pub struct $name(Arc<str>);
 
         impl $name {
+            fn new(id: String) -> Self {
+                Self(id.into())
+            }
+
             pub fn as_str(&self) -> &str {
                 &self.0
             }
@@ -686,7 +690,9 @@ impl Description {
             param.label = label;
             param.description = description;
         }
-        Ok(GraphRevision(blake3::hash(&encoded?).to_hex().to_string()))
+        Ok(GraphRevision(
+            blake3::hash(&encoded?).to_hex().as_str().into(),
+        ))
     }
 
     pub fn find(&self, path: &str) -> Option<&NodeId> {
@@ -792,14 +798,14 @@ pub(crate) enum Computation {
     Conditional(Arc<BranchSelector>),
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq)]
 enum CallableBinding {
     Static(TypeId),
     Declared(TypeId, String),
     Local(TypeId, GraphRevisionId),
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct OperationSignature {
     build: String,
     build_identity: Option<String>,
@@ -859,13 +865,36 @@ impl OperationSignature {
 }
 
 pub(crate) struct CompiledNode {
+    /// Handle slot of the declaration.
+    pub slot: usize,
+    /// Hash of the stable identity, shared by every compilation.
+    pub id_hash: u64,
     pub type_id: TypeId,
     pub codec: Option<ErasedCodec>,
     pub default: Option<Erased>,
     pub constant: Option<(Erased, uuid::Uuid)>,
     pub operation: Option<Computation>,
     pub signature: Option<Arc<OperationSignature>>,
-    pub argument_nodes: Vec<NodeId>,
+    /// Indices of the operation's arguments, including repeats.
+    pub arguments: Vec<u32>,
+}
+
+impl CompiledNode {
+    pub fn is_conditional(&self) -> bool {
+        matches!(self.operation, Some(Computation::Conditional(_)))
+    }
+
+    /// Arguments the operation observes. A conditional observes its selector
+    /// and, once an arm is chosen, that arm's value.
+    pub fn operands(&self, branch: Option<u32>) -> impl Iterator<Item = u32> + Clone {
+        let arm = branch.map(|arm| self.arguments[arm as usize + 1]);
+        let known = if self.is_conditional() {
+            &self.arguments[..1]
+        } else {
+            &self.arguments[..]
+        };
+        known.iter().copied().chain(arm)
+    }
 }
 
 #[derive(Clone)]
@@ -873,10 +902,11 @@ pub struct Graph(Arc<Compiled>);
 struct Compiled {
     owner: GraphRevisionId,
     description: Arc<Description>,
+    /// Topological order. A node's index is its position here.
     order: Vec<NodeId>,
-    by_slot: Vec<NodeId>,
-    by_id: BTreeMap<NodeId, usize>,
-    nodes: BTreeMap<NodeId, CompiledNode>,
+    nodes: Vec<CompiledNode>,
+    by_slot: Vec<u32>,
+    by_id: HashMap<NodeId, u32>,
     consumers: BTreeMap<NodeId, BTreeSet<NodeId>>,
     registry: crate::value::Registry,
 }
@@ -956,42 +986,49 @@ impl Graph {
         Ok(&self.description().nodes[self.node_id(node)?])
     }
 
-    pub(crate) fn target_id(&self, Target(slot, expected): Target) -> Result<&NodeId> {
+    pub(crate) fn node_index<T: Value>(&self, node: impl Into<Node<T>>) -> Result<u32> {
+        self.target_index(node.into().target())
+    }
+
+    pub(crate) fn target_id(&self, target: Target) -> Result<&NodeId> {
+        Ok(self.id_at(self.target_index(target)?))
+    }
+
+    fn target_index(&self, Target(slot, expected): Target) -> Result<u32> {
         if slot.owner != self.0.owner {
             return Err(crate::Error::ForeignHandle {
                 expected: self.0.owner,
                 actual: slot.owner,
             });
         }
-        let id = self
+        let &index = self
             .0
             .by_slot
             .get(slot.index)
             .ok_or_else(|| query("invalid graph handle slot"))?;
-        if self.compiled(id).type_id != expected {
+        if self.node_at(index).type_id != expected {
             return Err(crate::Error::IncompatibleHandle {
-                path: self.description().nodes[id].path.clone(),
+                path: self.description().nodes[self.id_at(index)].path.clone(),
             });
         }
-        Ok(id)
+        Ok(index)
     }
 
     /// Resolve a relative ID inside this graph, with a Rust type check. Use
     /// [Self::refresh] when the ID came from another graph revision.
     pub fn rebind<T: Value>(&self, id: &NodeId) -> Result<Node<T>> {
-        let &index = self
-            .0
-            .by_id
-            .get(id)
+        let node = self
+            .index(id)
+            .map(|index| self.node_at(index))
             .ok_or_else(|| query(format!("unknown node {id}")))?;
-        if self.compiled(id).type_id != TypeId::of::<T>() {
+        if node.type_id != TypeId::of::<T>() {
             return Err(crate::Error::IncompatibleHandle {
                 path: self.description().nodes[id].path.clone(),
             });
         }
         Ok(Node::new(Slot {
             owner: self.0.owner,
-            index,
+            index: node.slot,
         }))
     }
 
@@ -1032,7 +1069,16 @@ impl Graph {
         self.0.description.clone()
     }
     pub(crate) fn compiled(&self, id: &NodeId) -> &CompiledNode {
-        &self.0.nodes[id]
+        self.node_at(self.0.by_id[id])
+    }
+    pub(crate) fn index(&self, id: &NodeId) -> Option<u32> {
+        self.0.by_id.get(id).copied()
+    }
+    pub(crate) fn id_at(&self, index: u32) -> &NodeId {
+        &self.0.order[index as usize]
+    }
+    pub(crate) fn node_at(&self, index: u32) -> &CompiledNode {
+        &self.0.nodes[index as usize]
     }
     pub(crate) fn codec(&self, id: TypeId) -> Option<&ErasedCodec> {
         self.0.registry.codecs.get(&id)

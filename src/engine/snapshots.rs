@@ -1,8 +1,10 @@
 use super::{
     EvaluationScope, Execution, ExecutionContext, ExecutionSettings, Migration, RetainedCache,
     Retention, ScopedEvaluation, StructureChange,
-    execution::{Cache, CacheKey, Cached, Prepared, RunRequest},
+    cache::{Partition, RuntimeCache},
+    execution::{Prepared, RunRequest},
     reconcile::{self, Retired},
+    run::Keyed,
     scenario::{ParamEdit, ParamMigrationHistory, ParamState},
     scope::{Interrupted, ScopedRun},
 };
@@ -13,7 +15,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -236,6 +238,7 @@ impl<M: ModelDefinition> Scenario<M> {
             }
             let node = &self.graph.description().nodes[&id];
             let compiled = self.graph.compiled(&id);
+            let argument = |index: u32| self.graph.id_at(index).clone();
             if node.param.is_some() && !self.params.values().contains_key(&id) {
                 if required {
                     readiness.missing.insert(id);
@@ -246,27 +249,28 @@ impl<M: ModelDefinition> Scenario<M> {
             {
                 readiness.conditional = true;
                 let (selector, alternatives) = compiled
-                    .argument_nodes
+                    .arguments
                     .split_first()
                     .expect("conditional has a selector");
+                let selector = argument(*selector);
                 stack.push((selector.clone(), required));
                 let source = self
                     .params
                     .values()
-                    .get(selector)
+                    .get(&selector)
                     .map(|param| &param.value)
                     .or_else(|| {
                         self.graph
-                            .compiled(selector)
+                            .compiled(&selector)
                             .constant
                             .as_ref()
                             .map(|(value, _)| value)
                     });
                 if let Some(value) = source {
-                    stack.push((alternatives[select(value)?].clone(), required));
+                    stack.push((argument(alternatives[select(value)?]), required));
                 } else {
                     readiness.unresolved_conditionals.insert(id);
-                    stack.extend(alternatives.iter().cloned().map(|id| (id, false)));
+                    stack.extend(alternatives.iter().map(|&index| (argument(index), false)));
                 }
             } else {
                 stack.extend(node.dependencies.iter().cloned().map(|id| (id, required)));
@@ -466,58 +470,6 @@ target_tuples!(
     (A:0, B:1, C:2, D:3, E:4, F:5)
 );
 
-pub(super) struct RuntimeCache {
-    partitions: BTreeMap<ModelLineageId, Arc<Cache>>,
-    insertion_order: VecDeque<(ModelLineageId, CacheKey)>,
-    capacity: usize,
-}
-
-impl RuntimeCache {
-    pub(super) fn new(capacity: usize) -> Self {
-        Self {
-            partitions: BTreeMap::new(),
-            insertion_order: VecDeque::new(),
-            capacity,
-        }
-    }
-
-    pub(super) fn get(&self, lineage: ModelLineageId, key: &CacheKey) -> Option<&Cached> {
-        self.partitions.get(&lineage)?.get(key)
-    }
-
-    pub(super) fn insert(&mut self, lineage: ModelLineageId, computed: Cache) -> Vec<Cached> {
-        let mut discarded = Vec::new();
-        let partition = Arc::make_mut(self.partitions.entry(lineage).or_default());
-        for (key, value) in computed {
-            if let std::collections::btree_map::Entry::Vacant(entry) = partition.entry(key) {
-                self.insertion_order
-                    .push_back((lineage, entry.key().clone()));
-                entry.insert(value);
-            } else {
-                discarded.push(value);
-            }
-        }
-        while self.insertion_order.len() > self.capacity {
-            let (lineage, key) = self
-                .insertion_order
-                .pop_front()
-                .expect("cache exceeds capacity");
-            let partition = Arc::make_mut(
-                self.partitions
-                    .get_mut(&lineage)
-                    .expect("cache partition exists"),
-            );
-            if let Some(value) = partition.remove(&key) {
-                discarded.push(value);
-            }
-            if partition.is_empty() {
-                self.partitions.remove(&lineage);
-            }
-        }
-        discarded
-    }
-}
-
 /// Compiles and evaluates immutable scenarios, with an engine-owned cache.
 /// An engine has no active scenario. A new engine provides an empty cache
 /// against which an existing scenario can be evaluated independently.
@@ -564,7 +516,7 @@ impl Engine {
     pub fn cached_entry_count(&self) -> Result<usize> {
         self.cache
             .lock()
-            .map(|cache| cache.insertion_order.len())
+            .map(|cache| cache.len())
             .map_err(|_| state("cache lock poisoned"))
     }
 
@@ -805,7 +757,7 @@ impl Engine {
             .cache
             .lock()
             .map_err(|_| state("cache lock poisoned"))?;
-        let capacity = cache.capacity;
+        let capacity = cache.capacity();
         let previous = std::mem::replace(&mut *cache, RuntimeCache::new(capacity));
         drop(cache);
         drop(previous);
@@ -834,7 +786,7 @@ impl Engine {
         request: RunRequest,
         settings: ExecutionSettings,
         retention: Retention,
-        cache: Option<Arc<Cache>>,
+        cache: Option<Arc<Partition>>,
     ) -> Result<Prepared> {
         if let Retention::Selected(ids) = &retention
             && let Some(id) = ids
@@ -864,23 +816,22 @@ impl Engine {
         Ok(execution)
     }
 
-    pub(super) fn capture_cache(&self, lineage: ModelLineageId) -> Result<Option<Arc<Cache>>> {
+    fn capture_cache(&self, lineage: ModelLineageId) -> Result<Option<Arc<Partition>>> {
         Ok(self
             .cache
             .lock()
             .map_err(|_| state("cache lock poisoned"))?
-            .partitions
-            .get(&lineage)
+            .partition(lineage)
             .cloned())
     }
 
-    pub(super) fn store_cache(&self, lineage: ModelLineageId, computed: Cache) -> Result<()> {
+    fn store_cache(&self, lineage: ModelLineageId, computed: Vec<Keyed>) -> Result<()> {
         if !computed.is_empty() {
             let mut cache = self
                 .cache
                 .lock()
                 .map_err(|_| state("cache lock poisoned"))?;
-            if cache.capacity != 0 {
+            if cache.capacity() != 0 {
                 let discarded = cache.insert(lineage, computed);
                 drop(cache);
                 drop(discarded);

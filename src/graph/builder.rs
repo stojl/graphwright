@@ -234,7 +234,7 @@ impl GraphBuilder {
         if definition.is_empty() {
             return Err(build("module definition identity must be nonempty"));
         }
-        let id = ModuleId(child_id("", 'm', key));
+        let id = ModuleId::new(child_id("", 'm', key));
         self.modules.insert(
             id.clone(),
             ModuleDescription {
@@ -329,7 +329,7 @@ impl GraphBuilder {
         let depth = parent.depth + 1;
         self.check_depth(depth, &child_path(&parent.path, name))?;
         let path = self.check_child(parent, key, name, "module")?;
-        let id = ModuleId(child_id(parent.id.as_str(), 'm', key));
+        let id = ModuleId::new(child_id(parent.id.as_str(), 'm', key));
         let owner = self.modules.get_mut(&parent.id).unwrap();
         owner.entries.insert(name.into(), Entry::Module(id.clone()));
         if let Some(members) = &mut owner.members {
@@ -496,7 +496,7 @@ impl GraphBuilder {
             .or_default()
             .insert(name.into());
         Ok(self.push(Pending::Port(PendingPort {
-            id: PortId(child_id(module.id.as_str(), 'p', name)),
+            id: PortId::new(child_id(module.id.as_str(), 'p', name)),
             path,
             module: module.id.clone(),
             name: name.into(),
@@ -515,7 +515,7 @@ impl GraphBuilder {
         public: bool,
     ) -> Result<Node<T>> {
         let path = self.check_child(module, key, name, "alias")?;
-        let id = PortId(child_id(module.id.as_str(), 'a', key));
+        let id = PortId::new(child_id(module.id.as_str(), 'a', key));
         self.modules
             .get_mut(&module.id)
             .unwrap()
@@ -635,7 +635,7 @@ impl GraphBuilder {
             Source::Computed => "computation",
         };
         let path = self.check_child(module, key, name, kind)?;
-        let id = NodeId(child_id(module.id.as_str(), 'n', key));
+        let id = NodeId::new(child_id(module.id.as_str(), 'n', key));
         let (entry, param, default, constant) = match source {
             Source::Computed => (Entry::Computation(id.clone()), None, None, None),
             Source::Param(param, default) => (Entry::Param(id.clone()), Some(param), default, None),
@@ -909,17 +909,17 @@ impl GraphBuilder {
         let mut descriptions = BTreeMap::new();
         let mut locations = BTreeMap::new();
         let mut ports = BTreeMap::new();
-        let mut nodes = BTreeMap::new();
-        let by_slot: Vec<_> = resolved
+        let mut operands = HashMap::new();
+        let mut nodes = HashMap::new();
+        let slot_ids: Vec<_> = resolved
             .iter()
             .map(|&index| resolved_id(&self.entries, index).clone())
             .collect();
-        let mut by_id = BTreeMap::new();
 
         for (index, typed) in self.entries.iter().enumerate() {
             let codec = self.registry.codecs.get(&typed.type_id).cloned();
             let schema = codec.as_ref().map(|codec| codec.schema.clone());
-            let id = &by_slot[index];
+            let id = &slot_ids[index];
             match &typed.entry {
                 Pending::Port(port) => {
                     let binding = match &self.entries[port.binding.unwrap()].entry {
@@ -977,7 +977,7 @@ impl GraphBuilder {
                                 metadata.incoming.push(port.id.clone());
                             }
                         }
-                        let (params, descriptor) = resolve_argument(argument, &by_slot);
+                        let (params, descriptor) = resolve_argument(argument, &slot_ids);
                         argument_nodes.extend(params.iter().cloned());
                         metadata.arguments.push(descriptor);
                     }
@@ -1008,17 +1008,19 @@ impl GraphBuilder {
                         ))
                     });
                     descriptions.insert(id.clone(), metadata);
-                    by_id.insert(id.clone(), index);
+                    operands.insert(id.clone(), argument_nodes);
                     nodes.insert(
                         id.clone(),
                         CompiledNode {
+                            slot: index,
+                            id_hash: stable_hash(id),
                             type_id: typed.type_id,
                             codec,
                             default: node.default.clone(),
                             constant: node.constant.clone().map(|value| (value, occurrence())),
                             operation: node.operation.clone(),
                             signature,
-                            argument_nodes,
+                            arguments: Vec::new(),
                         },
                     );
                 }
@@ -1026,8 +1028,18 @@ impl GraphBuilder {
         }
 
         let (order, consumers) = topological(&descriptions, &locations)?;
+        let by_id: HashMap<_, _> = order.iter().cloned().zip(0..).collect();
+        let nodes = order
+            .iter()
+            .map(|id| {
+                let mut node = nodes.remove(id).expect("ordered node is compiled");
+                node.arguments = operands[id].iter().map(|id| by_id[id]).collect();
+                node
+            })
+            .collect();
+        let by_slot = slot_ids.iter().map(|id| by_id[id]).collect();
         let mut description = Description {
-            revision: GraphRevision(String::new()),
+            revision: GraphRevision::new(String::new()),
             build: build_version,
             build_identity: self.build_identity,
             resource_context: self.context.identity(),
@@ -1048,6 +1060,13 @@ impl GraphBuilder {
             registry: self.registry,
         })))
     }
+}
+
+fn stable_hash(id: &NodeId) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn encode_source(value: &Erased, codec: Option<&ErasedCodec>) -> (Option<Json>, Option<String>) {

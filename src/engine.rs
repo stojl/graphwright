@@ -1,10 +1,12 @@
 //! Immutable scenarios and demand-driven execution.
 
+mod cache;
 mod context;
 mod execution;
 pub(crate) mod history;
 mod reconcile;
 mod reuse;
+mod run;
 mod scenario;
 mod scope;
 mod snapshots;

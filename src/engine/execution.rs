@@ -1,24 +1,23 @@
-use super::reuse::Pinned;
-use super::scope::{Interrupted, ScopedRun, WorkClaim};
 use super::{
     ExecutionId, IdentityMigration, InvalidationGeneration, ModelLineageId, ModuleUpgrade,
     ScenarioId, SourceKind, SourceOrigin,
-    scenario::{ParamMigrationHistory, ParamState, ParamValue},
+    cache::Partition,
+    reuse::Pinned,
+    run::{Detail, Keyed, Run, Visit},
+    scenario::{ParamMigrationHistory, ParamState},
+    scope::{Interrupted, ScopedRun},
 };
-use crate::identity::occurrence;
 use crate::{
     Graph, Node, NodeId, Result, Value,
     audit::{self, Comparators, Comparison, Report, RunComparison, ValueComparison},
-    graph::{
-        Computation, ComputedValue, Description, Diagnostic, GraphRevision, GraphRevisionId,
-        OperationFailure, OperationSignature,
-    },
+    graph::{Description, Diagnostic, GraphRevision, GraphRevisionId},
     query,
     value::{Erased, downcast},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime},
@@ -444,107 +443,199 @@ fn value_fingerprint(
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
-#[derive(Clone)]
-pub(super) struct Cached {
-    pub(super) value: Erased,
-    pub(super) provenance: Provenance,
-    diagnostics: Vec<Diagnostic>,
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
-pub(super) struct CacheKey {
-    node: NodeId,
-    operation: Arc<OperationSignature>,
-    dependencies: Vec<DependencyRevision>,
-    context: Arc<str>,
-    resource_context: Option<Uuid>,
-    generation: InvalidationGeneration,
-    selected_branch: Option<usize>,
-}
-
-/// One cache per model lineage. Every entry is validated by its complete key.
-pub(super) type Cache = BTreeMap<CacheKey, Cached>;
-
-impl CacheKey {
-    pub(super) fn new(
-        graph: &Graph,
-        id: &NodeId,
-        context: &Arc<str>,
-        generation: InvalidationGeneration,
-        selected_branch: Option<usize>,
-        dependencies: Vec<DependencyRevision>,
-    ) -> Self {
-        Self {
-            node: id.clone(),
-            operation: graph
-                .compiled(id)
-                .signature
-                .as_ref()
-                .expect("computed node has an operation signature")
-                .clone(),
-            dependencies,
-            context: context.clone(),
-            resource_context: graph.description().resource_context,
-            generation,
-            selected_branch,
-        }
-    }
-}
-
 /// Values and audit records from one immutable graph/scenario pair.
 #[derive(Clone)]
-pub struct Execution {
+pub struct Execution(Arc<Completed>);
+
+struct Completed {
     graph: Graph,
-    pub(super) observed: Arc<Snapshot>,
-    full_evidence: Arc<OnceLock<Arc<Snapshot>>>,
-    archive: Arc<OnceLock<Arc<Snapshot>>>,
-    values: Arc<BTreeMap<NodeId, Erased>>,
-    errors: Arc<BTreeMap<NodeId, Erased>>,
-    pub(super) reuse_evidence: Option<Arc<Cache>>,
+    /// The run's own fields. Node records are derived on first inspection.
+    header: Snapshot,
+    /// Outcomes of the demanded nodes, sorted by node index.
+    visits: Vec<Visit>,
+    values: BTreeMap<u32, Erased>,
+    migrations: Arc<ParamMigrationHistory>,
+    /// Sorted by node index.
+    reuse_evidence: Vec<(u32, Keyed)>,
+    /// Records of the demanded nodes only.
+    demanded: OnceLock<Snapshot>,
+    evidence: OnceLock<Snapshot>,
+    archive: OnceLock<Snapshot>,
 }
 
 impl Execution {
     pub fn id(&self) -> ExecutionId {
-        ExecutionId(self.observed.id)
+        ExecutionId(self.0.header.id)
     }
 
     pub fn scenario_id(&self) -> ScenarioId {
-        ScenarioId(self.observed.scenario)
+        ScenarioId(self.0.header.scenario)
     }
 
     pub fn graph(&self) -> &Graph {
-        &self.graph
-    }
-    /// Recorded outcomes and provenance, without encoding retained contents.
-    pub fn evidence(&self) -> &Snapshot {
-        self.evidence_arc()
+        &self.0.graph
     }
 
-    fn evidence_arc(&self) -> &Arc<Snapshot> {
-        if self.observed.records.len() == self.graph.order().len() {
-            return &self.observed;
+    /// The run's identity and settings, without node records.
+    pub(super) fn header(&self) -> &Snapshot {
+        &self.0.header
+    }
+
+    pub(super) fn visit(&self, index: u32) -> Option<&Visit> {
+        let visits = &self.0.visits;
+        let position = visits.binary_search_by_key(&index, |visit| visit.index);
+        position.ok().map(|position| &visits[position])
+    }
+
+    pub(super) fn realization(&self, index: u32) -> Option<&Keyed> {
+        let evidence = &self.0.reuse_evidence;
+        let position = evidence.binary_search_by_key(&index, |(index, _)| *index);
+        position.ok().map(|position| &evidence[position].1)
+    }
+
+    /// Recorded outcomes and provenance, without encoding retained contents.
+    pub fn evidence(&self) -> &Snapshot {
+        if self.0.visits.len() == self.graph().order().len() {
+            return self.demanded();
         }
-        // Per-target completions retain only visited records until an
-        // inspection needs the full graph's evidence, including skipped nodes.
-        self.full_evidence.get_or_init(|| {
-            let mut snapshot = (*self.observed).clone();
-            fill_skipped(&mut snapshot, &self.graph);
-            Arc::new(snapshot)
-        })
+        // Runs of single targets keep only the nodes they visited until an
+        // inspection needs the full graph, including skipped nodes.
+        self.0.evidence.get_or_init(|| self.full_snapshot())
+    }
+
+    fn demanded(&self) -> &Snapshot {
+        self.0.demanded.get_or_init(|| self.demanded_snapshot())
+    }
+
+    fn demanded_snapshot(&self) -> Snapshot {
+        let mut snapshot = self.0.header.clone();
+        snapshot.records = self
+            .0
+            .visits
+            .iter()
+            .map(|visit| {
+                let id = self.graph().id_at(visit.index);
+                (id.clone(), self.describe(visit))
+            })
+            .collect();
+        snapshot.unavailable_producers = snapshot.external_producer_ids();
+        snapshot
+    }
+
+    fn full_snapshot(&self) -> Snapshot {
+        let mut snapshot = match self.0.demanded.get() {
+            Some(demanded) => demanded.clone(),
+            None => self.demanded_snapshot(),
+        };
+        if snapshot.records.len() < self.graph().order().len() {
+            for id in self.graph().order() {
+                snapshot
+                    .records
+                    .entry(id.clone())
+                    .or_insert_with(|| record(Outcome::Skipped));
+            }
+        }
+        snapshot
+    }
+
+    fn describe(&self, visit: &Visit) -> NodeRecord {
+        let graph = self.graph();
+        let id = graph.id_at(visit.index);
+        let own = |version| Provenance {
+            execution: self.0.header.id,
+            graph: self.0.header.graph.revision.clone(),
+            graph_revision_id: self.0.header.graph_revision_id,
+            scenario: self.0.header.scenario,
+            value_revision: version,
+            dependencies: Vec::new(),
+            dependency_producers: Vec::new(),
+        };
+        let mut record = NodeRecord {
+            duration: visit.duration,
+            invalidation_generation: visit.generation,
+            selected_branch: visit.branch.map(|arm| arm as usize),
+            ..record(visit.outcome)
+        };
+        if graph.node_at(visit.index).operation.is_some() {
+            record.actual_dependencies = graph
+                .node_at(visit.index)
+                .operands(visit.branch)
+                .map(|index| graph.id_at(index).clone())
+                .collect();
+        }
+        match &visit.detail {
+            Detail::Computed(origin) => {
+                record.provenance = Some(origin.provenance.clone());
+                record.diagnostics = origin.diagnostics.clone();
+            }
+            Detail::Param(history) => {
+                record.provenance = visit.version.map(own);
+                record.source_history = history.clone();
+            }
+            Detail::None => {
+                record.provenance = visit.version.map(own);
+                if visit.outcome == Outcome::Constant {
+                    record.source_history = Arc::from([SourceOrigin {
+                        node: id.clone(),
+                        scenario: None,
+                        value_revision: visit.version,
+                        kind: SourceKind::Constant(graph.revision_id()),
+                    }]);
+                }
+            }
+            Detail::Failed(error) => {
+                record.error = Some(error.message.clone());
+                record.error_type = error.rust_type.map(str::to_owned);
+                record.error_sources = error.sources.clone();
+            }
+            Detail::Blocked(causes) => {
+                record.blocked_by = causes
+                    .iter()
+                    .map(|&index| graph.id_at(index).clone())
+                    .collect();
+                record.blocked_by.sort_unstable();
+            }
+        }
+        if record.provenance.is_none() && graph.node_at(visit.index).operation.is_some() {
+            record.observations = graph
+                .node_at(visit.index)
+                .operands(visit.branch)
+                .filter_map(|index| {
+                    let visit = self.visit(index)?;
+                    Some(Observation {
+                        node: graph.id_at(index).clone(),
+                        value_revision: visit.version?,
+                        producer: visit.producer(self.0.header.id),
+                    })
+                })
+                .collect();
+        }
+        if let Some(history) = self.0.migrations.get(id) {
+            record.source_history = history
+                .iter()
+                .map(|origin| SourceOrigin {
+                    node: origin.source.clone(),
+                    scenario: None,
+                    value_revision: None,
+                    kind: SourceKind::OfflineMigration(origin.kind),
+                })
+                .chain(record.source_history.iter().cloned())
+                .collect();
+        }
+        record
     }
 
     /// Materialize a portable snapshot from pinned values and errors. The result
     /// is shared by clones of this execution. Export never demands a node.
     pub fn archive(&self) -> &Snapshot {
-        self.archive_snapshot()
-    }
-
-    fn archive_snapshot(&self) -> &Arc<Snapshot> {
-        self.archive.get_or_init(|| {
-            let mut snapshot = (*self.observed).clone();
-            fill_skipped(&mut snapshot, &self.graph);
-            for (id, value) in self.values.iter() {
-                let Some(codec) = &self.graph.compiled(id).codec else {
+        self.0.archive.get_or_init(|| {
+            let mut snapshot = match self.0.evidence.get() {
+                Some(evidence) => evidence.clone(),
+                None => self.full_snapshot(),
+            };
+            for (&index, value) in &self.0.values {
+                let id = self.graph().id_at(index);
+                let Some(codec) = &self.graph().node_at(index).codec else {
                     continue;
                 };
                 let record = snapshot
@@ -569,17 +660,27 @@ impl Execution {
                 }
             }
             self.encode_errors(&mut snapshot);
-            Arc::new(snapshot)
+            snapshot
+        })
+    }
+
+    /// The typed errors of failed operations.
+    fn errors(&self) -> impl Iterator<Item = (&NodeId, &Erased)> {
+        self.0.visits.iter().filter_map(|visit| {
+            let Detail::Failed(error) = &visit.detail else {
+                return None;
+            };
+            Some((self.graph().id_at(visit.index), error.diagnostic.as_ref()?))
         })
     }
 
     fn encode_errors(&self, snapshot: &mut Snapshot) {
-        for (id, error) in self.errors.iter() {
+        for (id, error) in self.errors() {
             let record = snapshot
                 .records
                 .get_mut(id)
                 .expect("retained error has record");
-            if let Some(codec) = self.graph.codec(error.as_ref().type_id()) {
+            if let Some(codec) = self.graph().codec(error.as_ref().type_id()) {
                 match codec.encode(error) {
                     Ok(details) => record.error_details = Some(details),
                     Err(error) => record.error_encoding_error = Some(error.to_string()),
@@ -591,36 +692,37 @@ impl Execution {
     }
 
     pub fn record<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&NodeRecord> {
-        Ok(self.record_id(self.graph.node_id(node)?))
-    }
-
-    fn record_id(&self, id: &NodeId) -> &NodeRecord {
         static SKIPPED: OnceLock<NodeRecord> = OnceLock::new();
-        self.observed
+        let id = self.graph().node_id(node)?;
+        let snapshot = self.0.evidence.get().unwrap_or_else(|| self.demanded());
+        Ok(snapshot
             .records
             .get(id)
-            .unwrap_or_else(|| SKIPPED.get_or_init(|| record(Outcome::Skipped)))
+            .unwrap_or_else(|| SKIPPED.get_or_init(|| record(Outcome::Skipped))))
     }
 
     pub fn outcome<T: Value>(&self, node: impl Into<Node<T>>) -> Result<ResultState> {
-        let id = self.graph.node_id(node)?;
-        Ok(self.result_state(id))
+        Ok(self.result_state(self.index(node)?))
     }
 
-    fn result_state(&self, id: &NodeId) -> ResultState {
-        match self.record_id(id).outcome {
-            Outcome::Skipped => ResultState::NotRequested,
-            Outcome::MissingParam => ResultState::MissingParam,
-            Outcome::Failed => ResultState::Failed,
-            Outcome::Blocked => ResultState::Blocked,
-            _ if self.values.contains_key(id) => ResultState::Ready,
+    fn index<T: Value>(&self, node: impl Into<Node<T>>) -> Result<u32> {
+        self.graph().node_index(node)
+    }
+
+    fn result_state(&self, index: u32) -> ResultState {
+        match self.visit(index).map(|visit| visit.outcome) {
+            None | Some(Outcome::Skipped) => ResultState::NotRequested,
+            Some(Outcome::MissingParam) => ResultState::MissingParam,
+            Some(Outcome::Failed) => ResultState::Failed,
+            Some(Outcome::Blocked) => ResultState::Blocked,
+            _ if self.0.values.contains_key(&index) => ResultState::Ready,
             _ => ResultState::Unavailable,
         }
     }
 
     pub fn is_for<M: super::ModelDefinition>(&self, scenario: &super::Scenario<M>) -> bool {
         self.scenario_id() == scenario.id()
-            && self.observed.graph_revision_id == scenario.graph().revision_id()
+            && self.0.header.graph_revision_id == scenario.graph().revision_id()
     }
 
     pub fn get<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&T> {
@@ -636,31 +738,41 @@ impl Execution {
             .map_err(|_| query("retained result type mismatch"))
     }
 
+    fn path(&self, index: u32) -> &str {
+        &self.graph().description().nodes[self.graph().id_at(index)].path
+    }
+
     fn retained_value<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&Erased> {
-        let id = self.graph.node_id(node)?;
-        self.values
-            .get(id)
+        let index = self.index(node)?;
+        self.0
+            .values
+            .get(&index)
             .ok_or_else(|| crate::Error::ResultUnavailable {
-                path: self.graph.description().nodes[id].path.clone(),
-                state: self.result_state(id),
+                path: self.path(index).into(),
+                state: self.result_state(index),
             })
     }
 
     pub(super) fn set_saved_model(&mut self, model: super::SavedRun) {
-        Arc::get_mut(&mut self.observed)
+        Arc::get_mut(&mut self.0)
+            .filter(|run| run.demanded.get().is_none() && run.evidence.get().is_none())
             .expect("record the saved model before sharing the execution")
+            .header
             .saved_model = Some(model);
     }
 
     /// Return the original domain error for a failed fallible node.
     pub fn error<E: Value, T: Value>(&self, node: impl Into<Node<T>>) -> Result<&E> {
-        let id = self.graph.node_id(node)?;
-        downcast(self.errors.get(id).ok_or_else(|| {
-            query(format!(
-                "{} has no typed execution error",
-                self.graph.description().nodes[id].path,
-            ))
-        })?)
+        let index = self.index(node)?;
+        let error = match self.visit(index).map(|visit| &visit.detail) {
+            Some(Detail::Failed(error)) => error.diagnostic.as_ref(),
+            _ => None,
+        };
+        downcast(
+            error.ok_or_else(|| {
+                query(format!("{} has no typed execution error", self.path(index)))
+            })?,
+        )
     }
 
     pub fn compare(&self, candidate: &Self) -> Result<Report> {
@@ -671,20 +783,19 @@ impl Execution {
         let baseline = self.comparison_evidence();
         let next = candidate.comparison_evidence();
         audit::compare(&baseline, &next, options, |id, _| {
-            let before_type = self.graph.compiled(id).type_id;
-            let after_type = candidate.graph.compiled(id).type_id;
-            let compare = Comparators::for_type(options.comparators, after_type);
-            if before_type == after_type
+            let nodes = [self, candidate].map(|run| run.graph().compiled(id));
+            let values = self.value_of(id).zip(candidate.value_of(id));
+            let compare = Comparators::for_type(options.comparators, nodes[1].type_id);
+            if nodes[0].type_id == nodes[1].type_id
                 && let Some(compare) = compare
-                && let Some((a, b)) = self.values.get(id).zip(candidate.values.get(id))
+                && let Some((a, b)) = values
             {
                 return compare(a, b).map(Some);
             }
-            let codecs = [&self.graph, &candidate.graph].map(|g| g.compiled(id).codec.as_ref());
-            let [Some(before_codec), Some(codec)] = codecs else {
+            let [Some(before_codec), Some(codec)] = nodes.map(|node| node.codec.as_ref()) else {
                 return Ok(None);
             };
-            let Some((before, after)) = self.values.get(id).zip(candidate.values.get(id)) else {
+            let Some((before, after)) = values else {
                 return Ok(None);
             };
             if before_codec.schema != codec.schema {
@@ -701,13 +812,17 @@ impl Execution {
         })
     }
 
-    fn comparison_evidence(&self) -> Arc<Snapshot> {
-        if let Some(archive) = self.archive.get() {
-            return archive.clone();
+    fn value_of(&self, id: &NodeId) -> Option<&Erased> {
+        self.0.values.get(&self.graph().index(id)?)
+    }
+
+    fn comparison_evidence(&self) -> Cow<'_, Snapshot> {
+        if let Some(archive) = self.0.archive.get() {
+            return Cow::Borrowed(archive);
         }
-        let mut snapshot = self.evidence_arc().clone();
-        if !self.errors.is_empty() {
-            self.encode_errors(Arc::make_mut(&mut snapshot));
+        let mut snapshot = Cow::Borrowed(self.evidence());
+        if self.errors().next().is_some() {
+            self.encode_errors(snapshot.to_mut());
         }
         snapshot
     }
@@ -716,7 +831,7 @@ impl Execution {
 pub(crate) struct Prepared {
     graph: Graph,
     params: ParamState,
-    cache: Option<Arc<Cache>>,
+    cache: Option<Arc<Partition>>,
     targets: Vec<NodeId>,
     settings: ExecutionSettings,
     context: Arc<str>,
@@ -731,16 +846,15 @@ pub(crate) struct Prepared {
 impl Prepared {
     pub fn new(
         graph: Graph,
-        scenario: ParamState,
+        params: ParamState,
         request: RunRequest,
         settings: ExecutionSettings,
-        cache: Option<Arc<Cache>>,
+        cache: Option<Arc<Partition>>,
     ) -> Result<Self> {
-        let desc = graph.description();
         let targets = match request {
             RunRequest::All => graph.order().to_vec(),
             RunRequest::Nodes(nodes) => {
-                if let Some(id) = nodes.iter().find(|id| !desc.nodes.contains_key(*id)) {
+                if let Some(id) = nodes.iter().find(|id| graph.index(id).is_none()) {
                     return Err(query(format!("unknown node {id}")));
                 }
                 nodes
@@ -749,7 +863,7 @@ impl Prepared {
         let context = settings.cache_context()?;
         Ok(Self {
             graph,
-            params: scenario,
+            params,
             cache,
             targets,
             settings,
@@ -763,464 +877,89 @@ impl Prepared {
         })
     }
 
-    pub fn execute(self) -> (Execution, Cache) {
+    pub fn execute(self) -> (Execution, Vec<Keyed>) {
         match self.run(None) {
             Ok(completed) => completed,
-            Err(_) => unreachable!("a sequential request has no shared work to wait for"),
+            Err(_) => unreachable!("an unscoped request has no shared work to wait for"),
         }
     }
 
     pub(super) fn run(
         self,
         scoped: Option<&ScopedRun<'_>>,
-    ) -> std::result::Result<(Execution, Cache), Interrupted> {
-        let graph = &self.graph;
-        let scenario = &self.params;
+    ) -> std::result::Result<(Execution, Vec<Keyed>), Interrupted> {
+        let started_at = SystemTime::now();
         let instant = Instant::now();
-        let mut run = Run {
-            snapshot: Snapshot {
-                format_version: SNAPSHOT_FORMAT,
-                id: occurrence(),
-                graph: graph.description_arc(),
-                graph_revision_id: graph.revision_id(),
-                lineage: Some(scenario.lineage()),
-                scenario: scenario.revision(),
-                started_at: SystemTime::now(),
-                duration: Duration::ZERO,
-                engine_version: env!("CARGO_PKG_VERSION").into(),
-                saved_model: None,
-                settings: self.settings,
-                requested: self.targets.clone(),
-                unavailable_producers: BTreeSet::new(),
-                migrations: self.migrations.to_vec(),
-                module_migrations: self.module_migrations.to_vec(),
-                identity_migrations: self.identity_migrations.to_vec(),
-                records: BTreeMap::new(),
-            },
-            values: BTreeMap::new(),
-            errors: BTreeMap::new(),
-            computed: BTreeMap::new(),
-            context: self.context,
-            retained: self.retained.as_deref(),
-            reuse_evidence: self.retained.as_ref().map(|_| Cache::new()),
-            scoped,
-        };
-
-        for target in &self.targets {
-            run.demand(target, graph, scenario, self.cache.as_deref())?;
-        }
-        for (id, history) in self.param_migration_history.iter() {
-            if let Some(record) = run.snapshot.records.get_mut(id) {
-                record.source_history = history
-                    .iter()
-                    .map(|origin| SourceOrigin {
-                        node: origin.source.clone(),
-                        scenario: None,
-                        value_revision: None,
-                        kind: SourceKind::OfflineMigration(origin.kind),
-                    })
-                    .chain(record.source_history.iter().cloned())
-                    .collect();
-            }
-        }
-        run.snapshot.unavailable_producers = run.snapshot.external_producer_ids();
-        match self.retention {
-            Retention::Targets | Retention::Selected(_) => {
-                let targets: BTreeSet<_> = self.targets.iter().collect();
-                run.values.retain(|id, _| {
-                    targets.contains(id)
-                        || matches!(&self.retention, Retention::Selected(ids) if ids.contains(id))
-                });
-            }
-            Retention::All => {}
-            Retention::Evidence => run.values.clear(),
-        }
-        if scoped.is_none() {
-            fill_skipped(&mut run.snapshot, graph);
-        }
-        run.snapshot.duration = instant.elapsed();
-        let execution = Execution {
-            graph: graph.clone(),
-            observed: Arc::new(run.snapshot),
-            full_evidence: Arc::default(),
-            archive: Arc::default(),
-            values: Arc::new(run.values),
-            errors: Arc::new(run.errors),
-            reuse_evidence: run.reuse_evidence.map(Arc::new),
-        };
-        Ok((execution, run.computed))
-    }
-}
-
-fn fill_skipped(snapshot: &mut Snapshot, graph: &Graph) {
-    if snapshot.records.len() == graph.order().len() {
-        return;
-    }
-    for id in graph.order() {
-        snapshot
-            .records
-            .entry(id.clone())
-            .or_insert_with(|| record(Outcome::Skipped));
-    }
-}
-
-struct Run<'a> {
-    snapshot: Snapshot,
-    values: BTreeMap<NodeId, Erased>,
-    errors: BTreeMap<NodeId, Erased>,
-    computed: Cache,
-    context: Arc<str>,
-    retained: Option<&'a Pinned>,
-    reuse_evidence: Option<Cache>,
-    scoped: Option<&'a ScopedRun<'a>>,
-}
-
-enum Work<'a> {
-    Demand(&'a NodeId),
-    Select(&'a NodeId),
-    Apply(&'a NodeId, Option<usize>),
-}
-
-impl Run<'_> {
-    fn demand(
-        &mut self,
-        target: &NodeId,
-        graph: &Graph,
-        scenario: &ParamState,
-        cache: Option<&Cache>,
-    ) -> std::result::Result<(), Interrupted> {
-        let mut stack = vec![Work::Demand(target)];
-        while let Some(work) = stack.pop() {
-            if self.scoped.is_some_and(|run| run.scope.is_superseded()) {
-                return Err(Interrupted::Superseded);
-            }
-            let (id, mut record) = match work {
-                Work::Demand(id) => {
-                    if self.snapshot.records.contains_key(id) {
-                        continue;
-                    }
-                    let compiled = graph.compiled(id);
-                    let record = if let Some(param) = scenario.values().get(id) {
-                        self.param(id, param)
-                    } else if let Some((value, version)) = &compiled.constant {
-                        self.values.insert(id.clone(), value.clone());
-                        NodeRecord {
-                            provenance: Some(self.provenance(*version, Vec::new())),
-                            source_history: Arc::from([SourceOrigin {
-                                node: id.clone(),
-                                scenario: None,
-                                value_revision: Some(*version),
-                                kind: SourceKind::Constant(graph.revision_id()),
-                            }]),
-                            ..record(Outcome::Constant)
-                        }
-                    } else if let Some(operation) = &compiled.operation {
-                        let nodes = &compiled.argument_nodes;
-                        match operation {
-                            Computation::Apply(_) => {
-                                stack.push(Work::Apply(id, None));
-                                stack.extend(nodes.iter().rev().map(Work::Demand));
-                            }
-                            Computation::Conditional(_) => {
-                                stack.push(Work::Select(id));
-                                stack.push(Work::Demand(&nodes[0]));
-                            }
-                        }
-                        continue;
-                    } else {
-                        record(Outcome::MissingParam)
-                    };
-                    (id, record)
-                }
-                Work::Select(id) => {
-                    let compiled = graph.compiled(id);
-                    let selector = &compiled.argument_nodes[0];
-                    let dependencies = std::slice::from_ref(selector);
-                    if let Some(blocked) = self.blocked(dependencies) {
-                        (id, blocked)
-                    } else {
-                        let Some(Computation::Conditional(select)) = &compiled.operation else {
-                            unreachable!("only conditionals select branches");
-                        };
-                        let recorded = self.retained.and_then(|pins| pins.branches.get(id));
-                        let choice = match recorded {
-                            Some(&arm) => Ok(arm),
-                            None => {
-                                if let Some(scoped) = self.scoped {
-                                    (scoped.started)(id);
-                                }
-                                select(&self.values[selector])
-                            }
-                        };
-                        match choice {
-                            Ok(index) => {
-                                stack.push(Work::Apply(id, Some(index)));
-                                stack.push(Work::Demand(&compiled.argument_nodes[index + 1]));
-                                continue;
-                            }
-                            Err(error) => (
-                                id,
-                                NodeRecord {
-                                    error: Some(error.to_string()),
-                                    actual_dependencies: dependencies.to_vec(),
-                                    ..record(Outcome::Failed)
-                                },
-                            ),
-                        }
-                    }
-                }
-                Work::Apply(id, branch) => {
-                    let nodes = &graph.compiled(id).argument_nodes;
-                    let active;
-                    let dependencies = if let Some(index) = branch {
-                        active = [nodes[0].clone(), nodes[index + 1].clone()];
-                        &active[..]
-                    } else {
-                        nodes
-                    };
-                    (
-                        id,
-                        self.compute(
-                            id,
-                            dependencies,
-                            branch,
-                            graph,
-                            cache,
-                            scenario.generation(id),
-                        )?,
-                    )
-                }
-            };
-            if graph.compiled(id).operation.is_some() {
-                record.invalidation_generation = Some(scenario.generation(id));
-            }
-            if record.provenance.is_none() {
-                record.observations = record
-                    .actual_dependencies
-                    .iter()
-                    .filter_map(|dependency| {
-                        let origin = self.snapshot.records.get(dependency)?.provenance.as_ref()?;
-                        Some(Observation {
-                            node: dependency.clone(),
-                            value_revision: origin.value_revision,
-                            producer: origin.execution,
-                        })
-                    })
-                    .collect();
-            }
-            self.snapshot.records.insert(id.clone(), record);
-        }
-        Ok(())
-    }
-
-    fn provenance(
-        &self,
-        value_revision: Uuid,
-        dependencies: Vec<DependencyRevision>,
-    ) -> Provenance {
-        Provenance {
-            execution: self.snapshot.id,
-            graph: self.snapshot.graph.revision.clone(),
-            graph_revision_id: self.snapshot.graph_revision_id,
-            scenario: self.snapshot.scenario,
-            value_revision,
-            dependency_producers: dependencies
-                .iter()
-                .map(|dependency| {
-                    self.snapshot.records[&dependency.node]
-                        .provenance
-                        .as_ref()
-                        .expect("ready dependency has provenance")
-                        .execution
-                })
-                .collect(),
-            dependencies,
-        }
-    }
-
-    fn param(&mut self, id: &NodeId, param: &ParamValue) -> NodeRecord {
-        self.values.insert(id.clone(), param.value.clone());
-        NodeRecord {
-            provenance: Some(self.provenance(param.revision, Vec::new())),
-            source_history: param.history.clone(),
-            ..record(Outcome::Param)
-        }
-    }
-
-    fn blocked(&self, dependencies: &[NodeId]) -> Option<NodeRecord> {
-        let mut blocked_by = BTreeSet::new();
-        for dependency in dependencies {
-            let record = &self.snapshot.records[dependency];
-            match record.outcome {
-                Outcome::Failed | Outcome::MissingParam => {
-                    blocked_by.insert(dependency.clone());
-                }
-                Outcome::Blocked => blocked_by.extend(record.blocked_by.iter().cloned()),
-                _ => {}
-            }
-        }
-        (!blocked_by.is_empty()).then(|| NodeRecord {
-            blocked_by: blocked_by.into_iter().collect(),
-            actual_dependencies: dependencies.to_vec(),
-            ..record(Outcome::Blocked)
-        })
-    }
-
-    fn compute(
-        &mut self,
-        id: &NodeId,
-        dependencies: &[NodeId],
-        selected_branch: Option<usize>,
-        graph: &Graph,
-        cache: Option<&Cache>,
-        generation: InvalidationGeneration,
-    ) -> std::result::Result<NodeRecord, Interrupted> {
-        if let Some(mut blocked) = self.blocked(dependencies) {
-            blocked.selected_branch = selected_branch;
-            return Ok(blocked);
-        }
-
-        let dependencies_at: Vec<_> = dependencies
-            .iter()
-            .map(|dependency| DependencyRevision {
-                node: dependency.clone(),
-                value_revision: self.snapshot.records[dependency]
-                    .provenance
-                    .as_ref()
-                    .unwrap()
-                    .value_revision,
-            })
-            .collect();
-
-        let key = CacheKey::new(
-            graph,
-            id,
+        let index = |id| self.graph.index(id).expect("checked node");
+        let targets: Vec<_> = self.targets.iter().map(index).collect();
+        let mut run = Run::new(
+            &self.graph,
+            &self.params,
             &self.context,
-            generation,
-            selected_branch,
-            dependencies_at,
+            self.cache.as_deref(),
         );
-        if let Some(cached) = self
-            .retained
-            .and_then(|retained| retained.cache.get(&key))
-            .or_else(|| cache.and_then(|cache| cache.get(&key)))
-        {
-            return Ok(self.reused(id, key, cached, dependencies, selected_branch));
-        }
+        run.retained = self.retained.as_deref();
+        run.evidence = self.retained.as_ref().map(|_| Vec::new());
+        run.scoped = scoped;
+        run.demand(&targets)?;
+        let Run {
+            id,
+            mut visits,
+            values,
+            computed,
+            evidence,
+            ..
+        } = run;
 
-        let claim = match self.scoped {
-            Some(scoped) => {
-                match scoped.claim(self.snapshot.lineage.expect("attached scope"), &key) {
-                    WorkClaim::Reuse(cached) => {
-                        return Ok(self.reused(id, key, &cached, dependencies, selected_branch));
-                    }
-                    WorkClaim::Failed(error) => {
-                        return Ok(self.failed(
-                            id,
-                            error,
-                            dependencies,
-                            selected_branch,
-                            Duration::ZERO,
-                        ));
-                    }
-                    WorkClaim::Pending(pending) => return Err(Interrupted::Pending(pending)),
-                    WorkClaim::Execute(claim) => Some(claim),
-                }
+        let kept: Option<BTreeSet<u32>> = match &self.retention {
+            Retention::All => None,
+            Retention::Targets => Some(targets.into_iter().collect()),
+            Retention::Selected(ids) => {
+                Some(targets.into_iter().chain(ids.iter().map(index)).collect())
             }
-            None => None,
+            Retention::Evidence => Some(BTreeSet::new()),
         };
-        let args: Vec<_> = dependencies
+        let values = visits
             .iter()
-            .map(|dependency| &self.values[dependency])
+            .map(|visit| visit.index)
+            .zip(values)
+            .filter(|(index, _)| kept.as_ref().is_none_or(|kept| kept.contains(index)))
+            .filter_map(|(index, value)| Some((index, value?)))
             .collect();
-        if let Some(scoped) = self.scoped {
-            (scoped.started)(id);
-        }
-        let instant = Instant::now();
-        let result = match graph.compiled(id).operation.as_ref().unwrap() {
-            Computation::Apply(operation) => operation(&args),
-            Computation::Conditional(_) => Ok(ComputedValue {
-                value: args[1].clone(),
-                diagnostics: Vec::new(),
-            }),
+        visits.sort_unstable_by_key(|visit| visit.index);
+        let mut reuse_evidence = evidence.unwrap_or_default();
+        reuse_evidence.sort_unstable_by_key(|(index, _)| *index);
+        let header = Snapshot {
+            format_version: SNAPSHOT_FORMAT,
+            id,
+            graph: self.graph.description_arc(),
+            graph_revision_id: self.graph.revision_id(),
+            lineage: Some(self.params.lineage()),
+            scenario: self.params.revision(),
+            started_at,
+            duration: instant.elapsed(),
+            engine_version: env!("CARGO_PKG_VERSION").into(),
+            saved_model: None,
+            settings: self.settings,
+            requested: self.targets,
+            unavailable_producers: BTreeSet::new(),
+            migrations: self.migrations.to_vec(),
+            module_migrations: self.module_migrations.to_vec(),
+            identity_migrations: self.identity_migrations.to_vec(),
+            records: BTreeMap::new(),
         };
-        let duration = instant.elapsed();
-        Ok(match result {
-            Ok(ComputedValue { value, diagnostics }) => {
-                let provenance = self.provenance(occurrence(), key.dependencies.clone());
-                self.values.insert(id.clone(), value.clone());
-                let cached = Cached {
-                    value,
-                    provenance: provenance.clone(),
-                    diagnostics: diagnostics.clone(),
-                };
-                if let Some(evidence) = &mut self.reuse_evidence {
-                    evidence.insert(key.clone(), cached.clone());
-                }
-                if let Some(claim) = claim {
-                    claim.publish(Ok(cached));
-                } else {
-                    self.computed.insert(key, cached);
-                }
-                NodeRecord {
-                    duration,
-                    provenance: Some(provenance),
-                    actual_dependencies: dependencies.to_vec(),
-                    selected_branch,
-                    diagnostics,
-                    ..record(Outcome::Evaluated)
-                }
-            }
-            Err(error) => {
-                if let Some(claim) = claim {
-                    claim.publish(Err(error.clone()));
-                }
-                self.failed(id, error, dependencies, selected_branch, duration)
-            }
-        })
-    }
-
-    fn reused(
-        &mut self,
-        id: &NodeId,
-        key: CacheKey,
-        cached: &Cached,
-        dependencies: &[NodeId],
-        selected_branch: Option<usize>,
-    ) -> NodeRecord {
-        if let Some(evidence) = &mut self.reuse_evidence {
-            evidence.insert(key, cached.clone());
-        }
-        self.values.insert(id.clone(), cached.value.clone());
-        NodeRecord {
-            provenance: Some(cached.provenance.clone()),
-            actual_dependencies: dependencies.to_vec(),
-            selected_branch,
-            diagnostics: cached.diagnostics.clone(),
-            ..record(Outcome::Reused)
-        }
-    }
-
-    fn failed(
-        &mut self,
-        id: &NodeId,
-        error: OperationFailure,
-        dependencies: &[NodeId],
-        selected_branch: Option<usize>,
-        duration: Duration,
-    ) -> NodeRecord {
-        if let Some(diagnostic) = error.diagnostic {
-            self.errors.insert(id.clone(), diagnostic);
-        }
-        NodeRecord {
-            duration,
-            error: Some(error.message),
-            error_type: error.rust_type.map(str::to_owned),
-            error_sources: error.sources,
-            actual_dependencies: dependencies.to_vec(),
-            selected_branch,
-            ..record(Outcome::Failed)
-        }
+        let execution = Execution(Arc::new(Completed {
+            graph: self.graph,
+            header,
+            visits,
+            values,
+            migrations: self.param_migration_history,
+            reuse_evidence,
+            demanded: OnceLock::new(),
+            evidence: OnceLock::new(),
+            archive: OnceLock::new(),
+        }));
+        Ok((execution, computed))
     }
 }
 
