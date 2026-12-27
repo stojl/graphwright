@@ -69,6 +69,19 @@ graphwright diff baseline.json candidate.json
 graphwright graph run.json --format dot --collapse groups
 ```
 
+## Explore a model in Graphwright Studio
+
+Graphwright Studio is a read-only viewer for saved runs. It shows how a model is connected, explains where a value came from, and traces a changed result back to the inputs that differ.
+
+```console
+cargo run --locked --example portfolio -- target/portfolio
+cargo run --locked --release -p graphwright-studio -- target/portfolio/baseline.json target/portfolio/stress.json
+```
+
+Pass one file to explore a run or a graph description, or a baseline and a candidate to compare them. You can also drop files onto the window. The map reads from left to right. Open and close modules with their + and − signs. Select anything to highlight what feeds it and what depends on it, and choose **Only what's connected** to hide the rest. A dashed line is a declared dependency that the run did not read.
+
+Save your own runs with `write_json(execution.archive(), file)`. Evaluate with `Retention::All` to include intermediate values, and give each value type a schema. Studio marks values that were not saved.
+
 ## Bind a UI and restore a saved model
 
 Use the separate `graphwright-egui` adapter. Build a `Host` once for the model. In its render closure, `gw.text(ui, model.price)` renders a text editor and `gw.show_result(ui, model.profit)` requests and displays a current result. Each control takes the `Ui` to draw in, so it works inside any egui container. The host collects demand and submits staged commands after rendering. See the [minimal native example](apps/graphwright-demo/examples/minimal.rs).

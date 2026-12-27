@@ -1,0 +1,15 @@
+[package]
+name = "graphwright-studio"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Read-only viewer for Graphwright models and runs"
+publish = false
+
+[dependencies]
+eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+graphwright = { path = "../.." }
+serde_json = "1"
+
+[dev-dependencies]
+serde = "1"

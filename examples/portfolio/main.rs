@@ -1,6 +1,6 @@
 mod model;
 
-use graphwright::{Engine, Targets};
+use graphwright::{Engine, Targets, engine::Retention, persistence::write_json};
 use model::{AnnualPayment, Basis, GroupSpec, Portfolio, ProjectionYears, Rate, groups};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -90,5 +90,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Observed divergence frontier {:?}",
         stress_diff.first_divergences()
     );
+
+    // Pass a directory to save two runs, with every value, for Graphwright Studio.
+    if let Some(directory) = std::env::args_os().nth(1) {
+        let directory = std::path::PathBuf::from(directory);
+        std::fs::create_dir_all(&directory)?;
+        let engine = Engine::new();
+        for (name, scenario) in [("baseline.json", &initial), ("stress.json", &stress)] {
+            let run = engine.evaluate_with(
+                scenario,
+                Targets::new().with(liability),
+                Default::default(),
+                Retention::All,
+            )?;
+            write_json(run.archive(), std::fs::File::create(directory.join(name))?)?;
+        }
+    }
     Ok(())
 }
