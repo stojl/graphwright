@@ -3,7 +3,6 @@ use graphwright::{
     Error, Execution, Graph, ModelDefinition, Node, NodeId, PublishedValue, Result, Scenario,
     ScenarioId, Value,
     engine::{Provenance, ResultState, ReuseVerifier},
-    persistence::{SavedResult, SavedResults},
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -229,19 +228,6 @@ impl<M: ModelDefinition> View<M> {
             outdated,
             attempt: entry.attempt,
         })
-    }
-
-    /// The published results which this view has for its scenario.
-    pub fn saved_results(&self) -> SavedResults {
-        let nodes = &self.scenario.graph().description().nodes;
-        let results = self.results.iter().filter_map(|(id, entry)| {
-            let Phase::Finished(_, execution) = &entry.phase else {
-                return None;
-            };
-            nodes.get(id)?.published_shape.as_ref()?;
-            Some((id.clone(), SavedResult::of(execution.archive(), id)?))
-        });
-        SavedResults(results.collect())
     }
 
     pub(crate) fn history(

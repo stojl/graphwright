@@ -248,20 +248,17 @@ impl<M: ModelDefinition> Commands<M> {
         })));
     }
 
-    /// Save the model with the published results which are ready. See
-    /// [`Session::save_with_results`].
+    /// Save the model at once and add its published results when they have been
+    /// calculated. See [`Session::save_with_results`].
     pub fn save_with_results(&mut self, path: impl Into<PathBuf>)
     where
-        M::Config: Serialize,
+        M: Send + Sync + 'static,
+        M::Config: Serialize + Send + Sync + 'static,
     {
         let path = path.into();
         self.file(File::Save(Box::new(move |session, view| {
-            let count = session.save_with_results(view, &path)?;
-            let plural = if count == 1 { "" } else { "s" };
-            Ok(format!(
-                "Saved {} with {count} result{plural}",
-                path.display()
-            ))
+            session.save_with_results(view, &path)?;
+            Ok(format!("Saved {}. Adding results…", path.display()))
         })));
     }
 

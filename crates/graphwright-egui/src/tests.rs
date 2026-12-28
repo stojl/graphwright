@@ -83,6 +83,7 @@ impl ModelDefinition for TestModel {
                 .map_err(|_| "reader timed out")?
         })?;
         builder.define(count, (choices,), Vec::len)?;
+        builder.publish(&root, count)?;
         let groups = config
             .into_iter()
             .map(|key| {
@@ -981,3 +982,74 @@ fn selector_slider_and_coherent_section_keep_geometry_across_layouts() -> Result
 
 #[path = "tests_model_ui.rs"]
 mod model_ui;
+
+#[test]
+fn keeping_results_is_a_choice_and_reports_when_they_are_saved() -> Result<()> {
+    let (reads_tx, reads) = mpsc::channel::<Reply>();
+    let engine = Engine::with_context(
+        ExecutionContext::new().with_resource(Reader(reads_tx), "layout-reader@1")?,
+    );
+    let initial = engine.create::<TestModel>(Vec::new())?;
+    let ctx = egui::Context::default();
+    let host = Host::new(&ctx, engine, initial)?;
+    let name = format!("graphwright-keep-{}.json", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    let mut path = file.display().to_string();
+    let mut time = 0.0;
+    let mut frame = |events| {
+        time += 0.1;
+        let output = ctx.run_ui(input(900.0, time, events), |ui| {
+            host.show(ui, |ui, gw| {
+                gw.file_controls(ui, &mut path);
+                gw.notice_line(ui, egui::Color32::GREEN);
+            });
+        });
+        let texts = output
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()).center(),
+                )),
+                _ => None,
+            });
+        texts.collect::<Vec<_>>()
+    };
+    let mut click = |label: &str| {
+        let texts = frame(Vec::new());
+        let (_, at) = texts.iter().find(|(text, _)| text == label).unwrap();
+        frame(vec![egui::Event::PointerMoved(*at), pointer(*at, true)]);
+        frame(vec![pointer(*at, false)]);
+        frame(Vec::new())
+    };
+    let results = || {
+        let saved = session::core::persistence::read_json::<
+            session::core::persistence::ScenarioArtifact,
+        >(&file);
+        saved.map(|saved| saved.results)
+    };
+    let shows = |texts: &[(String, egui::Pos2)], part: &str| {
+        texts.iter().any(|(text, _)| text.contains(part))
+    };
+
+    click("Save");
+    assert_eq!(results()?, None);
+    assert!(reads.try_recv().is_err());
+    click("Keep results");
+    let texts = click("Save");
+    assert!(shows(&texts, "Adding results"), "{texts:?}");
+    let reply = reads.recv_timeout(TIMEOUT).unwrap();
+    reply.send(Ok(vec!["one".into()])).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while results()?.is_none() {
+        assert!(Instant::now() < deadline, "the results were not saved");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(results()?.unwrap().0.len(), 1);
+    while !shows(&click("Keep results"), "with 1 result") {
+        assert!(Instant::now() < deadline, "the save was not reported");
+    }
+    std::fs::remove_file(&file)?;
+    Ok(())
+}

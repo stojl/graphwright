@@ -88,6 +88,7 @@ impl ModelDefinition for Model {
             (remote,),
             |value: &u32| value + 1,
         )?;
+        builder.publish(&root, increment)?;
         let group_size = if config.add_group {
             let group = builder.module(&root, "group", "group", "test-group@1")?;
             Some(builder.param(&group, "size", "size", None, Default::default())?)
@@ -777,50 +778,89 @@ impl Drop for ArtifactFile {
     }
 }
 
+/// The next finished save.
+fn saved(fixture: &Harness) -> Result<String> {
+    loop {
+        if let Some(outcome) = fixture.session.take_finished_save() {
+            return outcome;
+        }
+        let update = fixture.updates.recv_timeout(TIMEOUT);
+        update.expect("the save did not finish");
+    }
+}
+
 #[test]
-fn a_model_is_saved_with_the_published_results_which_are_ready() -> Result<()> {
+fn saving_with_results_calculates_what_nobody_has_looked_at() -> Result<()> {
     let fixture = Harness::new()?;
     let session = &fixture.session;
-    let view = session.view();
-    let local = view.scenario().graph().node_id(view.model().local)?;
+    let first = session.view();
+    let id = |node| first.scenario().graph().node_id(node).cloned();
+    let (local, increment) = (id(first.model().local)?, id(first.model().increment)?);
     let file = ArtifactFile::new();
     let read = || read_json::<ScenarioArtifact>(&file.0);
 
-    // Nothing is forced on an ordinary save, or calculated for this one.
-    session.save(&view, &file.0)?;
-    assert_eq!(read()?.results, None);
-    let plain = read()?.revision()?;
-    assert_eq!(session.save_with_results(&view, &file.0)?, 0);
+    // An ordinary save calculates and adds nothing.
+    session.save(&first, &file.0)?;
+    let plain = read()?;
+    assert_eq!(plain.results, None);
     assert_eq!(fixture.local_calls.load(Ordering::SeqCst), 0);
 
-    session.submit(demand(&view, view.model().local))?;
-    session.submit(demand(&view, view.model().remote))?;
-    fixture.read(1).reply.send(Ok(14)).unwrap();
-    let ready = fixture.until(|view| {
-        let current = |node| view.result(node).unwrap().current().is_some();
-        current(view.model().local) && current(view.model().remote)
-    });
-    let mut commands = ready.commands();
+    // The model is safe before its results are, and an edit does not disturb it.
+    fs::remove_file(&file.0)?;
+    let mut commands = first.commands();
     commands.save_with_results(&file.0);
-    let message = session.commit(commands)?.file.unwrap()?;
-    assert!(message.ends_with("with 1 result"), "{message}");
-    let saved = read()?;
-    let results = &saved.results.as_ref().unwrap().0;
-    // The other result is not published.
-    assert_eq!(results.keys().collect::<Vec<_>>(), [local]);
-    assert_eq!(results[local].state, SavedResultState::Present(11.into()));
-    assert_eq!(saved.revision()?, plain);
-    session.open(ready.token(), &file.0)?;
+    session.commit(commands)?.file.unwrap()?;
+    let request = fixture.read(1);
+    assert_eq!(read()?.revision()?, plain.revision()?);
+    assert_eq!(read()?.results, None);
+    session.edit(first.token(), |tx| tx.set(first.model().input, 2))?;
+    request.reply.send(Ok(14)).unwrap();
+    let message = saved(&fixture)?;
+    assert!(message.ends_with("with 2 results"), "{message}");
+    let results = read()?.results.unwrap().0;
+    let value = |id| results[id].state.clone();
+    assert_eq!(results.len(), 2);
+    assert_eq!(value(&local), SavedResultState::Present(11.into()));
+    assert_eq!(value(&increment), SavedResultState::Present(15.into()));
+    assert_eq!(read()?.revision()?, plain.revision()?);
 
-    // An outdated result does not belong to the edited model.
-    let view = session.view();
-    session.submit(demand(&view, view.model().local))?;
-    let ready = fixture.until(|view| {
+    // What is already calculated is not calculated again.
+    let calls = fixture.local_calls.load(Ordering::SeqCst);
+    let second = session.view();
+    session.submit(demand(&second, second.model().local))?;
+    let second = fixture.until(|view| {
         let result = view.result(view.model().local).unwrap();
         result.current().is_some()
     });
-    session.edit(ready.token(), |tx| tx.set(ready.model().input, 2))?;
-    assert_eq!(session.save_with_results(&session.view(), &file.0)?, 0);
+    session.save_with_results(&second, &file.0)?;
+    // A result which fails is saved as its reason.
+    fixture.read(2).reply.send(Err("offline")).unwrap();
+    let message = saved(&fixture)?;
+    assert!(message.ends_with("with 2 results, 1 of them without a value"));
+    assert_eq!(fixture.local_calls.load(Ordering::SeqCst), calls + 1);
+    let results = read()?.results.unwrap().0;
+    assert_eq!(
+        results[&increment].state,
+        SavedResultState::Unavailable("remote failed: offline".into())
+    );
+    Ok(())
+}
+
+#[test]
+fn late_results_do_not_replace_a_newer_save() -> Result<()> {
+    let fixture = Harness::new()?;
+    let session = &fixture.session;
+    let first = session.view();
+    let file = ArtifactFile::new();
+    session.save_with_results(&first, &file.0)?;
+    let request = fixture.read(1);
+    session.edit(first.token(), |tx| tx.set(first.model().input, 2))?;
+    session.save(&session.view(), &file.0)?;
+    let newer = fs::read(&file.0)?;
+    request.reply.send(Ok(14)).unwrap();
+    let error = saved(&fixture).unwrap_err().to_string();
+    assert!(error.contains("the file has changed since"), "{error}");
+    assert_eq!(fs::read(&file.0)?, newer);
     Ok(())
 }
 

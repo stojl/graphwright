@@ -2,6 +2,7 @@
 
 mod command;
 mod demand;
+mod save;
 mod worker;
 
 pub use command::{CommandOutcome, Commands};
@@ -14,9 +15,9 @@ use graphwright::{
     Engine, Error, GraphRevisionId, ModelDefinition, Result, Scenario, ScenarioId, Transaction,
     Value,
     engine::{EvaluationPool, EvaluationScope, RetainedCache, ReuseVerifier},
-    persistence::{ScenarioArtifact, read_json, write_json_atomic},
+    persistence::{ScenarioArtifact, read_json},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
@@ -100,6 +101,8 @@ pub struct Session<M: ModelDefinition> {
 struct Shared<M: ModelDefinition> {
     engine: Engine,
     state: Mutex<State<M>>,
+    /// Held while writing a file. Never lock the state while holding it.
+    files: Mutex<()>,
     wake: Condvar,
     notify: Box<dyn Fn() + Send + Sync>,
     workers: usize,
@@ -115,6 +118,7 @@ struct State<M: ModelDefinition> {
     active_current: usize,
     peak_active: usize,
     peak_queued: usize,
+    finished_saves: VecDeque<Result<String>>,
     closed: bool,
 }
 
@@ -182,29 +186,6 @@ impl<M: ModelDefinition> Session<M> {
     ) -> Result<()> {
         self.change(expected, true, |engine, _| prepare(engine))
             .map(drop)
-    }
-
-    /// Save the captured scenario, even if a newer view has since been published.
-    pub fn save(&self, view: &View<M>, path: impl AsRef<Path>) -> Result<()>
-    where
-        M::Config: Serialize,
-    {
-        write_json_atomic(&self.shared.engine.save(view.scenario())?, path)
-    }
-
-    /// Save the captured scenario with the published results which this view
-    /// has, and return how many. This calculates nothing, so results which
-    /// were never requested or are still outdated are left out.
-    pub fn save_with_results(&self, view: &View<M>, path: impl AsRef<Path>) -> Result<usize>
-    where
-        M::Config: Serialize,
-    {
-        let results = view.saved_results();
-        let count = results.0.len();
-        let mut artifact = self.shared.engine.save(view.scenario())?;
-        artifact.results = Some(results);
-        write_json_atomic(&artifact, path)?;
-        Ok(count)
     }
 
     fn change(
@@ -395,8 +376,10 @@ where
                 active_current: 0,
                 peak_active: 0,
                 peak_queued: 0,
+                finished_saves: VecDeque::new(),
                 closed: false,
             }),
+            files: Mutex::new(()),
             wake: Condvar::new(),
             notify: Box::new(notify),
             workers,

@@ -143,7 +143,7 @@ impl<'view, M: ModelDefinition> ModelUi<'view, M> {
     /// If the model publishes results, a checkbox offers to keep them.
     pub fn file_controls(&self, ui: &mut Ui, path: &mut String)
     where
-        M: 'static,
+        M: Send + Sync + 'static,
         M::Config: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     {
         ui.label("File path");
@@ -164,7 +164,7 @@ impl<'view, M: ModelDefinition> ModelUi<'view, M> {
             }
             let modules = &self.view.scenario().graph().description().modules;
             if modules.values().any(|module| !module.published.is_empty()) {
-                let hint = "Save the published results which are ready with the model.";
+                let hint = "Calculate everything the model publishes and save it too.";
                 let checkbox = ui.checkbox(&mut keep, "Keep results");
                 if checkbox.on_hover_text(hint).changed() {
                     ui.data_mut(|data| data.insert_temp(id, keep));
@@ -216,10 +216,11 @@ impl<'view, M: ModelDefinition> ModelUi<'view, M> {
         response
     }
 
-    /// Save the model with the published results which are ready.
+    /// Save the model, and add its published results once they are calculated.
     pub fn save_with_results_button(&self, ui: &mut Ui, label: &str, path: &str) -> Response
     where
-        M::Config: Serialize,
+        M: Send + Sync + 'static,
+        M::Config: Serialize + Send + Sync + 'static,
     {
         let path = path.trim();
         let response = ui.add_enabled(!path.is_empty(), egui::Button::new(label));

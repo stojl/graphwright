@@ -202,6 +202,18 @@ where
             capture,
             notice,
         } = &mut *state;
+        while let Some(outcome) = self.session.take_finished_save() {
+            *notice = Some(match outcome {
+                Ok(message) => Notice {
+                    message,
+                    error: false,
+                },
+                Err(error) => Notice {
+                    message: error.to_string(),
+                    error: true,
+                },
+            });
+        }
         let repeated = capture.as_ref().is_some_and(|last| last.frame == frame);
         if !repeated {
             *capture = Some(Capture {

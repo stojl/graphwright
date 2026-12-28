@@ -227,10 +227,12 @@ old rule still applies to old contracts, keep both rules in the model instead.
 
 Save a model with `Engine::save_with_results(&scenario, &run)` to keep the
 requested results of a run you already have. This is optional. `Engine::save`
-leaves them out, and opening a model ignores them. In an application,
-`Commands::save_with_results` keeps the published results which are ready, and
-`file_controls` offers it with a checkbox if the model publishes any. Neither
-calculates anything.
+leaves them out, and opening a model ignores them.
+
+In an application, `Commands::save_with_results` keeps everything the model
+publishes, and `file_controls` offers it with a checkbox if there is anything.
+The model is saved at once. Results which nobody has looked at yet are then
+calculated in the background and added to the file.
 
 `Engine::check_upgrade` then upgrades a saved model, calculates those results
 again and compares them. The saved model is not modified. Collect the checks of
