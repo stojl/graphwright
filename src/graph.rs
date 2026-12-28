@@ -971,6 +971,14 @@ impl Graph {
         ))
     }
 
+    /// Request what every module publishes, including inner modules whose
+    /// results the root's own list leaves out.
+    pub fn all_published(&self) -> crate::Targets {
+        let modules = self.description().modules.values();
+        let published = modules.flat_map(|module| &module.published);
+        crate::Targets(published.map(|id| self.0.publishers[id].target).collect())
+    }
+
     /// Request just one published result, selected at runtime.
     pub fn published_target(&self, id: &NodeId) -> Result<crate::Targets> {
         Ok(crate::Targets(vec![self.publisher(id)?.target]))

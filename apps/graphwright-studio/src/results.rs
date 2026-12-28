@@ -472,6 +472,8 @@ struct Cell<'a> {
 /// What a row has beyond the shared columns.
 enum Extra<'a> {
     Part(Part<'a>, Pair<'a>),
+    /// What it had as another variant in the baseline.
+    Before(&'a str, Vec<(Part<'a>, Pair<'a>)>),
     Result(&'a NodeId),
 }
 
@@ -549,14 +551,19 @@ impl<'a, 's> Table<'a, 's> {
                 Cell { pair, node: None }
             });
             let cells = cells.collect();
-            let own = variant(entry.shown())
-                .and_then(|key| variants.iter().find(|variant| variant.key == key))
-                .map_or(Vec::new(), variant_parts);
-            let own = own.into_iter().filter(|(key, label, shape)| {
-                let mut columns = columns.iter().filter(|column| !column.kind);
-                !columns.any(|c| c.key == *key && c.label == *label && c.shape == *shape)
-            });
-            let extras = own.map(|part| {
+            let find = |value| {
+                let key = variant(value)?;
+                variants.iter().find(|variant| variant.key == key)
+            };
+            let own = |variant: Option<&'a PublishedField>| {
+                let mut parts = variant.map_or(Vec::new(), variant_parts);
+                parts.retain(|(key, label, shape)| {
+                    let mut columns = columns.iter().filter(|column| !column.kind);
+                    !columns.any(|c| c.key == *key && c.label == *label && c.shape == *shape)
+                });
+                parts
+            };
+            let extras = own(find(entry.shown())).into_iter().map(|part| {
                 // Another variant's fields are no baseline for this one's.
                 let mut pair = entry.map(|value| part_of(value, part.0));
                 if !same_variant {
@@ -568,6 +575,22 @@ impl<'a, 's> Table<'a, 's> {
                 }
                 Extra::Part(part, pair)
             });
+            let mut extras: Vec<_> = extras.collect();
+            if !same_variant
+                && entry.after.is_some()
+                && let Some(old) = find(entry.before)
+            {
+                let value = |key| entry.before.and_then(|value| part_of(value, key));
+                let parts = own(Some(old)).into_iter().map(|part| {
+                    let pair = Pair {
+                        before: None,
+                        after: value(part.0),
+                        compared: false,
+                    };
+                    (part, pair)
+                });
+                extras.push(Extra::Before(&old.label, parts.collect()));
+            }
             Row {
                 id: id.with(&name),
                 note: only_in(
@@ -577,7 +600,7 @@ impl<'a, 's> Table<'a, 's> {
                 ),
                 changed: entry.changed(),
                 cells,
-                extras: extras.collect(),
+                extras,
                 name,
                 section: None,
             }
@@ -1156,6 +1179,18 @@ impl<'v> Draw<'_, 'v> {
                 Extra::Part((key, label, shape), pair) => {
                     self.part(ui, row.id.with(key), label, shape, *pair);
                 }
+                Extra::Before(variant, parts) => {
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    ui.add_space(6.0);
+                    ui.weak(format!("Before, as {variant}"));
+                    for ((key, label, shape), pair) in parts {
+                        // The new variant can have a field with the same key.
+                        let id = row.id.with(("before", key));
+                        self.part(ui, id, label, shape, *pair);
+                    }
+                }
                 Extra::Result(id) => {
                     if let Some(section) = row.section {
                         self.result(ui, section.module, id, 0);
@@ -1262,21 +1297,25 @@ fn row(
     response
 }
 
+/// How much of a changed structure differs.
+fn extent(shape: &Shape, pair: Pair) -> String {
+    if !matches!(bare(shape), Shape::Series(_) | Shape::Collection(_)) {
+        return "changed".into();
+    }
+    let entries = pair.entries();
+    let changed = entries.iter().filter(|(_, pair)| pair.changed()).count();
+    format!("{changed} of {} changed", entries.len())
+}
+
 /// The end of a line, laid out from right to left.
 fn summary(ui: &mut Ui, shape: &Shape, pair: Pair) {
     let changed = pair.changed();
     let structured = !matches!(bare(shape), Shape::Scalar(_) | Shape::Union(_));
     if structured {
         if changed {
-            let entries = matches!(bare(shape), Shape::Series(_) | Shape::Collection(_));
-            let text = if entries {
-                let entries = pair.entries();
-                let changed = entries.iter().filter(|(_, pair)| pair.changed()).count();
-                format!("{changed} of {} changed", entries.len())
-            } else {
-                "changed".into()
-            };
-            ui.add(quiet(RichText::new(text).color(theme::CHANGED)));
+            ui.add(quiet(
+                RichText::new(extent(shape, pair)).color(theme::CHANGED),
+            ));
         } else {
             ui.add(quiet(RichText::new(text(shape, pair.shown())).weak()));
         }
@@ -1415,7 +1454,7 @@ fn value_cell(
         let scalar = matches!(bare(shape), Shape::Scalar(_) | Shape::Union(_));
         delta(pair).unwrap_or_else(|| match text(shape, pair.before) {
             before if scalar && before != text(shape, pair.after) => format!("was {before}"),
-            _ => "changed".into(),
+            _ => extent(shape, pair),
         })
     });
     stacked(ui, rect, number, main, below);

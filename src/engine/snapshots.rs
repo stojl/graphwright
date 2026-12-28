@@ -166,11 +166,17 @@ impl<M: ModelDefinition> Scenario<M> {
         &self.graph
     }
 
-    /// Only the root module's explicitly declared results.
+    /// Only the root module's explicitly declared results. Use
+    /// [`all_published`](Self::all_published) to include inner modules.
     pub fn published(&self) -> Targets {
         self.graph
             .published_targets(&self.graph.description().root)
             .expect("compiled root module")
+    }
+
+    /// What every module publishes, as a result browser needs it.
+    pub fn all_published(&self) -> Targets {
+        self.graph.all_published()
     }
 
     pub fn model(&self) -> &M {

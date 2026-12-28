@@ -61,7 +61,7 @@ Request one handle, a tuple of up to six handles, a collection projection by ref
 
 Use `publish { profit, tax }` to declare which results a module offers in a result browser. The list preserves declaration order. `pub` controls Rust access independently. You can publish a private computation or keep a public helper out of the list. A module with no declaration publishes nothing. An ordinary evaluation still runs only what its caller requests.
 
-`scenario.published()` selects the root list. Use `child.published()` to select a child module's list. A parent can explicitly include a child result or a projection such as `publish { liability, companies[*].liability }`. Nothing is promoted automatically. `GraphBuilder::publish(&module, node)` and `publish_projection` provide the same features for builder models.
+`scenario.published()` selects the root list and `scenario.all_published()` the lists of all modules. Use `child.published()` to select a child module's list. A parent can explicitly include a child result or a projection such as `publish { liability, companies[*].liability }`. Nothing is promoted automatically. `GraphBuilder::publish(&module, node)` and `publish_projection` provide the same features for builder models.
 
 For a result browser, call `graph.published(module_id)?` to enumerate stable node IDs. Read each node's label and `published_shape` from `graph.description().nodes` before evaluation. Pass `graph.published_target(id)?` to the engine to request one result. `run.published_value(id)?` reads the retained presentation and `run.published_record(id)?` supplies its outcome and provenance.
 
@@ -146,7 +146,7 @@ cargo run --locked --release -p graphwright-studio -- target/portfolio/baseline.
 
 Pass one file to explore a run or a graph description, or a baseline and a candidate to compare them. You can also drop files onto the window.
 
-The **Results** tab lists what each module publishes. Open modules, tables and rows to go from a total down to a single value. A collection appears as a table that sorts by any column, whether its members are modules or entries of a published map, and a series of numbers as a chart. A run only has the results it was asked for, so request what inner modules publish as well. With two runs, every value is shown against its baseline, and **Only changed** hides the rest. Select a result to see where it comes from.
+The **Results** tab lists what each module publishes. Open modules, tables and rows to go from a total down to a single value. A collection appears as a table that sorts by any column, whether its members are modules or entries of a published map, and a series of numbers as a chart. A run only has the results it was asked for, so evaluate with `scenario.all_published()` to include what inner modules publish. With two runs, every value is shown against its baseline, and **Only changed** hides the rest. Select a result to see where it comes from.
 
 The **Map** tab shows how those values are connected. The **Published** filter shows results selected by model authors. **Requested** shows what this particular run asked for. It reads from left to right. Open and close modules with their + and − signs. Select anything to highlight what feeds it and what depends on it, and choose **Only what's connected** to hide the rest. A dashed line is a declared dependency that the run did not read.
 

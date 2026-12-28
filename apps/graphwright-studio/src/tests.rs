@@ -876,11 +876,7 @@ fn all_published<M: graphwright::ModelDefinition>(
     engine: &Engine,
     scenario: &Scenario<M>,
 ) -> Result<Run> {
-    let graph = scenario.graph();
-    let modules = graph.description().modules.keys();
-    let targets = modules
-        .map(|id| graph.published_targets(id))
-        .collect::<Result<Targets>>()?;
+    let targets = scenario.all_published();
     let run = engine.evaluate_with(scenario, targets, Default::default(), Retention::All)?;
     let snapshot = run.archive().clone();
     Ok(Run::new(
@@ -1116,9 +1112,63 @@ fn variants_share_columns_and_keep_the_rest_in_the_row() -> Result<()> {
     window.click_text("Disability cover");
     let text = browser(&mut window);
     assert!(in_order(&text, &["6", "Waiting months"]), "{text}");
+    assert!(!text.contains("9,000 ➡"), "{text}");
+    // What it had as the old variant stays readable.
+    let before = [
+        "Waiting months",
+        "Before, as Life cover",
+        "9,000",
+        "Amount insured",
+    ];
+    assert!(in_order(&text, &before), "{text}");
+    Ok(())
+}
+
+#[test]
+fn filters_keep_the_tree_and_searches_do_not() -> Result<()> {
+    let engine = Engine::new();
+    let before = engine.create::<Sample>(names(&["a", "bb"]))?;
+    let after = engine.reconfigure(
+        &before,
+        |config| {
+            config.pop();
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    let mut window = Window::new(compared(
+        run(&engine, &before, "before")?,
+        run(&engine, &after, "after")?,
+    ));
+    let left = |window: &mut Window| {
+        let text = window.text();
+        let (_, text) = text.split_once("Not used\n").unwrap();
+        text.split_once("Sample\n").unwrap().0.to_owned()
+    };
+    // A removed module keeps its place, and unchanged branches are left out.
+    window.click_text("Changed");
+    let text = left(&mut window);
     assert!(
-        !text.contains("9,000 ➡") && !text.contains("Amount insured"),
+        in_order(&text, &["−", "branches", "−", "bb", "Scaled"]),
         "{text}"
     );
+    assert!(
+        !text.contains("market") && !text.contains("branches.bb"),
+        "{text}"
+    );
+
+    // Closing a branch here leaves the map alone.
+    let expanded = window.studio.canvas().layout().boxes.len();
+    window.click_text("−");
+    let text = left(&mut window);
+    assert!(
+        text.contains("branches") && !text.contains("Scaled"),
+        "{text}"
+    );
+    assert_eq!(window.studio.canvas().layout().boxes.len(), expanded);
+
+    window.click_text("Search names and paths");
+    window.frame(vec![Event::Text("scaled".into())]);
+    assert!(left(&mut window).contains("branches.bb.scaled"));
     Ok(())
 }

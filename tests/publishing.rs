@@ -421,3 +421,23 @@ fn failures_and_invalid_publications_stay_local() -> Result<()> {
     assert!(run.archive().records[&ids[2]].value.is_some());
     Ok(())
 }
+
+#[test]
+fn all_published_includes_inner_modules_once() -> Result<()> {
+    let engine = Engine::new();
+    let scenario = engine.create::<Portfolio>(vec!["a".into(), "b".into()])?;
+    let graph = scenario.graph().description();
+    let expected: std::collections::BTreeSet<_> = graph
+        .modules
+        .values()
+        .flat_map(|module| module.published.iter().cloned())
+        .collect();
+    // The root repeats results of its members.
+    let listed: usize = graph.modules.values().map(|m| m.published.len()).sum();
+    assert!(listed > expected.len());
+    let run = engine.evaluate(&scenario, scenario.all_published())?;
+    let requested = &run.evidence().requested;
+    assert_eq!(requested.len(), expected.len());
+    assert!(expected.iter().all(|id| requested.contains(id)));
+    Ok(())
+}

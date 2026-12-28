@@ -102,14 +102,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let stressed = apply_stress(&expanded)?;
         let recorder = Engine::new();
         for (name, scenario) in [("baseline.json", &expanded), ("stress.json", &stressed)] {
-            // The model's own list leaves out what only its companies and groups publish.
-            let graph = scenario.graph();
-            let modules = graph.description().modules.keys();
-            let published = modules
-                .map(|module| graph.published_targets(module))
-                .collect::<Result<Targets, _>>()?;
-            let run =
-                recorder.evaluate_with(scenario, published, Default::default(), Retention::All)?;
+            let run = recorder.evaluate_with(
+                scenario,
+                scenario.all_published(),
+                Default::default(),
+                Retention::All,
+            )?;
             write_json(run.archive(), std::fs::File::create(directory.join(name))?)?;
         }
     }
