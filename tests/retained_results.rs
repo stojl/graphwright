@@ -118,28 +118,31 @@ impl ModelDefinition for Plan {
         )?;
         let collection = builder.collection(&root, "groups", "Groups")?;
         let mut groups = Vec::new();
-        for key in ["a", "b"] {
+        let keys = if config.reverse {
+            ["b", "a"]
+        } else {
+            ["a", "b"]
+        };
+        for key in keys {
             if config.retire && key == "b" {
                 continue;
             }
             let module = builder.module(&collection, key, key, "group@1")?;
-            groups.push(
-                builder
-                    .param(
-                        &module,
-                        "amount",
-                        "Amount",
-                        Some(if key == "a" { 1_u32 } else { 2 }),
-                        Default::default(),
-                    )?
-                    .node(),
-            );
-        }
-        let group = groups.get(1).copied();
-        if config.reverse {
-            groups.reverse();
+            let amount = builder.param(
+                &module,
+                "amount",
+                "Amount",
+                Some(if key == "a" { 1_u32 } else { 2 }),
+                Default::default(),
+            )?;
+            groups.push((key, amount.node()));
         }
         let groups = builder.collection_interfaces(&collection, groups)?;
+        let group = if config.retire {
+            None
+        } else {
+            Some(*groups.get("b")?)
+        };
         let ordered = builder.compute(
             &root,
             "ordered",

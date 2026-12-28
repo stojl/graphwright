@@ -53,6 +53,7 @@ module! {
         };
         pub node total: f64 = sum(branches[*].scaled);
         pub node report: f64 = add(total, market.base);
+        publish { total, report }
     }
 }
 
@@ -447,6 +448,25 @@ impl Window {
         self.frames();
     }
 
+    fn click_text(&mut self, label: &str) {
+        fn center(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| center(s, label)),
+                _ => None,
+            }
+        }
+        let pos = self
+            .frames()
+            .shapes
+            .iter()
+            .find_map(|s| center(&s.shape, label))
+            .unwrap_or_else(|| panic!("missing label {label}"));
+        self.click(pos);
+    }
+
     /// All text on screen, one piece per line.
     fn text(&mut self) -> String {
         fn collect(shape: &egui::Shape, text: &mut String) {
@@ -509,19 +529,28 @@ fn selecting_opens_enclosing_modules_and_can_hide_the_rest() -> Result<()> {
 }
 
 #[test]
+fn published_and_requested_filters_are_independent() -> Result<()> {
+    let mut window = Window::new(pair(2.5)?);
+    window.click_text("Published");
+    assert!(window.text().contains("2 matches\n"));
+    window.click_text("Requested");
+    assert!(window.text().contains("1 match\n"));
+    Ok(())
+}
+
+#[test]
 fn typing_in_the_search_field_finds_nodes_in_closed_modules() -> Result<()> {
     let mut window = Window::new(pair(2.5)?);
     window.studio.apply(Action::CollapseAll);
     assert!(!window.text().contains("branches.bb.scaled"));
-    window.click(pos2(120.0, 64.0));
+    window.click_text("Search names and paths");
     window.frame(vec![Event::Text("BB scal".into())]);
     let text = window.text();
     assert!(
         text.contains("1 match\n") && text.contains("branches.bb.scaled"),
         "{text}"
     );
-    // The only result sits below the field, the filters and the count.
-    window.click(pos2(120.0, 178.0));
+    window.click_text("branches.bb.scaled");
     let found = Item::Node(id(window.studio.shown_graph(), "branches.bb.scaled"));
     assert_eq!(window.studio.selected(), Some(&found));
     Ok(())
@@ -579,11 +608,41 @@ fn a_description_opens_without_a_run() -> Result<()> {
     )));
     let text = window.text();
     assert!(
-        text.contains("Final results") && !text.contains("Requested"),
+        text.contains("Published results") && !text.contains("Requested"),
         "{text}"
     );
     window.click(pos2(700.0, 860.0));
     window.select("market.base", false);
     assert!(window.text().contains("The model's default."));
+    Ok(())
+}
+
+#[test]
+fn studio_reads_a_published_series_without_a_domain_codec() -> Result<()> {
+    #[derive(graphwright::Value, graphwright::Publish)]
+    struct Flows(Vec<i64>);
+
+    fn project() -> Flows {
+        Flows(vec![12, 14])
+    }
+    module! {
+        Forecast() {
+            node flows: Flows = project();
+            publish { flows }
+        }
+    }
+
+    let engine = Engine::new();
+    let scenario = engine.create::<Forecast>(())?;
+    let run = engine.evaluate(&scenario, scenario.published())?;
+    let file = saved("series", run.archive())?;
+    let loaded = Run::open(&file.0).unwrap();
+    let flows = id(&loaded.graph, "flows");
+    assert_eq!(
+        loaded.graph.modules[&loaded.graph.root].published,
+        std::slice::from_ref(&flows)
+    );
+    assert!(matches!(loaded.value(&flows),
+        Shown::Published(_, graphwright::PublishedValue::Series(items)) if items.len() == 2));
     Ok(())
 }

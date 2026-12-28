@@ -803,7 +803,7 @@ fn metadata_changed(old: &NodeDescription, new: &NodeDescription) -> bool {
         || old.label != new.label
         || old.description != new.description
         || old.public != new.public
-        || old.output != new.output
+        || old.published_shape != new.published_shape
         || old
             .param
             .as_ref()

@@ -6,7 +6,8 @@ module! {
     Model() {
         pub param headcount: u32 = 8;
         pub param budget: u32 = 1200;
-        pub node allocation: u64 = allocate(headcount, budget);
+        node allocation: u64 = allocate(headcount, budget);
+        publish { allocation }
     }
 }
 
@@ -24,7 +25,7 @@ fn main() -> eframe::Result {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 gw.text(ui, model.headcount);
                 gw.text(ui, model.budget);
-                gw.show_result(ui, model.allocation);
+                gw.show_published(ui, model.module_id());
             });
         });
     })

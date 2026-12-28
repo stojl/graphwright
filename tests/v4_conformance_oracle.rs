@@ -127,11 +127,14 @@ impl ModelDefinition for Allocation {
                 (demand, total, capacity),
                 allocate,
             )?;
-            members.push(Group {
-                population,
-                demand,
-                allocation,
-            });
+            members.push((
+                group.key,
+                Group {
+                    population,
+                    demand,
+                    allocation,
+                },
+            ));
         }
         let groups = builder.collection_interfaces(&collection, members)?;
         builder.define(total, (groups.project(|group| group.demand),), sum)?;

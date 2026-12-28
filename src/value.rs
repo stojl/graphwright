@@ -14,8 +14,8 @@ use std::{
 ///
 /// Derive it with `#[derive(graphwright::Value)]`. Add
 /// `#[graph(schema = "my-value@1")]` to a Serde type to make it persistent.
-/// Parameters need a persistent type. Computed values and constants do not,
-/// but only persistent ones can be archived.
+/// Parameters need a persistent type. Computed values and constants do not.
+/// A published presentation can be archived independently of the domain codec.
 ///
 /// Implement [`codec`](Self::codec) yourself for a generic type, whose
 /// instances need distinct schemas, or for an encoding other than Serde's.
@@ -292,6 +292,11 @@ impl<K: Value + Ord, V: Value> Value for BTreeMap<K, V> {
         ))
     }
 }
+
+// These collections can be computed and published without choosing a
+// persistence encoding for their domain data.
+impl<K: Value, V: Value> Value for HashMap<K, V> {}
+impl<T: Value> Value for crate::KeyedList<T> {}
 
 impl<T: Value> Value for Option<T> {
     fn codec() -> Option<Codec<Self>> {

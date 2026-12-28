@@ -8,7 +8,7 @@ use super::{
     scope::{Interrupted, ScopedRun},
 };
 use crate::{
-    Graph, Node, NodeId, Result, Value,
+    Graph, Node, NodeId, PublishedValue, Result, Value,
     audit::{self, Comparators, Comparison, Report, RunComparison, ValueComparison},
     graph::{Description, Diagnostic, GraphRevision, GraphRevisionId},
     query,
@@ -153,6 +153,11 @@ pub struct NodeRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_fingerprint: Option<String>,
     pub encoding_error: Option<String>,
+    /// Portable presentation for a retained, explicitly published result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<Arc<PublishedValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_error: Option<String>,
 }
 
 pub(crate) const SNAPSHOT_FORMAT: u32 = 3;
@@ -268,6 +273,7 @@ impl Snapshot {
         let mut snapshot = self.clone();
         for record in snapshot.records.values_mut() {
             record.value = None;
+            record.published = None;
         }
         snapshot
     }
@@ -453,7 +459,10 @@ fn value_fingerprint(
 #[derive(Clone)]
 pub struct Execution(Arc<Completed>);
 
+type ProjectionCache = BTreeMap<u32, OnceLock<Result<Arc<PublishedValue>, String>>>;
+
 struct Completed {
+    published: OnceLock<ProjectionCache>,
     graph: Graph,
     /// The run's own fields. Node records are derived on first inspection.
     header: Snapshot,
@@ -632,6 +641,45 @@ impl Execution {
         record
     }
 
+    /// Read a retained published value without running the graph or encoding
+    /// the domain value. Repeated reads and archive export share the projection.
+    pub fn published_value(&self, id: &NodeId) -> Result<&PublishedValue> {
+        self.publication(id).map(AsRef::as_ref)
+    }
+
+    fn publication(&self, id: &NodeId) -> Result<&Arc<PublishedValue>> {
+        let publisher = self.graph().publisher(id)?;
+        let index = self.graph().index(id).expect("published node");
+        let value = self
+            .0
+            .values
+            .get(&index)
+            .ok_or_else(|| crate::Error::ResultUnavailable {
+                path: self.path(index).into(),
+                state: self.result_state(index),
+            })?;
+        let cache = self.0.published.get_or_init(|| {
+            self.0
+                .values
+                .keys()
+                .filter(|&&i| {
+                    self.graph().description().nodes[self.graph().id_at(i)]
+                        .published_shape
+                        .is_some()
+                })
+                .map(|&i| (i, OnceLock::new()))
+                .collect()
+        });
+        cache[&index]
+            .get_or_init(|| {
+                (publisher.read)(value)
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|message| query(message.clone()))
+    }
+
     /// Materialize a portable snapshot from pinned values and errors. The result
     /// is shared by clones of this execution. Export never demands a node.
     pub fn archive(&self) -> &Snapshot {
@@ -642,13 +690,19 @@ impl Execution {
             };
             for (&index, value) in &self.0.values {
                 let id = self.graph().id_at(index);
-                let Some(codec) = &self.graph().node_at(index).codec else {
-                    continue;
-                };
                 let record = snapshot
                     .records
                     .get_mut(id)
                     .expect("retained value has record");
+                if snapshot.graph.nodes[id].published_shape.is_some() {
+                    match self.publication(id) {
+                        Ok(value) => record.published = Some(value.clone()),
+                        Err(error) => record.publication_error = Some(error.to_string()),
+                    }
+                }
+                let Some(codec) = &self.graph().node_at(index).codec else {
+                    continue;
+                };
                 let encoded = codec.encode(value).and_then(|value| {
                     let origin = record
                         .provenance
@@ -699,13 +753,22 @@ impl Execution {
     }
 
     pub fn record<T: Value>(&self, node: impl Into<Node<T>>) -> Result<&NodeRecord> {
-        static SKIPPED: OnceLock<NodeRecord> = OnceLock::new();
-        let id = self.graph().node_id(node)?;
+        Ok(self.record_by_id(self.graph().node_id(node)?))
+    }
+
+    /// The original outcome and provenance of a dynamically selected result.
+    pub fn published_record(&self, id: &NodeId) -> Result<&NodeRecord> {
+        self.graph().publisher(id)?;
+        Ok(self.record_by_id(id))
+    }
+
+    fn record_by_id(&self, id: &NodeId) -> &NodeRecord {
         let snapshot = self.0.evidence.get().unwrap_or_else(|| self.demanded());
-        Ok(snapshot
+        static SKIPPED: OnceLock<NodeRecord> = OnceLock::new();
+        snapshot
             .records
             .get(id)
-            .unwrap_or_else(|| SKIPPED.get_or_init(|| record(Outcome::Skipped))))
+            .unwrap_or_else(|| SKIPPED.get_or_init(|| record(Outcome::Skipped)))
     }
 
     pub fn outcome<T: Value>(&self, node: impl Into<Node<T>>) -> Result<ResultState> {
@@ -965,6 +1028,7 @@ impl Prepared {
             records: BTreeMap::new(),
         };
         let execution = Execution(Arc::new(Completed {
+            published: OnceLock::new(),
             graph: self.graph,
             header,
             visits,
@@ -1006,5 +1070,7 @@ fn record(outcome: Outcome) -> NodeRecord {
         value: None,
         value_fingerprint: None,
         encoding_error: None,
+        published: None,
+        publication_error: None,
     }
 }

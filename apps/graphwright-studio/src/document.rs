@@ -30,6 +30,11 @@ pub struct Run {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shown<'a> {
     Value(&'a Json),
+    /// A portable presentation without a complete encoded domain value.
+    Published(
+        &'a graphwright::PublishedShape,
+        &'a graphwright::PublishedValue,
+    ),
     /// The model's default, in a file that records no run.
     Default(&'a Json),
     Missing(&'static str),
@@ -124,6 +129,13 @@ impl Run {
         let Some(record) = snapshot.records.get(id) else {
             return Shown::Missing("not recorded");
         };
+        if let (None, Some(shape), Some(value)) = (
+            &record.value,
+            node.published_shape.as_ref(),
+            record.published.as_deref(),
+        ) {
+            return Shown::Published(shape, value);
+        }
         match (&record.value, record.outcome) {
             (Some(value), _) => Shown::Value(value),
             (_, Outcome::MissingParam) => Shown::Missing("not set"),

@@ -99,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (name, scenario) in [("baseline.json", &initial), ("stress.json", &stress)] {
             let run = engine.evaluate_with(
                 scenario,
-                Targets::new().with(liability),
+                scenario.published(),
                 Default::default(),
                 Retention::All,
             )?;

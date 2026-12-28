@@ -12,6 +12,7 @@ module! {
     Group(config initial: u32) {
         pub param size: u32 = initial;
         pub node allocation: u32 = allocation(size);
+        publish { allocation }
     }
 }
 
@@ -476,8 +477,7 @@ fn selected_entry_shares_the_traversal_scope_and_requests_results_on_render() ->
             assert!(actions.can_move(-1));
             assert!(!actions.can_move(1));
             row_id.set(Some(ui.unique_id()));
-            gw.result_widget(entry.module().allocation)
-                .show_formatted(ui, u32::to_string);
+            gw.show_published(ui, entry.module_id());
             42
         });
         assert_eq!(answer, Some(42));

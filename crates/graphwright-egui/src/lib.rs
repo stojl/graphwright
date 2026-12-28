@@ -9,6 +9,7 @@ mod host;
 mod inputs;
 mod model_ui;
 mod presentation;
+mod published;
 pub use binding::Binding;
 pub use collection::{CollectionEditor, ConfigCollection, EditableCollection, EntryActions};
 pub use editors::ParamEditor;
@@ -16,6 +17,7 @@ pub use host::{Host, HostBuilder, Notice};
 pub use inputs::{Inputs, Placeholder, ResultWidget};
 pub use model_ui::ModelUi;
 pub use presentation::TextCommit;
+pub use published::show_published_value;
 
 use binding::Control;
 use egui::Id;

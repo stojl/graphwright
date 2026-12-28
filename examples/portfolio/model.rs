@@ -88,7 +88,9 @@ pub enum Basis {
     Stress,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize, Value)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize, Value, graphwright::Publish,
+)]
 #[graph(schema = "liability-usd@1")]
 pub struct UsdLiability(f64);
 impl UsdLiability {
@@ -103,7 +105,7 @@ impl fmt::Display for UsdLiability {
     }
 }
 
-#[derive(Value)]
+#[derive(Value, graphwright::Publish)]
 struct Cashflows(Vec<f64>);
 
 fn project(payment: &AnnualPayment, inflation: &Rate, years: &ProjectionYears) -> Cashflows {
@@ -143,6 +145,7 @@ module! {
         pub param years: ProjectionYears = spec.years;
         node cashflows: Cashflows = project(payment, inflation, years);
         pub node liability: UsdLiability = discount(cashflows, discount_rate);
+        publish { liability, cashflows }
     }
 }
 
@@ -152,6 +155,7 @@ module! {
             group.id.clone() => Group(inflation, discount_rate, group)
         };
         pub node liability: UsdLiability = sum(groups[*].liability);
+        publish { liability }
     }
 }
 
@@ -173,6 +177,7 @@ module! {
             company.id.clone() => Company(market.inflation, market.rate, company)
         };
         pub node liability: UsdLiability = sum(companies[*].liability);
+        publish { liability }
     }
 }
 

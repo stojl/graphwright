@@ -80,6 +80,52 @@ fn list<'a>(
     }
 }
 
+fn published(ui: &mut Ui, view: &View, module: &ModuleId, actions: &mut Vec<Action>) {
+    let Some(owner) = view.run.graph.modules.get(module) else {
+        return;
+    };
+    if owner.published.is_empty() {
+        return;
+    }
+    section(ui, "Published results");
+    for id in owner.published.iter().take(LISTED) {
+        let Some(node) = view.run.node(id) else {
+            continue;
+        };
+        ui.push_id((module, id), |ui| {
+            let record = view.run.record(id);
+            if let (Some(shape), Some(value)) = (
+                &node.published_shape,
+                record.and_then(|r| r.published.as_deref()),
+            ) {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.link("↗").on_hover_text("Inspect result").clicked() {
+                        actions.push(Action::Select(Item::Node(id.clone())));
+                    }
+                    let label = if &node.module == module {
+                        document::label(node)
+                    } else {
+                        &node.path
+                    };
+                    ui.vertical(|ui| {
+                        graphwright_egui::show_published_value(ui, label, shape, value)
+                    });
+                });
+            } else {
+                link(ui, view, &Item::Node(id.clone()), true, actions);
+                if let Some(message) = record.and_then(|r| r.publication_error.as_deref()) {
+                    ui.weak(message);
+                } else {
+                    ui.weak(canvas::value_line(view, id));
+                }
+            }
+        });
+    }
+    if owner.published.len() > LISTED {
+        ui.weak(format!("and {} more", owner.published.len() - LISTED));
+    }
+}
+
 fn summary(ui: &mut Ui, view: &View, actions: &mut Vec<Action>) {
     let run = view.run;
     let root = Item::Module(run.graph.root.clone());
@@ -94,6 +140,7 @@ fn summary(ui: &mut Ui, view: &View, actions: &mut Vec<Action>) {
     if let Some(difference) = &view.document.difference {
         comparison(ui, view, &difference.report, difference.by_key, actions);
     }
+    published(ui, view, &run.graph.root, actions);
     let Some(snapshot) = &run.snapshot else {
         section(ui, "No run");
         ui.label("This file describes the model without results.");
@@ -125,25 +172,27 @@ fn summary(ui: &mut Ui, view: &View, actions: &mut Vec<Action>) {
     }
     ui.label(format!("Took {}", duration(snapshot.duration)));
     let unsaved = snapshot.records.values().filter(|record| {
-        matches!(record.outcome, Outcome::Evaluated | Outcome::Reused) && record.value.is_none()
+        matches!(record.outcome, Outcome::Evaluated | Outcome::Reused)
+            && record.value.is_none()
+            && record.published.is_none()
     });
     let unsaved = unsaved.count();
     if unsaved > 0 {
         ui.add_space(4.0);
         ui.weak(format!(
-            "{unsaved} calculated values were not saved. Evaluate with Retention::All, and give \
-             every value type a schema, to see them here."
+            "{unsaved} calculated values were not saved. To see them here, retain them \
+             and publish them or give their types a schema."
         ));
     }
 }
 
-/// Where the model begins and ends, for a file without a run.
+/// Show graph endpoints independently of the model's publication list.
 fn ends(ui: &mut Ui, view: &View, actions: &mut Vec<Action>) {
     let run = view.run;
     let last = run.graph.nodes.iter().filter(|(id, node)| {
         node.param.is_none() && !node.constant && run.consumers(id).is_empty()
     });
-    section(ui, "Final results");
+    section(ui, "Nodes without consumers");
     list(ui, view, last.map(|(id, _)| id), actions);
 }
 
@@ -290,6 +339,9 @@ fn value(ui: &mut Ui, view: &View, id: &NodeId) {
                     .color(color),
             )
             .on_hover_text(clipped(value.to_string(), 600));
+        }
+        Shown::Published(shape, value) => {
+            graphwright_egui::show_published_value(ui, "Published result", shape, value);
         }
         Shown::Default(value) => {
             ui.label(
@@ -561,6 +613,7 @@ fn module(ui: &mut Ui, view: &View, id: &ModuleId, actions: &mut Vec<Action>) {
     if !module.description.is_empty() {
         ui.label(&module.description);
     }
+    published(ui, view, id, actions);
     let inside = &view.trace.selected;
     let changed: Vec<_> = inside
         .iter()

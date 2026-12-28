@@ -43,8 +43,9 @@ module! {
         #[graph(resource = Rates)]
         try node rate: f64 = Rates::read(feed);
         node adjusted: f64 = adjusted_v1(subtotal, rate, adjustment);
-        pub node total: f64 = identity(adjusted);
-        pub node units: f64 = identity(subtotal);
+        node total: f64 = identity(adjusted);
+        node units: f64 = identity(subtotal);
+        publish { total, units }
     }
 }
 
@@ -60,8 +61,9 @@ module! {
         #[graph(resource = Rates)]
         try node rate: f64 = Rates::read(feed);
         node adjusted: f64 = adjusted_current(subtotal, rate, adjustment);
-        pub node total: f64 = identity(adjusted);
-        pub node units: f64 = identity(subtotal);
+        node total: f64 = identity(adjusted);
+        node units: f64 = identity(subtotal);
+        publish { total, units }
     }
 }
 
@@ -125,7 +127,7 @@ fn seed(root: &Path, copies: usize) -> Result<()> {
                 .expect("adjusted node");
             let (saved, run) = engine.record_run(
                 &scenario,
-                (model.total, model.units),
+                model.published(),
                 Retention::Selected(BTreeSet::from([adjusted.clone()])),
             )?;
             write_json_new(&saved, directory.join("model.json"))?;

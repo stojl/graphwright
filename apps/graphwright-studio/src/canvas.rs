@@ -343,6 +343,7 @@ pub fn description(node: &graphwright::graph::NodeDescription) -> &str {
 pub fn value_line(view: &View, id: &NodeId) -> String {
     let text = |shown: Shown| match shown {
         Shown::Value(value) => document::brief(value),
+        Shown::Published(_, value) => value.to_string(),
         Shown::Default(value) => format!("{} (default)", document::brief(value)),
         Shown::Missing(reason) => reason.to_owned(),
     };

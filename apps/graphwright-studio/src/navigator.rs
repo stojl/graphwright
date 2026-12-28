@@ -17,7 +17,8 @@ pub enum Filter {
     #[default]
     All,
     Params,
-    Outputs,
+    Requested,
+    Published,
     Changed,
     Problems,
     NotUsed,
@@ -28,7 +29,8 @@ impl Filter {
         match self {
             Self::All => "All",
             Self::Params => "Parameters",
-            Self::Outputs => "Requested",
+            Self::Requested => "Requested",
+            Self::Published => "Published",
             Self::Changed => "Changed",
             Self::Problems => "Problems",
             Self::NotUsed => "Not used",
@@ -40,7 +42,10 @@ impl Filter {
         match self {
             Self::All => true,
             Self::Params => run.node(id).is_some_and(|node| node.param.is_some()),
-            Self::Outputs => run
+            Self::Published => run
+                .node(id)
+                .is_some_and(|node| node.published_shape.is_some()),
+            Self::Requested => run
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.requested.contains(id)),
@@ -98,17 +103,18 @@ impl Navigator {
             for filter in [
                 Filter::All,
                 Filter::Params,
-                Filter::Outputs,
+                Filter::Published,
+                Filter::Requested,
                 Filter::Changed,
                 Filter::Problems,
                 Filter::NotUsed,
             ] {
                 let available = match filter {
                     Filter::Changed => view.document.difference.is_some(),
-                    Filter::Outputs | Filter::Problems | Filter::NotUsed => {
+                    Filter::Requested | Filter::Problems | Filter::NotUsed => {
                         view.run.snapshot.is_some()
                     }
-                    Filter::All | Filter::Params => true,
+                    Filter::All | Filter::Params | Filter::Published => true,
                 };
                 if available {
                     ui.selectable_value(&mut self.filter, filter, filter.label());
@@ -303,6 +309,7 @@ fn show_row(ui: &mut Ui, view: &View, row: &Row, flat: bool, actions: &mut Vec<A
                     document::Shown::Value(value) | document::Shown::Default(value) => {
                         document::brief(value)
                     }
+                    document::Shown::Published(_, value) => value.to_string(),
                     document::Shown::Missing(_) => String::new(),
                 },
             };

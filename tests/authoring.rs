@@ -1,4 +1,6 @@
-use graphwright::{Codec, Engine, Error, KeyedList, ModelDefinition, Result, Value, module};
+use graphwright::{
+    Codec, Engine, Error, GraphBuilder, KeyedList, ModelDefinition, Result, Value, module,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::{
@@ -284,6 +286,91 @@ module! {
             entry.collection_key() => Member(entry.into_value())
         };
     }
+}
+
+#[test]
+fn structural_interfaces_bind_by_key_and_iterate_in_declaration_order() -> Result<()> {
+    let mut builder = GraphBuilder::new();
+    let root = builder.root("root", "Root", "root@1")?;
+    let members = builder.collection(&root, "members", "Members")?;
+    let b = builder.module(&members, "b", "First", "member@1")?;
+    let a = builder.module(&members, "a", "Second", "member@1")?;
+    let first = builder.param(&b, "value", "Value", Some(1_u32), Default::default())?;
+    let second = builder.param(&a, "value", "Value", Some(2_u32), Default::default())?;
+    let typed = builder.collection_interfaces(&members, [("a", second), ("b", first)])?;
+    let graph = builder.compile()?;
+
+    assert_eq!(graph.node_id(*typed.get("b")?)?, graph.node_id(first)?);
+    assert!(typed.get("First").is_err());
+    assert!(typed.get("0").is_err());
+    let entries: Vec<_> = typed.entries(&graph)?.collect();
+    assert_eq!([entries[0].key(), entries[1].key()], ["b", "a"]);
+    for entry in entries {
+        assert_eq!(
+            &graph.inspect_node(*entry.module())?.module,
+            entry.module_id()
+        );
+    }
+    let projection = typed.project(|param| param.node());
+    let projected = projection
+        .iter()
+        .map(|(key, node)| Ok((key, graph.node_id(node)?)))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        projected,
+        [("b", graph.node_id(first)?), ("a", graph.node_id(second)?)]
+    );
+    Ok(())
+}
+
+#[test]
+fn structural_interfaces_require_exactly_one_per_declared_key() -> Result<()> {
+    let mut builder = GraphBuilder::new();
+    let root = builder.root("root", "Root", "root@1")?;
+    let members = builder.collection(&root, "members", "Members")?;
+    builder.module(&members, "a", "First", "member@1")?;
+    builder.module(&members, "b", "Second", "member@1")?;
+    for (keys, issue, key) in [
+        (vec!["a", "a"], "duplicate", "a"),
+        (vec!["a", "Second"], "unknown", "Second"),
+        (vec!["b"], "missing", "a"),
+    ] {
+        let interfaces = keys.into_iter().map(|key| (key, ()));
+        let err = builder
+            .collection_interfaces(&members, interfaces)
+            .unwrap_err();
+        assert!(matches!(err, Error::Build(ref message)
+            if message.contains(issue) && message.contains(&format!("{key:?}"))));
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_identity_survives_reordering_renaming_and_restore() -> Result<()> {
+    let engine = Engine::new();
+    let list = KeyedList::try_from_entries([("a", "One", 1), ("b", "Two", 2)])?;
+    let initial = engine.create::<Members>(list)?;
+    let a = initial.model().members.get("a")?;
+    let edited = engine.edit(&initial, |tx| tx.set(a.value, 42))?;
+    let moved = engine.reconfigure(
+        &edited,
+        |list| {
+            list.move_by("a", 1)?;
+            list.rename("a", "Moved")
+        },
+        |_| Ok(()),
+    )?;
+    let restored = engine.restore::<Members>(&engine.save(&moved)?)?;
+    let entry = restored
+        .model()
+        .members
+        .entry(restored.graph(), "a")?
+        .unwrap();
+    assert_eq!((entry.position(), entry.name()), (1, "Moved"));
+    assert_eq!(entry.module_id(), a.module_id());
+    assert_eq!(restored.get(entry.module().value)?, &42);
+    assert_eq!(restored.get(restored.model().members.get("b")?.value)?, &2);
+    Ok(())
 }
 
 #[test]
