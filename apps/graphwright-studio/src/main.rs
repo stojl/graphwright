@@ -6,6 +6,7 @@ mod document;
 mod inspector;
 mod layout;
 mod navigator;
+mod results;
 mod theme;
 
 #[cfg(test)]

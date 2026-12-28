@@ -2,7 +2,7 @@
 
 use crate::{
     app::{Action, View, can_expand_all},
-    document::{self, Change, Shown},
+    document::Change,
     layout::{BOX, Edge, HEADER, Item, Layout, Placed},
     navigator, theme,
 };
@@ -341,23 +341,17 @@ pub fn description(node: &graphwright::graph::NodeDescription) -> &str {
 
 /// The value of a node, with the baseline's when it changed.
 pub fn value_line(view: &View, id: &NodeId) -> String {
-    let text = |shown: Shown| match shown {
-        Shown::Value(value) => document::brief(value),
-        Shown::Published(_, value) => value.to_string(),
-        Shown::Default(value) => format!("{} (default)", document::brief(value)),
-        Shown::Missing(reason) => reason.to_owned(),
-    };
     let Some(difference) = &view.document.difference else {
-        return text(view.run.value(id));
+        return view.run.text(id);
     };
     match difference.changes.get(id) {
-        None => text(view.run.value(id)),
+        None => view.run.text(id),
         Some(change @ (Change::Added | Change::Removed)) => {
-            format!("{} ({})", text(view.run.value(id)), change.describe())
+            format!("{} ({})", view.run.text(id), change.describe())
         }
         Some(change) => {
-            let before = text(difference.baseline.value(id));
-            let after = text(view.document.run.value(id));
+            let before = difference.baseline.text(id);
+            let after = view.document.run.text(id);
             if before == after {
                 format!("{after} ({})", change.describe())
             } else {

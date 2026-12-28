@@ -956,7 +956,6 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "graphwright",
- "graphwright-egui",
  "serde",
  "serde_json",
 ]

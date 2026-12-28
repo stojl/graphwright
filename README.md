@@ -144,7 +144,11 @@ cargo run --locked --example portfolio -- target/portfolio
 cargo run --locked --release -p graphwright-studio -- target/portfolio/baseline.json target/portfolio/stress.json
 ```
 
-Pass one file to explore a run or a graph description, or a baseline and a candidate to compare them. You can also drop files onto the window. The **Published** filter shows results selected by model authors. **Requested** shows what this particular run asked for. The map reads from left to right. Open and close modules with their + and − signs. Select anything to highlight what feeds it and what depends on it, and choose **Only what's connected** to hide the rest. A dashed line is a declared dependency that the run did not read.
+Pass one file to explore a run or a graph description, or a baseline and a candidate to compare them. You can also drop files onto the window.
+
+The **Results** tab lists what each module publishes. Open modules, tables and rows to go from a total down to a single value. A collection appears as a table that sorts by any column, whether its members are modules or entries of a published map, and a series of numbers as a chart. A run only has the results it was asked for, so request what inner modules publish as well. With two runs, every value is shown against its baseline, and **Only changed** hides the rest. Select a result to see where it comes from.
+
+The **Map** tab shows how those values are connected. The **Published** filter shows results selected by model authors. **Requested** shows what this particular run asked for. It reads from left to right. Open and close modules with their + and − signs. Select anything to highlight what feeds it and what depends on it, and choose **Only what's connected** to hide the rest. A dashed line is a declared dependency that the run did not read.
 
 Save your own runs with `write_json(execution.archive(), file)`. Evaluate with `Retention::All` to include intermediate values, and give each value type a schema. Studio marks values that were not saved.
 

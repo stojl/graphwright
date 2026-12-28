@@ -309,7 +309,7 @@ fn show_row(ui: &mut Ui, view: &View, row: &Row, flat: bool, actions: &mut Vec<A
                     document::Shown::Value(value) | document::Shown::Default(value) => {
                         document::brief(value)
                     }
-                    document::Shown::Published(_, value) => value.to_string(),
+                    document::Shown::Published(value) => document::published_text(value),
                     document::Shown::Missing(_) => String::new(),
                 },
             };

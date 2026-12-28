@@ -14,6 +14,9 @@ pub const UPSTREAM: Color32 = Color32::from_rgb(110, 178, 255);
 /// What the selection leads to.
 pub const DOWNSTREAM: Color32 = Color32::from_rgb(214, 150, 255);
 pub const CHANGED: Color32 = Color32::from_rgb(255, 196, 92);
+/// Lines in charts, for the run on display and for its baseline.
+pub const SERIES: Color32 = Color32::from_rgb(57, 135, 229);
+pub const CONTEXT: Color32 = Color32::from_rgb(159, 177, 190);
 pub const FAILED: Color32 = Color32::from_rgb(255, 124, 118);
 
 pub fn apply(ctx: &Context) {

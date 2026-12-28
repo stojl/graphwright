@@ -2,7 +2,7 @@
 
 use crate::layout::{self, Children};
 use graphwright::{
-    NodeId,
+    NodeId, PublishedValue,
     audit::{Alignment, Comparison, NodeDifference, Report, Status},
     engine::{NodeRecord, Outcome, Snapshot},
     graph::{Description, NodeDescription},
@@ -30,11 +30,8 @@ pub struct Run {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shown<'a> {
     Value(&'a Json),
-    /// A portable presentation without a complete encoded domain value.
-    Published(
-        &'a graphwright::PublishedShape,
-        &'a graphwright::PublishedValue,
-    ),
+    /// The published part of a structured value, or of one that is not saved.
+    Published(&'a PublishedValue),
     /// The model's default, in a file that records no run.
     Default(&'a Json),
     Missing(&'static str),
@@ -129,12 +126,14 @@ impl Run {
         let Some(record) = snapshot.records.get(id) else {
             return Shown::Missing("not recorded");
         };
-        if let (None, Some(shape), Some(value)) = (
-            &record.value,
-            node.published_shape.as_ref(),
+        // Published structures keep their keys and labels. Encoded ones may not.
+        let plain = record.value.as_ref().is_some_and(is_scalar);
+        if let (false, true, Some(value)) = (
+            plain,
+            node.published_shape.is_some(),
             record.published.as_deref(),
         ) {
-            return Shown::Published(shape, value);
+            return Shown::Published(value);
         }
         match (&record.value, record.outcome) {
             (Some(value), _) => Shown::Value(value),
@@ -142,7 +141,18 @@ impl Run {
             (_, Outcome::Failed) => Shown::Missing("failed"),
             (_, Outcome::Blocked) => Shown::Missing("blocked"),
             (_, Outcome::Skipped) => Shown::Missing("not needed"),
+            _ if record.publication_error.is_some() => Shown::Missing("could not be published"),
             _ => Shown::Missing("value not saved"),
+        }
+    }
+
+    /// A one-line rendering of a node's value.
+    pub fn text(&self, id: &NodeId) -> String {
+        match self.value(id) {
+            Shown::Value(value) => brief(value),
+            Shown::Published(value) => published_text(value),
+            Shown::Default(value) => format!("{} (default)", brief(value)),
+            Shown::Missing(reason) => reason.to_owned(),
         }
     }
 }
@@ -349,6 +359,7 @@ fn change(id: &NodeId, row: &NodeDifference, before: &Run, after: &Run) -> Optio
                 _ if row.outcome_changed && either(Outcome::MissingParam) => Some(Change::NotSet),
                 (false, false) if row.outcome_changed => Some(Change::OneSided),
                 (false, false) => None,
+                (true, true) if published_differs(id, before, after) => Some(Change::Changed),
                 (true, true) => {
                     let version = |record: Option<&NodeRecord>| {
                         Some(record?.provenance.as_ref()?.value_revision)
@@ -358,6 +369,58 @@ fn change(id: &NodeId, row: &NodeDifference, before: &Run, after: &Run) -> Optio
                 _ => Some(Change::OneSided),
             }
         }
+    }
+}
+
+/// Whether both runs describe the same published structure.
+pub fn same_shape(before: &Run, after: &Run, id: &NodeId) -> bool {
+    let shape = |run: &Run| run.node(id).map(|node| node.published_shape.clone());
+    match (shape(before), shape(after)) {
+        (Some(before), Some(after)) => before == after,
+        _ => true,
+    }
+}
+
+/// Published values show a difference even if the full values are not saved.
+/// Equal ones prove nothing about the parts that are not published.
+fn published_differs(id: &NodeId, before: &Run, after: &Run) -> bool {
+    let value = |run: &Run| run.record(id)?.published.clone();
+    same_shape(before, after, id)
+        && value(before)
+            .zip(value(after))
+            .is_some_and(|(before, after)| !same(&before, &after))
+}
+
+/// Equality that ignores the order of keyed entries and accepts NaN.
+pub fn same(before: &PublishedValue, after: &PublishedValue) -> bool {
+    use PublishedValue::{Collection, Float, Record, Series, Variant};
+    match (before, after) {
+        (Float(a), Float(b)) => a == b || a.is_nan() && b.is_nan(),
+        (Record(a), Record(b)) | (Collection(a), Collection(b)) => {
+            let b: BTreeMap<_, _> = b.iter().map(|(key, value)| (key, value)).collect();
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, a)| b.get(key).is_some_and(|b| same(a, b)))
+        }
+        (Series(a), Series(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+        (Variant(a, x), Variant(b, y)) => a == b && same(x, y),
+        (a, b) => a == b,
+    }
+}
+
+/// A one-line rendering of a published value.
+pub fn published_text(value: &PublishedValue) -> String {
+    let count = |count: usize, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    match value {
+        PublishedValue::Float(value) => float(*value),
+        PublishedValue::Signed(value) => grouped(&value.to_string()),
+        PublishedValue::Unsigned(value) => grouped(&value.to_string()),
+        PublishedValue::Record(fields) => count(fields.len(), "field", "fields"),
+        PublishedValue::Series(items) => count(items.len(), "value", "values"),
+        PublishedValue::Collection(entries) => count(entries.len(), "entry", "entries"),
+        other => other.to_string(),
     }
 }
 
@@ -438,7 +501,10 @@ pub fn delta(before: &Json, after: &Json) -> Option<String> {
     let (Json::Number(before), Json::Number(after)) = (before, after) else {
         return None;
     };
-    let (before, after) = (before.as_f64()?, after.as_f64()?);
+    change_between(before.as_f64()?, after.as_f64()?)
+}
+
+pub fn change_between(before: f64, after: f64) -> Option<String> {
     let change = after - before;
     if change == 0.0 {
         return None;

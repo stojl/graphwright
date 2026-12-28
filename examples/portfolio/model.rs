@@ -1,6 +1,6 @@
-use graphwright::{Result, Value, module};
+use graphwright::{Publish, Result, Value, module};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -88,9 +88,7 @@ pub enum Basis {
     Stress,
 }
 
-#[derive(
-    Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize, Value, graphwright::Publish,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize, Value, Publish)]
 #[graph(schema = "liability-usd@1")]
 pub struct UsdLiability(f64);
 impl UsdLiability {
@@ -105,8 +103,8 @@ impl fmt::Display for UsdLiability {
     }
 }
 
-#[derive(Value, graphwright::Publish)]
-struct Cashflows(Vec<f64>);
+#[derive(Value, Publish)]
+pub struct Cashflows(Vec<f64>);
 
 fn project(payment: &AnnualPayment, inflation: &Rate, years: &ProjectionYears) -> Cashflows {
     Cashflows(
@@ -139,11 +137,35 @@ fn sum(values: &[&UsdLiability]) -> UsdLiability {
     UsdLiability(values.iter().map(|value| value.0).sum())
 }
 
+/// Groups run for different terms, so the total lasts as long as the longest.
+fn total_by_year(groups: &[&Cashflows]) -> Cashflows {
+    let years = groups.iter().map(|group| group.0.len()).max().unwrap_or(0);
+    Cashflows(
+        (0..years)
+            .map(|year| groups.iter().filter_map(|group| group.0.get(year)).sum())
+            .collect(),
+    )
+}
+
+fn shares(total: &UsdLiability, parts: &[(&str, &UsdLiability)]) -> BTreeMap<String, f64> {
+    let share = |part: &UsdLiability| {
+        if total.0 == 0.0 {
+            0.0
+        } else {
+            100.0 * part.0 / total.0
+        }
+    };
+    parts
+        .iter()
+        .map(|(key, part)| (key.to_string(), share(part)))
+        .collect()
+}
+
 module! {
     pub Group(inflation: Rate, discount_rate: Rate, config spec: GroupSpec) {
         pub param payment: AnnualPayment = spec.annual_payment;
         pub param years: ProjectionYears = spec.years;
-        node cashflows: Cashflows = project(payment, inflation, years);
+        pub node cashflows: Cashflows = project(payment, inflation, years);
         pub node liability: UsdLiability = discount(cashflows, discount_rate);
         publish { liability, cashflows }
     }
@@ -155,7 +177,8 @@ module! {
             group.id.clone() => Group(inflation, discount_rate, group)
         };
         pub node liability: UsdLiability = sum(groups[*].liability);
-        publish { liability }
+        pub node cashflows: Cashflows = total_by_year(groups[*].cashflows);
+        publish { liability, cashflows }
     }
 }
 
@@ -177,7 +200,9 @@ module! {
             company.id.clone() => Company(market.inflation, market.rate, company)
         };
         pub node liability: UsdLiability = sum(companies[*].liability);
-        publish { liability }
+        #[graph(label = "Share of liability (%)")]
+        pub node shares: BTreeMap<String, f64> = shares(liability, keyed(companies[*].liability));
+        publish { liability, shares }
     }
 }
 

@@ -1,11 +1,11 @@
 //! Explains the selected item, or summarizes the run when nothing is selected.
 
 use crate::{
-    app::{Action, View},
+    app::{Action, Tab, View},
     canvas,
     document::{self, Change, Run, Shown},
     layout::Item,
-    navigator, theme,
+    navigator, results, theme,
 };
 use eframe::egui::{self, Color32, RichText, Ui};
 use graphwright::{
@@ -88,41 +88,9 @@ fn published(ui: &mut Ui, view: &View, module: &ModuleId, actions: &mut Vec<Acti
         return;
     }
     section(ui, "Published results");
-    for id in owner.published.iter().take(LISTED) {
-        let Some(node) = view.run.node(id) else {
-            continue;
-        };
-        ui.push_id((module, id), |ui| {
-            let record = view.run.record(id);
-            if let (Some(shape), Some(value)) = (
-                &node.published_shape,
-                record.and_then(|r| r.published.as_deref()),
-            ) {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.link("↗").on_hover_text("Inspect result").clicked() {
-                        actions.push(Action::Select(Item::Node(id.clone())));
-                    }
-                    let label = if &node.module == module {
-                        document::label(node)
-                    } else {
-                        &node.path
-                    };
-                    ui.vertical(|ui| {
-                        graphwright_egui::show_published_value(ui, label, shape, value)
-                    });
-                });
-            } else {
-                link(ui, view, &Item::Node(id.clone()), true, actions);
-                if let Some(message) = record.and_then(|r| r.publication_error.as_deref()) {
-                    ui.weak(message);
-                } else {
-                    ui.weak(canvas::value_line(view, id));
-                }
-            }
-        });
-    }
-    if owner.published.len() > LISTED {
-        ui.weak(format!("and {} more", owner.published.len() - LISTED));
+    list(ui, view, &owner.published, actions);
+    if view.tab == Tab::Map && ui.button("Browse results").clicked() {
+        actions.push(Action::Show(Tab::Results));
     }
 }
 
@@ -291,7 +259,7 @@ fn node(ui: &mut Ui, view: &View, id: &NodeId, actions: &mut Vec<Action>) {
     if !text.is_empty() {
         ui.label(text);
     }
-    value(ui, view, id);
+    value(ui, view, id, actions);
     why_changed(ui, view, id, actions);
 
     section(ui, "Where it comes from");
@@ -330,7 +298,15 @@ fn node(ui: &mut Ui, view: &View, id: &NodeId, actions: &mut Vec<Action>) {
         .show(ui, |ui| technical(ui, node, record));
 }
 
-fn value(ui: &mut Ui, view: &View, id: &NodeId) {
+fn value(ui: &mut Ui, view: &View, id: &NodeId, actions: &mut Vec<Action>) {
+    let baseline = view.document.difference.as_ref().map(|d| &d.baseline);
+    let mut runs = [view.run, &view.document.run].into_iter().chain(baseline);
+    if runs.any(|run| matches!(run.value(id), Shown::Published(_))) {
+        ui.add_space(8.0);
+        results::inspect(ui, view, id, actions);
+        saved(ui, view, id);
+        return;
+    }
     let show = |ui: &mut Ui, shown: Shown, color: Color32| match shown {
         Shown::Value(value) => {
             ui.label(
@@ -340,8 +316,8 @@ fn value(ui: &mut Ui, view: &View, id: &NodeId) {
             )
             .on_hover_text(clipped(value.to_string(), 600));
         }
-        Shown::Published(shape, value) => {
-            graphwright_egui::show_published_value(ui, "Published result", shape, value);
+        Shown::Published(value) => {
+            ui.label(document::published_text(value));
         }
         Shown::Default(value) => {
             ui.label(
@@ -385,18 +361,7 @@ fn value(ui: &mut Ui, view: &View, id: &NodeId) {
         if let Some(delta) = document::delta(before, after) {
             ui.colored_label(theme::CHANGED, delta);
         } else if before.is_array() || before.is_object() {
-            let (parts, total) = document::differences(before, after);
-            egui::CollapsingHeader::new(format!("{total} parts differ"))
-                .id_salt("parts")
-                .default_open(true)
-                .show(ui, |ui| {
-                    for (path, before, after) in &parts {
-                        ui.label(format!("{path}: {before} ➡ {after}"));
-                    }
-                    if total > parts.len() {
-                        ui.weak(format!("and {} more", total - parts.len()));
-                    }
-                });
+            parts(ui, before, after, true);
         }
         raw(ui, "Full baseline value", before);
         raw(ui, "Full candidate value", after);
@@ -410,6 +375,44 @@ fn value(ui: &mut Ui, view: &View, id: &NodeId) {
             Change::Removed => "Removed in the candidate.",
             _ => "The values cannot be compared.",
         });
+    }
+}
+
+fn parts(ui: &mut Ui, before: &Json, after: &Json, open: bool) {
+    let (parts, total) = document::differences(before, after);
+    egui::CollapsingHeader::new(format!("{total} parts differ"))
+        .id_salt("parts")
+        .default_open(open)
+        .show(ui, |ui| {
+            for (path, before, after) in &parts {
+                ui.label(format!("{path}: {before} ➡ {after}"));
+            }
+            if total > parts.len() {
+                ui.weak(format!("and {} more", total - parts.len()));
+            }
+        });
+}
+
+/// The complete encoded value behind a published one, if it was saved.
+fn saved(ui: &mut Ui, view: &View, id: &NodeId) {
+    let value = |run: &'_ Run| run.record(id).and_then(|record| record.value.clone());
+    let Some(difference) = &view.document.difference else {
+        if let Some(value) = value(view.run) {
+            raw(ui, "Full value", &value);
+        }
+        return;
+    };
+    let (before, after) = (value(&difference.baseline), value(&view.document.run));
+    if let (Some(before), Some(after)) = (&before, &after)
+        && before != after
+    {
+        parts(ui, before, after, false);
+    }
+    if let Some(value) = before {
+        raw(ui, "Full baseline value", &value);
+    }
+    if let Some(value) = after {
+        raw(ui, "Full candidate value", &value);
     }
 }
 
@@ -515,6 +518,9 @@ fn problems(ui: &mut Ui, view: &View, id: &NodeId, record: &NodeRecord, actions:
         for source in &record.error_sources {
             ui.weak(format!("Caused by: {source}"));
         }
+    }
+    if let Some(error) = &record.publication_error {
+        ui.colored_label(theme::FAILED, format!("It could not be published. {error}"));
     }
     let Some(snapshot) = view.run.snapshot.as_ref() else {
         return;

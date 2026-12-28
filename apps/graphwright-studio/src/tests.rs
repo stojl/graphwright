@@ -1,5 +1,5 @@
 use crate::{
-    app::{Action, Studio},
+    app::{Action, Studio, Tab},
     document::{self, Change, Document, Run, Shown},
     layout::{self, Item, Layout},
     theme,
@@ -449,22 +449,31 @@ impl Window {
     }
 
     fn click_text(&mut self, label: &str) {
-        fn center(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+        let pos = self.center(label);
+        self.click(pos);
+    }
+
+    fn center(&mut self, label: &str) -> Pos2 {
+        self.center_from(0.0, label)
+    }
+
+    /// The first text with this label, starting some distance from the left.
+    fn center_from(&mut self, left: f32, label: &str) -> Pos2 {
+        fn center(shape: &egui::Shape, left: f32, label: &str) -> Option<Pos2> {
             match shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.pos + text.galley.size() / 2.0)
+                egui::Shape::Text(text) if text.galley.text() == label && text.pos.x > left => {
+                    // Right-aligned text extends to the left of its position.
+                    Some(text.pos + text.galley.rect.center().to_vec2())
                 }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| center(s, label)),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| center(s, left, label)),
                 _ => None,
             }
         }
-        let pos = self
-            .frames()
+        self.frames()
             .shapes
             .iter()
-            .find_map(|s| center(&s.shape, label))
-            .unwrap_or_else(|| panic!("missing label {label}"));
-        self.click(pos);
+            .find_map(|s| center(&s.shape, left, label))
+            .unwrap_or_else(|| panic!("missing label {label}"))
     }
 
     /// All text on screen, one piece per line.
@@ -643,6 +652,473 @@ fn studio_reads_a_published_series_without_a_domain_codec() -> Result<()> {
         std::slice::from_ref(&flows)
     );
     assert!(matches!(loaded.value(&flows),
-        Shown::Published(_, graphwright::PublishedValue::Series(items)) if items.len() == 2));
+        Shown::Published(graphwright::PublishedValue::Series(items)) if items.len() == 2));
+    Ok(())
+}
+
+#[derive(graphwright::Publish)]
+enum Status {
+    #[publish(label = "In force")]
+    Active,
+    #[publish(label = "Lapsed policy")]
+    Lapsed {
+        #[publish]
+        year: u32,
+    },
+}
+
+#[derive(graphwright::Publish)]
+struct Policy {
+    #[publish(label = "Yearly premium")]
+    premium: f64,
+    #[publish(label = "Expected claims")]
+    claims: Vec<f64>,
+    #[publish]
+    status: Status,
+}
+
+/// Without a schema, so runs only save what it publishes.
+#[derive(graphwright::Value, graphwright::Publish)]
+struct Policies(std::collections::BTreeMap<String, Policy>);
+
+/// Read "name premium" pairs. A negative premium stands for a lapsed policy.
+fn policies(text: &str) -> Policies {
+    let policy = |line: &str| {
+        let (name, premium) = line.split_once(' ').expect("a name and a premium");
+        let premium: f64 = premium.parse().expect("a number");
+        let policy = Policy {
+            premium: premium.abs(),
+            claims: vec![premium.abs(), 0.5 * premium.abs()],
+            status: if premium < 0.0 {
+                Status::Lapsed { year: 2031 }
+            } else {
+                Status::Active
+            },
+        };
+        (name.to_owned(), policy)
+    };
+    Policies(text.split(", ").map(policy).collect())
+}
+
+fn largest(policies: &Policies) -> f64 {
+    let premiums = policies.0.values().map(|policy| policy.premium);
+    premiums.fold(0.0, f64::max)
+}
+
+module! {
+    Highlights(policies: Policies) {
+        node largest: f64 = largest(policies);
+        publish { largest }
+    }
+}
+
+module! {
+    Book() {
+        pub param text: String;
+        pub node policies: Policies = policies(text);
+        pub module highlights = Highlights(policies);
+        publish { policies }
+    }
+}
+
+fn books(before: &str, after: &str) -> Result<Window> {
+    let engine = Engine::new();
+    let empty = engine.create::<Book>(())?;
+    let run = |text: &str| -> Result<Run> {
+        let scenario = engine.edit(&empty, |tx| tx.set(tx.model().text, text.to_owned()))?;
+        let targets = scenario.model().highlights.published();
+        let targets = [scenario.published(), targets];
+        let targets = targets.into_iter().collect::<Targets>();
+        let run = engine.evaluate_with(&scenario, targets, Default::default(), Retention::All)?;
+        let snapshot = run.archive().clone();
+        Ok(Run::new(
+            text.into(),
+            snapshot.graph.clone(),
+            Some(snapshot),
+        ))
+    };
+    let mut window = Window::new(compared(run(before)?, run(after)?));
+    window.studio.apply(Action::Show(Tab::Results));
+    window.frames();
+    Ok(window)
+}
+
+/// Whether the text contains these lines in this order.
+fn in_order(text: &str, lines: &[&str]) -> bool {
+    let mut rest = text.lines();
+    lines.iter().all(|line| rest.any(|other| other == *line))
+}
+
+#[test]
+fn results_open_by_module_down_to_single_values() -> Result<()> {
+    let mut window = books("ann 100, bob 40", "ann 150, bob 40")?;
+    let text = window.text();
+    assert!(
+        text.contains("2 results (2 changed) in the whole model"),
+        "{text}"
+    );
+    assert!(in_order(
+        &text,
+        &["1 of 2 changed", "ann", "150", "+50 (+50.00%)", "bob", "40"]
+    ));
+    let (_, browser) = text.split_once("Find a result").unwrap();
+    assert!(!browser.contains("Largest"), "nested modules start closed");
+    window.studio.apply(Action::OpenResults(true));
+    let text = window.text();
+    // The value sits to the right and is laid out first.
+    assert!(
+        in_order(&text, &["+50 (+50.00%)", "150", "100 ➡", "Largest"]),
+        "{text}"
+    );
+
+    // A row opens to the parts that do not fit in the table.
+    assert!(!text.contains("Values"));
+    window.click_text("ann");
+    let text = window.text();
+    assert!(
+        in_order(
+            &text,
+            &["Expected claims", "candidate", "baseline", "Values"]
+        ),
+        "{text}"
+    );
+    let legend = window.center("candidate");
+    window.frame(vec![Event::PointerMoved(legend + vec2(0.0, 80.0))]);
+    let text = window.text();
+    assert!(
+        in_order(
+            &text,
+            &["Position 0", "150", "candidate", "100", "baseline"]
+        ),
+        "{text}"
+    );
+    window.click_text("Values");
+    let text = window.text();
+    assert!(
+        in_order(&text, &["Position", "0", "150", "+50 (+50.00%)", "1", "75"]),
+        "{text}"
+    );
+    window.studio.apply(Action::OpenResults(false));
+    assert!(!window.text().contains("Yearly premium"));
+    Ok(())
+}
+
+#[test]
+fn published_entries_are_compared_by_key() -> Result<()> {
+    let mut window = books("ann 100, bob 40, eve 7", "abe 9, ann 100, bob -40")?;
+    // The inserted entry shifts every position but only one key is new.
+    let text = window.text();
+    assert!(text.contains("3 of 4 changed"), "{text}");
+    assert!(in_order(
+        &text,
+        &[
+            "abe",
+            "added",
+            "ann",
+            "bob",
+            "Lapsed policy",
+            "was In force"
+        ]
+    ));
+    assert!(in_order(&text, &["bob", "eve", "removed"]));
+    window.studio.apply(Action::Show(Tab::Results));
+    window.click_text("Only changed");
+    let text = window.text();
+    assert!(!text.lines().any(|line| line == "ann"), "{text}");
+    assert!(text.contains("1 unchanged row is hidden"));
+    Ok(())
+}
+
+#[test]
+fn tables_sort_by_number_and_return_to_their_order() -> Result<()> {
+    let mut window = books("ann 100, bob 40, eve 250", "ann 100, bob 40, eve 250")?;
+    let mut click = |expected: &[&str]| {
+        window.click_text("Yearly premium");
+        let text = window.text();
+        assert!(in_order(&text, expected), "{text}");
+    };
+    click(&["bob", "ann", "eve"]);
+    click(&["eve", "ann", "bob"]);
+    click(&["ann", "bob", "eve"]);
+    Ok(())
+}
+
+#[test]
+fn a_published_difference_counts_without_a_schema() -> Result<()> {
+    let window = books("ann 100", "ann 150")?;
+    let document = window.studio.document().unwrap();
+    let policies = id(&document.run.graph, "policies");
+    assert!(document.run.record(&policies).unwrap().value.is_none());
+    assert_eq!(document.change(&policies), Some(Change::Changed));
+    let nan = graphwright::PublishedValue::Float(f64::NAN);
+    assert!(document::same(&nan, &nan));
+    Ok(())
+}
+
+#[test]
+fn a_model_that_publishes_nothing_says_so() -> Result<()> {
+    let engine = Engine::new();
+    let scenario = engine.create::<Nested>(())?;
+    let run = engine.evaluate(&scenario, scenario.model().total)?;
+    let run = Run::new(
+        "run".into(),
+        run.archive().graph.clone(),
+        Some(run.archive().clone()),
+    );
+    let mut window = Window::new(Document::single(run));
+    window.click_text("Results");
+    assert!(window.text().contains("Nothing is published"));
+    Ok(())
+}
+
+/// Request what every module publishes.
+fn all_published<M: graphwright::ModelDefinition>(
+    engine: &Engine,
+    scenario: &Scenario<M>,
+) -> Result<Run> {
+    let graph = scenario.graph();
+    let modules = graph.description().modules.keys();
+    let targets = modules
+        .map(|id| graph.published_targets(id))
+        .collect::<Result<Targets>>()?;
+    let run = engine.evaluate_with(scenario, targets, Default::default(), Retention::All)?;
+    let snapshot = run.archive().clone();
+    Ok(Run::new(
+        "run".into(),
+        snapshot.graph.clone(),
+        Some(snapshot),
+    ))
+}
+
+fn results(document: Document) -> Window {
+    let mut window = Window::new(document);
+    window.studio.apply(Action::Show(Tab::Results));
+    window.frames();
+    window
+}
+
+/// What the results tab says, without the panels beside it.
+fn browser(window: &mut Window) -> String {
+    let text = window.text();
+    text.split_once("Find a result").unwrap().1.to_owned()
+}
+
+fn yearly(cost: &f64) -> Vec<f64> {
+    vec![*cost, cost * 2.0, cost * 3.0]
+}
+
+module! {
+    Task(config hours: f64) {
+        pub param hours: f64 = hours;
+        publish { hours }
+    }
+}
+
+module! {
+    Team(config spec: (String, f64)) {
+        pub param cost: f64 = spec.1;
+        pub node years: Vec<f64> = yearly(cost);
+        pub module tasks = for name in ["plan", "build"] {
+            name => Task(spec.1 / 10.0)
+        };
+        publish { cost, years }
+    }
+}
+
+module! {
+    #[graph(config_schema = "studio-teams@1")]
+    Firm(config teams: Vec<(String, f64)>) {
+        pub module teams = for team in teams {
+            team.0.clone() => Team(team)
+        };
+    }
+}
+
+#[test]
+fn modules_of_a_collection_share_a_table() -> Result<()> {
+    let engine = Engine::new();
+    let team = |name: &str, cost| (name.to_owned(), cost);
+    let before = engine.create::<Firm>(vec![team("ada", 100.0), team("bo", 70.0)])?;
+    let after = engine.reconfigure(
+        &before,
+        |teams| {
+            teams[1] = ("cy".into(), 50.0);
+            Ok(())
+        },
+        |tx| {
+            let ada = tx.model().teams.get("ada")?;
+            tx.set(ada.cost, 120.0)
+        },
+    )?;
+    let mut window = results(compared(
+        all_published(&engine, &before)?,
+        all_published(&engine, &after)?,
+    ));
+    // Added and removed modules read like the entries of a published map.
+    let text = browser(&mut window);
+    let rows = [
+        "Key",
+        "Cost",
+        "Years",
+        "ada",
+        "120",
+        "+20 (+20.00%)",
+        "cy",
+        "added",
+        "50",
+        "bo",
+        "removed",
+        "70",
+    ];
+    assert!(in_order(&text, &rows), "{text}");
+
+    // A cell is the original result, and selecting it leaves its row closed.
+    let cell = window.center_from(300.0, "120");
+    window.click(cell);
+    let cost = Item::Node(id(window.studio.shown_graph(), "teams.ada.cost"));
+    assert_eq!(window.studio.selected(), Some(&cost));
+    assert!(!browser(&mut window).contains("Hours"));
+
+    window.studio.apply(Action::OpenResults(true));
+    let text = browser(&mut window);
+    assert!(
+        in_order(&text, &["ada", "Years", "Key", "Hours", "plan", "10"]),
+        "{text}"
+    );
+    window.click_text("Only changed");
+    assert!(!browser(&mut window).contains("plan\n10\n"));
+    Ok(())
+}
+
+/// Members that publish different results, which only a builder can declare.
+struct Mixed;
+
+impl graphwright::ModelDefinition for Mixed {
+    type Config = Vec<(String, f64)>;
+
+    fn build(builder: &mut graphwright::GraphBuilder, members: Self::Config) -> Result<Self> {
+        let root = builder.root("mixed", "Mixed", "mixed@1")?;
+        let collection = builder.collection(&root, "members", "members")?;
+        for (key, cost) in members {
+            let member = builder.module(&collection, &key, &key, "member@1")?;
+            for name in ["cost", "bonus"] {
+                if name == "cost" || cost > 100.0 {
+                    let param =
+                        builder.param(&member, name, name, Some(cost), Default::default())?;
+                    builder.publish(&member, param)?;
+                }
+            }
+        }
+        Ok(Self)
+    }
+}
+
+#[test]
+fn members_with_different_results_keep_their_own_in_the_row() -> Result<()> {
+    let engine = Engine::new();
+    let members = vec![("ada".into(), 150.0), ("bo".into(), 70.0)];
+    let scenario = engine.create::<Mixed>(members)?;
+    let mut window = results(Document::single(all_published(&engine, &scenario)?));
+    let text = browser(&mut window).to_lowercase();
+    assert!(
+        in_order(&text, &["key", "cost", "ada", "150", "bo", "70"]),
+        "{text}"
+    );
+    assert!(!text.contains("bonus"), "{text}");
+    window.studio.apply(Action::OpenResults(true));
+    let text = browser(&mut window).to_lowercase();
+    assert!(
+        in_order(&text, &["ada", "150", "150", "bonus", "bo"]),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[derive(graphwright::Publish)]
+enum Cover {
+    #[publish(label = "Life cover")]
+    Life {
+        #[publish(label = "Premium")]
+        premium: f64,
+        /// The same key as below for something else.
+        #[publish(label = "Amount insured")]
+        amount: f64,
+    },
+    #[publish(label = "Disability cover")]
+    Disability {
+        #[publish(label = "Premium")]
+        premium: f64,
+        #[publish(label = "Waiting months")]
+        amount: u32,
+    },
+}
+
+#[derive(graphwright::Value, graphwright::Publish)]
+struct Covers(Vec<Cover>);
+
+/// A positive number is the premium of a life cover, a negative one of a disability cover.
+fn covers(text: &str) -> Covers {
+    let cover = |premium: f64| {
+        if premium > 0.0 {
+            Cover::Life {
+                premium,
+                amount: 9000.0,
+            }
+        } else {
+            Cover::Disability {
+                premium: -premium,
+                amount: 6,
+            }
+        }
+    };
+    let premiums = text
+        .split(' ')
+        .map(|premium| premium.parse().expect("a number"));
+    Covers(premiums.map(cover).collect())
+}
+
+module! {
+    Contract() {
+        pub param text: String;
+        pub node covers: Covers = covers(text);
+        publish { covers }
+    }
+}
+
+#[test]
+fn variants_share_columns_and_keep_the_rest_in_the_row() -> Result<()> {
+    let engine = Engine::new();
+    let empty = engine.create::<Contract>(())?;
+    let run = |text: &str| -> Result<Run> {
+        let scenario = engine.edit(&empty, |tx| tx.set(tx.model().text, text.to_owned()))?;
+        all_published(&engine, &scenario)
+    };
+    let mut window = results(compared(run("10 20")?, run("15 -25")?));
+    let text = browser(&mut window);
+    let rows = [
+        "Position",
+        "Type",
+        "Premium",
+        "0",
+        "Life cover",
+        "15",
+        "+5 (+50.00%)",
+        "1",
+        "Disability cover",
+        "was Life cover",
+        "25",
+        "+5 (+25.00%)",
+    ];
+    assert!(in_order(&text, &rows), "{text}");
+    assert!(!text.contains("Waiting months") && !text.contains("Amount insured"));
+
+    // The second row became another variant, so its new field has no baseline.
+    window.click_text("Disability cover");
+    let text = browser(&mut window);
+    assert!(in_order(&text, &["6", "Waiting months"]), "{text}");
+    assert!(
+        !text.contains("9,000 ➡") && !text.contains("Amount insured"),
+        "{text}"
+    );
     Ok(())
 }
