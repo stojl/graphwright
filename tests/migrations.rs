@@ -293,7 +293,8 @@ fn checked(divisor: f64, reduce: f64, policy: RunComparison<'_>) -> Result<Upgra
     let engine = Engine::new();
     let model = engine.create::<earlier::Results>(())?;
     let model = engine.edit(&model, |tx| tx.set(tx.model().divisor, divisor))?;
-    let (saved, run) = engine.record_run(&model, model.published(), Retention::Targets)?;
+    let run = engine.evaluate(&model, model.published())?;
+    let saved = engine.save_with_results(&model, &run)?;
     let mut registry = MigrationRegistry::default();
     registry.register("results", 1, 2, move |draft| {
         draft.convert("percent", "rate", |percent: f64| percent / 100.0)?;
@@ -304,7 +305,7 @@ fn checked(divisor: f64, reduce: f64, policy: RunComparison<'_>) -> Result<Upgra
         }
         draft.leave_missing::<String>("region")
     })?;
-    Ok(engine.check_upgrade::<later::Results>(&saved, Some(run.archive()), &registry, policy))
+    Ok(engine.check_upgrade::<later::Results>(&saved, None, &registry, policy))
 }
 
 fn result(check: &UpgradeCheck, path: &str) -> (Verdict, String) {
@@ -397,6 +398,42 @@ fn checks_of_many_models_list_what_needs_attention() -> Result<()> {
          unrecorded: no earlier results; needs region\n\n\
          Unchanged: 1\n  \
          same: needs region"
+    );
+    Ok(())
+}
+
+#[test]
+fn saved_results_are_optional_and_leave_the_model_as_it_is() -> Result<()> {
+    let engine = Engine::new();
+    let model = engine.create::<earlier::Results>(())?;
+    let run = engine.evaluate(&model, model.published())?;
+    let plain = engine.save(&model)?;
+    let with_results = engine.save_with_results(&model, &run)?;
+    let json = serde_json::to_string(&with_results)?;
+    assert!(!serde_json::to_string(&plain)?.contains("results\":"));
+    let reread: ScenarioArtifact = serde_json::from_str(&json)?;
+    assert_eq!(reread.results, with_results.results);
+    assert_eq!(reread.results.as_ref().unwrap().0.len(), 6);
+    assert_eq!(reread.revision()?, plain.revision()?);
+    engine.restore::<earlier::Results>(&reread)?;
+
+    // They are the older version's, so an upgraded model does not have them.
+    let migrations = migrations()?;
+    let old = engine.restore::<separate::Pricing>(&saved(&engine, 0.02, Some(0.06))?)?;
+    let run = engine.evaluate(&old, old.model().rate)?;
+    let saved = engine.save_with_results(&old, &run)?;
+    let upgrade = engine.upgrade::<Pricing>(&saved, &migrations)?;
+    assert_eq!(upgrade.scenario.results, None);
+
+    // Results of another scenario or model are refused.
+    let edited = engine.edit(&model, |tx| tx.set(tx.model().divisor, 4.0))?;
+    let run = engine.evaluate(&model, model.published())?;
+    assert!(engine.save_with_results(&edited, &run).is_err());
+    let exact = RunComparison::default();
+    let check = engine.check_upgrade::<Pricing>(&saved, Some(run.archive()), &migrations, exact);
+    assert_eq!(
+        check.error.as_deref(),
+        Some("the earlier run is of another saved model")
     );
     Ok(())
 }

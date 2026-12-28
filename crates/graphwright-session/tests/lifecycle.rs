@@ -2,7 +2,7 @@ use graphwright_session::core::{
     Engine, Error, ExecutionContext, GraphBuilder, Node, Param, Result,
     engine::{ModelDefinition, ResultState},
     graph::NodeOptions,
-    persistence::{ScenarioArtifact, read_json},
+    persistence::{SavedResultState, ScenarioArtifact, read_json},
 };
 use graphwright_session::{Demand, Session, Status, View};
 use serde::{Deserialize, Serialize};
@@ -775,6 +775,53 @@ impl Drop for ArtifactFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+#[test]
+fn a_model_is_saved_with_the_published_results_which_are_ready() -> Result<()> {
+    let fixture = Harness::new()?;
+    let session = &fixture.session;
+    let view = session.view();
+    let local = view.scenario().graph().node_id(view.model().local)?;
+    let file = ArtifactFile::new();
+    let read = || read_json::<ScenarioArtifact>(&file.0);
+
+    // Nothing is forced on an ordinary save, or calculated for this one.
+    session.save(&view, &file.0)?;
+    assert_eq!(read()?.results, None);
+    let plain = read()?.revision()?;
+    assert_eq!(session.save_with_results(&view, &file.0)?, 0);
+    assert_eq!(fixture.local_calls.load(Ordering::SeqCst), 0);
+
+    session.submit(demand(&view, view.model().local))?;
+    session.submit(demand(&view, view.model().remote))?;
+    fixture.read(1).reply.send(Ok(14)).unwrap();
+    let ready = fixture.until(|view| {
+        let current = |node| view.result(node).unwrap().current().is_some();
+        current(view.model().local) && current(view.model().remote)
+    });
+    let mut commands = ready.commands();
+    commands.save_with_results(&file.0);
+    let message = session.commit(commands)?.file.unwrap()?;
+    assert!(message.ends_with("with 1 result"), "{message}");
+    let saved = read()?;
+    let results = &saved.results.as_ref().unwrap().0;
+    // The other result is not published.
+    assert_eq!(results.keys().collect::<Vec<_>>(), [local]);
+    assert_eq!(results[local].state, SavedResultState::Present(11.into()));
+    assert_eq!(saved.revision()?, plain);
+    session.open(ready.token(), &file.0)?;
+
+    // An outdated result does not belong to the edited model.
+    let view = session.view();
+    session.submit(demand(&view, view.model().local))?;
+    let ready = fixture.until(|view| {
+        let result = view.result(view.model().local).unwrap();
+        result.current().is_some()
+    });
+    session.edit(ready.token(), |tx| tx.set(ready.model().input, 2))?;
+    assert_eq!(session.save_with_results(&session.view(), &file.0)?, 0);
+    Ok(())
 }
 
 #[test]

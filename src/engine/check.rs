@@ -1,16 +1,74 @@
-//! What an upgrade would do to saved models, before anyone relies on it.
+//! Results kept with a saved model, and what an upgrade would do to them.
 
 use super::{
-    Engine, MigrationRegistry, ModelDefinition, Outcome, RerunOptions, ScenarioArtifact, Snapshot,
+    Engine, Execution, ExecutionSettings, MigrationRegistry, ModelDefinition, Outcome, Retention,
+    Scenario, ScenarioArtifact, Snapshot, execution::RunRequest,
 };
 use crate::{
     NodeId, Result,
-    audit::{NodeDifference, RunComparison, Status, Verdict},
+    audit::{RunComparison, ValueComparison, Verdict},
+    graph::Description,
     persistence::ParamRecordState,
+    query,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use std::{collections::BTreeMap, fmt};
+
+/// Results by identity. They take far less space than a complete run, but do
+/// not explain how they were calculated.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SavedResults(pub BTreeMap<NodeId, SavedResult>);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedResult {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub state: SavedResultState,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "value", rename_all = "snake_case")]
+pub enum SavedResultState {
+    Present(Json),
+    /// Why there was no value to save.
+    Unavailable(String),
+}
+
+impl SavedResults {
+    /// The requested results of a run.
+    pub fn of(run: &Snapshot) -> Self {
+        let results = run.requested.iter();
+        Self(
+            results
+                .filter_map(|id| Some((id.clone(), SavedResult::of(run, id)?)))
+                .collect(),
+        )
+    }
+}
+
+impl SavedResult {
+    /// One result of a run, or `None` if the model does not have it.
+    pub fn of(run: &Snapshot, id: &NodeId) -> Option<Self> {
+        let node = run.graph.nodes.get(id)?;
+        let value = || run.records.get(id)?.value.clone();
+        let state = match problem(run, id) {
+            Some((_, reason)) => SavedResultState::Unavailable(reason),
+            None => match value() {
+                Some(value) => SavedResultState::Present(value),
+                None => SavedResultState::Unavailable("its value could not be saved".into()),
+            },
+        };
+        Some(Self {
+            path: node.path.clone(),
+            schema: node.schema.clone(),
+            state,
+        })
+    }
+}
 
 /// What an upgrade does to one saved model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,12 +96,32 @@ pub struct ResultCheck {
 }
 
 impl Engine {
-    /// Upgrade a saved model, calculate the results of its earlier run again
-    /// and compare them. Neither artifact is modified.
+    /// Save a model together with the requested results of a run of it, so that
+    /// a later version can be [checked](Self::check_upgrade) against them.
+    /// [`save`](Self::save) leaves them out.
+    pub fn save_with_results<M: ModelDefinition>(
+        &self,
+        scenario: &Scenario<M>,
+        run: &Execution,
+    ) -> Result<ScenarioArtifact>
+    where
+        M::Config: Serialize,
+    {
+        if run.scenario_id() != scenario.id() {
+            return Err(query("the results belong to another scenario"));
+        }
+        let mut saved = self.save(scenario)?;
+        saved.results = Some(SavedResults::of(run.archive()));
+        Ok(saved)
+    }
+
+    /// Upgrade a saved model, calculate its earlier results again and compare
+    /// them. Nothing is modified.
     ///
-    /// Record the earlier run with [`record_run`](Self::record_run) before the
-    /// model changes. Without one, this only checks that the model upgrades.
-    /// Collect the checks of many models in [`UpgradeChecks`].
+    /// The earlier results are those of the given run, or else the ones
+    /// [saved with the model](Self::save_with_results). Without any, this only
+    /// checks that the model upgrades. Collect the checks of many models in
+    /// [`UpgradeChecks`].
     pub fn check_upgrade<M: ModelDefinition>(
         &self,
         saved: &ScenarioArtifact,
@@ -52,12 +130,9 @@ impl Engine {
         policy: RunComparison<'_>,
     ) -> UpgradeCheck
     where
-        M::Config: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+        M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
     {
-        let check = match earlier {
-            Some(earlier) => self.compare_upgrade::<M>(saved, earlier, migrations, policy),
-            None => self.upgrade_only::<M>(saved, migrations),
-        };
+        let check = self.compare_upgrade::<M>(saved, earlier, migrations, policy);
         check.unwrap_or_else(|error| UpgradeCheck {
             verdict: Verdict::Failed,
             error: Some(error.to_string()),
@@ -66,61 +141,60 @@ impl Engine {
         })
     }
 
-    fn upgrade_only<M: ModelDefinition>(
-        &self,
-        saved: &ScenarioArtifact,
-        migrations: &MigrationRegistry,
-    ) -> Result<UpgradeCheck>
-    where
-        M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
-    {
-        let upgraded = self.upgrade::<M>(saved, migrations)?.scenario;
-        let model = self.restore::<M>(&upgraded)?;
-        Ok(UpgradeCheck {
-            verdict: Verdict::Incomparable,
-            error: None,
-            unanswered: unanswered(&upgraded, model.graph().description()),
-            results: Vec::new(),
-        })
-    }
-
     fn compare_upgrade<M: ModelDefinition>(
         &self,
         saved: &ScenarioArtifact,
-        earlier: &Snapshot,
+        earlier: Option<&Snapshot>,
         migrations: &MigrationRegistry,
         policy: RunComparison<'_>,
     ) -> Result<UpgradeCheck>
     where
-        M::Config: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+        M::Config: DeserializeOwned + Clone + Send + Sync + 'static,
     {
-        let options = RerunOptions {
-            migrations: Some(migrations),
-            ..RerunOptions::default()
+        let earlier = match earlier {
+            Some(run) => {
+                run.check_format()?;
+                let source = run.saved_model.as_ref().map(|run| &run.source_revision);
+                if source != Some(&saved.revision()?) {
+                    return Err(query("the earlier run is of another saved model"));
+                }
+                SavedResults::of(run)
+            }
+            None => saved.results.clone().unwrap_or_default(),
         };
-        let rerun = self.rerun::<M>(saved, earlier, options)?;
-        let current = rerun.execution.archive();
-        let report = earlier.compare_run(current, policy)?;
-        let mappings = current.saved_model.as_ref().map(|run| &run.node_mappings);
-        let results: Vec<_> = report
-            .targets
-            .keys()
-            .map(|id| {
-                let new = mappings.and_then(|ids| ids.get(id)).unwrap_or(id);
-                ResultCheck::new(&report.nodes[id], (earlier, id), (current, new))
-            })
-            .collect();
+        let upgrade = self.upgrade::<M>(saved, migrations)?;
+        let model = self.restore::<M>(&upgrade.scenario)?;
+        let graph = model.graph().description();
+        let current = |id| match upgrade.report.mappings.get(id) {
+            Some(moved) if !graph.nodes.contains_key(id) => moved,
+            _ => id,
+        };
+        let request = earlier.0.iter().filter(|(id, result)| {
+            let node = graph.nodes.get(current(id));
+            node.is_some_and(|node| node.schema == result.schema)
+        });
+        let run = self.execute(
+            &model,
+            RunRequest::Nodes(request.map(|(id, _)| current(id).clone()).collect()),
+            ExecutionSettings::default(),
+            Retention::Targets,
+        )?;
+        let results: Vec<_> = earlier
+            .0
+            .iter()
+            .map(|(id, result)| ResultCheck::new(result, run.archive(), current(id), policy))
+            .collect::<Result<_>>()?;
         let verdicts = results.iter().map(|result| result.verdict);
         Ok(UpgradeCheck {
             verdict: verdicts.max().unwrap_or(Verdict::Incomparable),
             error: None,
-            unanswered: unanswered(&rerun.model, &current.graph),
+            unanswered: unanswered(&upgrade.scenario, graph),
             results,
         })
     }
 }
 
-fn unanswered(model: &ScenarioArtifact, graph: &crate::graph::Description) -> Vec<String> {
+fn unanswered(model: &ScenarioArtifact, graph: &Description) -> Vec<String> {
     let missing = |state: &ParamRecordState| matches!(state, ParamRecordState::Missing);
     let params = model.params.iter().filter(|param| missing(&param.state));
     params
@@ -129,37 +203,50 @@ fn unanswered(model: &ScenarioArtifact, graph: &crate::graph::Description) -> Ve
 }
 
 impl ResultCheck {
-    fn new(row: &NodeDifference, old: (&Snapshot, &NodeId), new: (&Snapshot, &NodeId)) -> Self {
-        let value = |(run, id): (&Snapshot, &NodeId)| run.records.get(id)?.value.clone();
-        let status = Verdict::from(row.status);
-        let (verdict, reason) = if let Some(problem) = problem(old.0, old.1) {
-            // The upgrade is not to blame for this.
-            let reason = format!("had no result before, {problem}");
-            (Verdict::Incomparable, Some(reason))
-        } else if row.status == Status::Removed {
-            (status, Some("is no longer in the model".into()))
-        } else if row.status == Status::Incompatible {
-            (status, Some("has another type now".into()))
-        } else if let Some(problem) = problem(new.0, new.1) {
-            (status, Some(format!("has no result now, {problem}")))
-        } else if status == Verdict::Incomparable {
-            (status, Some("has no saved value to compare".into()))
-        } else {
-            (status, None)
+    fn new(
+        earlier: &SavedResult,
+        run: &Snapshot,
+        id: &NodeId,
+        policy: RunComparison<'_>,
+    ) -> Result<Self> {
+        let mut check = Self {
+            path: earlier.path.clone(),
+            verdict: Verdict::Incomparable,
+            before: None,
+            after: run.records.get(id).and_then(|record| record.value.clone()),
+            reason: None,
         };
-        let path = row.baseline_path.as_ref().or(row.candidate_path.as_ref());
-        Self {
-            path: path.cloned().unwrap_or_else(|| old.1.to_string()),
-            verdict,
-            before: value(old),
-            after: value(new),
-            reason,
+        let before = match &earlier.state {
+            SavedResultState::Present(value) => value,
+            SavedResultState::Unavailable(reason) => {
+                // The upgrade is not to blame for this.
+                check.reason = Some(format!("had no result before, {reason}"));
+                return Ok(check);
+            }
+        };
+        check.before = Some(before.clone());
+        let node = run.graph.nodes.get(id);
+        if node.is_none_or(|node| node.schema != earlier.schema) {
+            let gone = "is no longer in the model";
+            let reason = node.map_or(gone, |_| "has another type now");
+            check.reason = Some(reason.into());
+        } else if let Some((verdict, reason)) = problem(run, id) {
+            check.verdict = verdict;
+            check.reason = Some(format!("has no result now, {reason}"));
+        } else if let Some(after) = &check.after {
+            check.verdict = match policy.compare(earlier.schema.as_deref(), before, after)? {
+                ValueComparison::Different(_) => Verdict::Changed,
+                _ => Verdict::Unchanged,
+            };
+        } else {
+            check.reason = Some("has no saved value to compare".into());
         }
+        Ok(check)
     }
 }
 
 /// Why a run has no value for a node, traced to where it started.
-fn problem<'a>(run: &'a Snapshot, mut id: &'a NodeId) -> Option<String> {
+fn problem<'a>(run: &'a Snapshot, mut id: &'a NodeId) -> Option<(Verdict, String)> {
     let path = |id: &NodeId| match run.graph.nodes.get(id) {
         Some(node) => node.path.clone(),
         None => id.to_string(),
@@ -168,11 +255,16 @@ fn problem<'a>(run: &'a Snapshot, mut id: &'a NodeId) -> Option<String> {
     while let Some(record) = run.records.get(id) {
         id = match (record.outcome, record.blocked_by.first()) {
             (Outcome::Blocked, Some(cause)) => cause,
-            (Outcome::Blocked, None) => return Some(format!("{} is blocked", path(id))),
-            (Outcome::MissingParam, _) => return Some(format!("{} has no value", path(id))),
+            (Outcome::Blocked, None) => {
+                return Some((Verdict::Failed, format!("{} is blocked", path(id))));
+            }
+            // Someone has to answer it, which is no fault in the model.
+            (Outcome::MissingParam, _) => {
+                return Some((Verdict::Incomparable, format!("{} has no value", path(id))));
+            }
             (Outcome::Failed, _) => {
                 let error = record.error.as_deref().unwrap_or("unknown error");
-                return Some(format!("{} failed: {error}", path(id)));
+                return Some((Verdict::Failed, format!("{} failed: {error}", path(id))));
             }
             _ => return None,
         };

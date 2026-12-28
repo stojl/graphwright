@@ -225,9 +225,16 @@ old rule still applies to old contracts, keep both rules in the model instead.
 
 #### Check an upgrade first
 
-`Engine::check_upgrade` upgrades one saved model, calculates the results of its
-earlier run again and compares them. Neither file is modified. Collect the checks
-of all your models in `UpgradeChecks`, which displays what needs attention:
+Save a model with `Engine::save_with_results(&scenario, &run)` to keep the
+requested results of a run you already have. This is optional. `Engine::save`
+leaves them out, and opening a model ignores them. In an application,
+`Commands::save_with_results` keeps the published results which are ready, and
+`file_controls` offers it with a checkbox if the model publishes any. Neither
+calculates anything.
+
+`Engine::check_upgrade` then upgrades a saved model, calculates those results
+again and compares them. The saved model is not modified. Collect the checks of
+all your models in `UpgradeChecks`, which displays what needs attention:
 
 ```console
 $ cargo run --example upgrade_check
@@ -245,10 +252,11 @@ Not compared: 1
 Unchanged: 2
 ```
 
-The earlier results must come from the older version, so save a run with
-`Engine::record_run` whenever you save a model. A result which already failed
-before the upgrade is not counted against it. A change of unit can round
-differently, so give such a check a `FloatTolerance`.
+Results have to be saved before the model changes. For a model saved without
+them, open it with the older code and save it again. A complete run from
+`Engine::record_run` works too. A result which already failed before the upgrade
+is not counted against it. A change of unit can round differently, so give such
+a check a `FloatTolerance`.
 
 ### Stable keys across branches
 

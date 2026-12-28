@@ -10,8 +10,8 @@ pub(crate) mod checked_json;
 pub use crate::engine::{
     Conversion, EntryKind, EntryRecord, IdentityMigration, MigrationDraft, MigrationRegistry,
     ModelManifest, ModuleMigration, ModuleRecord, ModuleUpgrade, ParamRecord, ParamRecordState,
-    RestorePolicy, SavedValues, ScenarioArtifact, Upgrade, UpgradePolicy, UpgradeReport,
-    UpgradeTopology,
+    RestorePolicy, SavedResult, SavedResultState, SavedResults, SavedValues, ScenarioArtifact,
+    Upgrade, UpgradePolicy, UpgradeReport, UpgradeTopology,
 };
 
 /// Write a portable artifact as JSON.

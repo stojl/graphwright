@@ -14,6 +14,7 @@ module! {
         pub try node resolved_department: Department = resolve_department(department, departments);
         #[graph(label = "Group allocation")]
         pub node allocation: u64 = allocate(headcount, budget);
+        publish { allocation }
     }
 }
 

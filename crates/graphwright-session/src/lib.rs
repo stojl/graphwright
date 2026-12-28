@@ -192,6 +192,21 @@ impl<M: ModelDefinition> Session<M> {
         write_json_atomic(&self.shared.engine.save(view.scenario())?, path)
     }
 
+    /// Save the captured scenario with the published results which this view
+    /// has, and return how many. This calculates nothing, so results which
+    /// were never requested or are still outdated are left out.
+    pub fn save_with_results(&self, view: &View<M>, path: impl AsRef<Path>) -> Result<usize>
+    where
+        M::Config: Serialize,
+    {
+        let results = view.saved_results();
+        let count = results.0.len();
+        let mut artifact = self.shared.engine.save(view.scenario())?;
+        artifact.results = Some(results);
+        write_json_atomic(&artifact, path)?;
+        Ok(count)
+    }
+
     fn change(
         &self,
         expected: ViewToken,

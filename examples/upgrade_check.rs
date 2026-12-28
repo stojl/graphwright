@@ -4,9 +4,7 @@
 //! cargo run --example upgrade_check
 //! ```
 use graphwright::{
-    Engine, Result, Value,
-    audit::RunComparison,
-    engine::{Retention, UpgradeChecks},
+    Engine, Result, Value, audit::RunComparison, engine::UpgradeChecks,
     persistence::MigrationRegistry,
 };
 use serde::{Deserialize, Serialize};
@@ -61,7 +59,7 @@ fn from_low(low: f64) -> Result<Rates, String> {
 
 fn main() -> Result<()> {
     let engine = Engine::new();
-    // Load these from where you keep them. Record runs with the old version.
+    // Load these from where you keep them.
     let mut models = Vec::new();
     for (name, low) in [
         ("anna", 0.04),
@@ -71,11 +69,12 @@ fn main() -> Result<()> {
     ] {
         let model = engine.create::<old::Pricing>(())?;
         let model = engine.edit(&model, |tx| tx.set(tx.model().low, low))?;
-        let (saved, run) = engine.record_run(&model, model.published(), Retention::Targets)?;
-        models.push((name, saved, Some(run.archive().clone())));
+        let run = engine.evaluate(&model, model.published())?;
+        models.push((name, engine.save_with_results(&model, &run)?));
     }
+    // Keeping the results is a choice, but there is nothing to compare without.
     let model = engine.create::<old::Pricing>(())?;
-    models.push(("erik", engine.save(&model)?, None));
+    models.push(("erik", engine.save(&model)?));
 
     let mut migrations = MigrationRegistry::default();
     migrations.register("pricing", 1, 2, |draft| {
@@ -85,9 +84,8 @@ fn main() -> Result<()> {
     let exact = RunComparison::default();
     let checks: UpgradeChecks = models
         .iter()
-        .map(|(name, saved, run)| {
-            let check =
-                engine.check_upgrade::<new::Pricing>(saved, run.as_ref(), &migrations, exact);
+        .map(|(name, saved)| {
+            let check = engine.check_upgrade::<new::Pricing>(saved, None, &migrations, exact);
             (*name, check)
         })
         .collect();

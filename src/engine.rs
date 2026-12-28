@@ -12,7 +12,9 @@ mod scenario;
 mod scope;
 mod snapshots;
 
-pub use check::{ResultCheck, UpgradeCheck, UpgradeChecks};
+pub use check::{
+    ResultCheck, SavedResult, SavedResultState, SavedResults, UpgradeCheck, UpgradeChecks,
+};
 pub use context::ExecutionContext;
 pub(crate) use execution::SNAPSHOT_FORMAT;
 pub use execution::{

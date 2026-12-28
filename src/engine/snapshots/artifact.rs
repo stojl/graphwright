@@ -4,7 +4,7 @@ use crate::identity::occurrence;
 use crate::{
     Graph, ModuleId, NodeId, Result,
     engine::{
-        ParamMigrationKind, ParamMigrationOrigin, SourceKind,
+        ParamMigrationKind, ParamMigrationOrigin, SavedResults, SourceKind,
         scenario::{ParamMigrationHistory, ParamState, ParamValue},
     },
     graph::{BuildCompatibility, Description},
@@ -36,8 +36,8 @@ pub enum ParamRecordState {
     Present(Json),
 }
 
-/// Versioned authoritative state. Computed values and runtime handles belong
-/// to separate execution evidence.
+/// Versioned authoritative state. Runtime handles and complete execution
+/// evidence are kept separately.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScenarioArtifact {
@@ -65,6 +65,10 @@ pub struct ScenarioArtifact {
     /// An absent inventory means the writer did not record per-parameter history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param_migration_history: Option<BTreeMap<NodeId, Vec<ParamMigrationOrigin>>>,
+    /// What the model gave when it was saved, if the writer chose to keep it.
+    /// Restoring ignores it, and it is not part of the model's revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<SavedResults>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +207,9 @@ impl ScenarioArtifact {
         // Serializing through Value also gives a canonical order for fields
         // supplied by the artifact format.
         let mut canonical = serde_json::to_value(self)?;
+        if let Some(artifact) = canonical.as_object_mut() {
+            artifact.remove("results");
+        }
         canonical.sort_all_objects();
         Ok(blake3::hash(&serde_json::to_vec(&canonical)?)
             .to_hex()
@@ -394,6 +401,7 @@ impl Engine {
             module_migrations: scenario.module_migrations.to_vec(),
             identity_migrations: scenario.identity_migrations.to_vec(),
             param_migration_history: Some((*scenario.param_migration_history).clone()),
+            results: None,
         };
         artifact.check_header()?;
         artifact.entry_index()?;
@@ -505,6 +513,8 @@ impl Engine {
             (registry.steps[&saved.model_definition][step])(&mut draft)?;
         }
         let mut scenario = saved.clone();
+        // The older version calculated these.
+        scenario.results = None;
         scenario.model_schema_version = M::SCHEMA_VERSION;
         if !path.is_empty() {
             scenario.configuration_schema = M::CONFIG_SCHEMA.into();

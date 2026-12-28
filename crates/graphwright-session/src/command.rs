@@ -248,6 +248,23 @@ impl<M: ModelDefinition> Commands<M> {
         })));
     }
 
+    /// Save the model with the published results which are ready. See
+    /// [`Session::save_with_results`].
+    pub fn save_with_results(&mut self, path: impl Into<PathBuf>)
+    where
+        M::Config: Serialize,
+    {
+        let path = path.into();
+        self.file(File::Save(Box::new(move |session, view| {
+            let count = session.save_with_results(view, &path)?;
+            let plural = if count == 1 { "" } else { "s" };
+            Ok(format!(
+                "Saved {} with {count} result{plural}",
+                path.display()
+            ))
+        })));
+    }
+
     fn file(&mut self, action: File<M>) {
         if self.file.is_some() {
             self.reject(Error::Conflict("Submit one file action at a time.".into()));
