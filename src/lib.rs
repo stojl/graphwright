@@ -36,7 +36,10 @@ pub enum Error {
     MissingDefault { path: String },
     #[error("incomplete scenario (missing params: {missing:?})")]
     Incomplete { missing: Vec<NodeId> },
-    #[error("unresolved migration params: {slots:?}")]
+    #[error(
+        "saved models have no value for {}. In a migration, convert an older param, accept the default or leave it missing",
+        slots.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    )]
     MigrationUnresolved { slots: Vec<NodeId> },
     #[error("handle belongs to another graph")]
     ForeignHandle {

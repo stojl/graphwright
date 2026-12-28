@@ -198,6 +198,31 @@ Portable scenario artifacts can be restored when their model, configuration and 
 - Declare model-controlled operation settings as dependencies or recorded operation configuration. Version an operation through `#[graph(implementation = "operation@2")]` or builder options. Function pointers and captured callables default to reuse within their compiled graph. Use `operation_binding` to identify a callable across compilations and `operation_configuration` for any captured settings outside the recorded resource context.
 - `GraphBuilder::build_version` sets a release label. Supply a transitive build identity through `GraphBuilder::build_identity` or the compile-time `GRAPHWRIGHT_BUILD_IDENTITY` variable for macro roots. The release process is responsible for covering the model, dependencies, toolchain, target, features, and options relevant to analysis. Strict restore reports build compatibility separately from recoverable state. `RestorePolicy::HistoricalImplementation` requires matching build identities. A rerun can make a new observation. Historical retrieval uses the recorded execution and the values it retained.
 
+### Upgrading saved models
+
+A saved model contains its parameters, so it needs a migration when they change.
+Saved runs are only read, and `diff` and Studio compare them without one.
+Raise `model_schema_version` and register what the change means for older models:
+
+| Change | Step in `MigrationRegistry::register` |
+| --- | --- |
+| A value has a new type or unit | `draft.convert("percent", "rate", \|percent: f64\| percent / 100.0)` |
+| Values belong together and some pairs are invalid | `draft.try_convert(["low", "high"], "rates", Rates::new)` |
+| A value has a new key | `draft.rename("rate", "interest")` |
+| A new parameter's default is right for older models | `draft.accept_default("fee")` |
+| Only the model's owner can answer a new parameter | `draft.leave_missing::<f64>("fee")` |
+
+These steps find parameters of the root module by key. That is the parameter's
+name, unless it has a key of its own. To rename a parameter without a migration,
+keep the old key: `pub param interest @ "rate": f64`. Use `register_module`
+for the same steps in every instance of an inner module. A conversion checks the
+saved type, and its result is missing if a value it needs is. The upgraded model
+records which parameters were kept, converted or given a default.
+
+A migration describes the past. Give it a copy of any type or rule which has
+changed since, so that it does not change meaning with the current model. If the
+old rule still applies to old contracts, keep both rules in the model instead.
+
 ### Stable keys across branches
 
 Allocate a dynamic key once per logical entity in the authoritative application

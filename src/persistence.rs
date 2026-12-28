@@ -8,9 +8,10 @@ use std::{io::Write, path::Path};
 pub(crate) mod checked_json;
 
 pub use crate::engine::{
-    EntryKind, EntryRecord, IdentityMigration, MigrationDraft, MigrationRegistry, ModelManifest,
-    ModuleMigration, ModuleRecord, ModuleUpgrade, ParamRecord, ParamRecordState, RestorePolicy,
-    ScenarioArtifact, Upgrade, UpgradePolicy, UpgradeReport, UpgradeTopology,
+    Conversion, EntryKind, EntryRecord, IdentityMigration, MigrationDraft, MigrationRegistry,
+    ModelManifest, ModuleMigration, ModuleRecord, ModuleUpgrade, ParamRecord, ParamRecordState,
+    RestorePolicy, SavedValues, ScenarioArtifact, Upgrade, UpgradePolicy, UpgradeReport,
+    UpgradeTopology,
 };
 
 /// Write a portable artifact as JSON.

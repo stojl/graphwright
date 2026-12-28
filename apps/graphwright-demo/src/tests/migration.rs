@@ -3,13 +3,10 @@ use crate::{
     model::{CompanyConfig, Config, GroupConfig, Plan},
 };
 use graphwright::{
-    Engine, Error, KeyedList, ModelDefinition, ModuleDefinition, Result, Scenario, Value,
-    graph::Entry,
-    persistence::{
-        MigrationRegistry, ModuleMigration, ParamRecordState, ScenarioArtifact, UpgradePolicy,
-    },
+    Engine, Error, KeyedList, ModelDefinition, ModuleDefinition, Result, Scenario,
+    persistence::{MigrationRegistry, ScenarioArtifact, UpgradePolicy},
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,41 +82,13 @@ fn registry() -> Result<MigrationRegistry> {
         Plan::DEFINITION,
         1,
         <Plan as ModuleDefinition>::SCHEMA_VERSION,
-        |local| numeric_value::<Budget>(local, "budget_per_employee"),
+        |local| local.try_convert("budget", "budget", Budget::new),
     )?;
     registry.register_module(
         <crate::model::Group as ModuleDefinition>::DEFINITION,
         1,
         2,
-        |local| numeric_value::<Headcount>(local, "headcount"),
+        |local| local.try_convert("headcount", "headcount", Headcount::new),
     )?;
     Ok(registry)
-}
-
-fn numeric_value<T: Value + Serialize + DeserializeOwned>(
-    local: &mut ModuleMigration<'_>,
-    name: &str,
-) -> Result<()> {
-    let module = local.candidate().inspect_module(local.module_id())?;
-    let Some(Entry::Param(id)) = module.entries.get(name) else {
-        return Err(Error::State(format!(
-            "No {name} parameter in {}",
-            module.path
-        )));
-    };
-    let node = &local.candidate().description().nodes[id];
-    let path = &node.path;
-    let schema = node.schema.clone().expect("checked values are persistent");
-    let mut record = local
-        .param(id)?
-        .cloned()
-        .filter(|record| record.schema == "u32@1")
-        .ok_or_else(|| Error::State(format!("Missing legacy u32 value at {path}")))?;
-    if let ParamRecordState::Present(value) = record.state {
-        let checked: T = serde_json::from_value(value)
-            .map_err(|error| Error::State(format!("Invalid legacy value at {path}: {error}")))?;
-        record.state = ParamRecordState::Present(serde_json::to_value(checked)?);
-    }
-    record.schema = schema;
-    local.replace(record)
 }

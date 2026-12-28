@@ -13,6 +13,11 @@ fn child_id(parent: &str, kind: char, key: &str) -> String {
     format!("{parent}/{kind}{}:{key}", key.len())
 }
 
+/// The identity of a param or node with this key.
+pub(crate) fn node_id(module: &ModuleId, key: &str) -> NodeId {
+    NodeId::new(child_id(module.as_str(), 'n', key))
+}
+
 fn child_path(parent: &str, name: &str) -> String {
     let mut chars = name.chars();
     if chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
@@ -628,7 +633,7 @@ impl GraphBuilder {
             Source::Computed => "computation",
         };
         let path = self.check_child(module, key, name, kind)?;
-        let id = NodeId::new(child_id(module.id.as_str(), 'n', key));
+        let id = node_id(&module.id, key);
         let (entry, param, default, constant) = match source {
             Source::Computed => (Entry::Computation(id.clone()), None, None, None),
             Source::Param(param, default) => (Entry::Param(id.clone()), Some(param), default, None),
