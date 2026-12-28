@@ -1,6 +1,7 @@
 //! Immutable scenarios and demand-driven execution.
 
 mod cache;
+mod check;
 mod context;
 mod execution;
 pub(crate) mod history;
@@ -11,6 +12,7 @@ mod scenario;
 mod scope;
 mod snapshots;
 
+pub use check::{ResultCheck, UpgradeCheck, UpgradeChecks};
 pub use context::ExecutionContext;
 pub(crate) use execution::SNAPSHOT_FORMAT;
 pub use execution::{

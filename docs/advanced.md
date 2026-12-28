@@ -223,6 +223,33 @@ A migration describes the past. Give it a copy of any type or rule which has
 changed since, so that it does not change meaning with the current model. If the
 old rule still applies to old contracts, keep both rules in the model instead.
 
+#### Check an upgrade first
+
+`Engine::check_upgrade` upgrades one saved model, calculates the results of its
+earlier run again and compares them. Neither file is modified. Collect the checks
+of all your models in `UpgradeChecks`, which displays what needs attention:
+
+```console
+$ cargo run --example upgrade_check
+5 saved models
+
+Failed: 1
+  dora: cannot convert to rates: the lower rate -0.01 is negative
+
+Changed: 1
+  carl: price 65.0 → 70.0 (+7.69%)
+
+Not compared: 1
+  erik: no earlier results
+
+Unchanged: 2
+```
+
+The earlier results must come from the older version, so save a run with
+`Engine::record_run` whenever you save a model. A result which already failed
+before the upgrade is not counted against it. A change of unit can round
+differently, so give such a check a `FloatTolerance`.
+
 ### Stable keys across branches
 
 Allocate a dynamic key once per logical entity in the authoritative application

@@ -2,7 +2,8 @@
 
 use graphwright::{
     Engine, Result, Value,
-    engine::{ParamMigrationKind, SourceKind},
+    audit::{FloatTolerance, RunComparison, Verdict},
+    engine::{ParamMigrationKind, Retention, SourceKind, UpgradeCheck, UpgradeChecks},
     module,
     persistence::{MigrationRegistry, ScenarioArtifact, UpgradePolicy},
 };
@@ -225,5 +226,177 @@ fn a_param_which_keeps_its_key_can_be_renamed_without_a_migration() -> Result<()
     let engine = Engine::new();
     let model = engine.restore::<renamed::Pricing>(&saved(&engine, 0.02, None)?)?;
     assert_eq!(model.get(model.model().floor)?, &0.02);
+    Ok(())
+}
+
+fn ratio(rate: &f64) -> std::result::Result<f64, String> {
+    if *rate == 0.0 {
+        return Err("division by zero".into());
+    }
+    Ok(1.0 / rate)
+}
+
+fn premium(rate: &f64, region: &str) -> f64 {
+    rate * region.len() as f64
+}
+
+fn scaled(percent: &f64) -> f64 {
+    percent / 100.0 * 3.0
+}
+
+fn tripled(rate: &f64) -> f64 {
+    rate * 3.0
+}
+
+fn whole(rate: &f64) -> i64 {
+    *rate as i64
+}
+
+mod earlier {
+    use super::{ratio, scaled, tripled};
+    graphwright::module! {
+        #[graph(definition = "results", model_schema_version = 1)]
+        pub Results @ "results"() {
+            pub param percent: f64 = 7.0;
+            pub param divisor: f64 = 2.0;
+            pub node tripled: f64 = scaled(percent);
+            pub try node ratio: f64 = ratio(divisor);
+            pub node onward: f64 = tripled(ratio);
+            pub node premium: f64 = tripled(percent);
+            pub node retyped: f64 = tripled(percent);
+            pub node dropped: f64 = tripled(percent);
+            publish { tripled, onward, premium, retyped, dropped, divisor }
+        }
+    }
+}
+
+mod later {
+    use super::{premium, ratio, tripled, whole};
+    graphwright::module! {
+        #[graph(definition = "results", model_schema_version = 2)]
+        pub Results @ "results"() {
+            pub param rate: f64;
+            pub param denominator: f64;
+            pub param region: String;
+            pub node tripled: f64 = tripled(rate);
+            pub try node ratio: f64 = ratio(denominator);
+            pub node onward: f64 = tripled(ratio);
+            pub node premium: f64 = premium(rate, region);
+            pub node retyped: i64 = whole(rate);
+            publish { tripled, onward, premium, retyped, denominator }
+        }
+    }
+}
+
+/// Upgrade a model with this divisor, reduced by a mistaken migration.
+fn checked(divisor: f64, reduce: f64, policy: RunComparison<'_>) -> Result<UpgradeCheck> {
+    let engine = Engine::new();
+    let model = engine.create::<earlier::Results>(())?;
+    let model = engine.edit(&model, |tx| tx.set(tx.model().divisor, divisor))?;
+    let (saved, run) = engine.record_run(&model, model.published(), Retention::Targets)?;
+    let mut registry = MigrationRegistry::default();
+    registry.register("results", 1, 2, move |draft| {
+        draft.convert("percent", "rate", |percent: f64| percent / 100.0)?;
+        if reduce == 0.0 {
+            draft.rename("divisor", "denominator")?;
+        } else {
+            draft.convert("divisor", "denominator", |old: f64| old - reduce)?;
+        }
+        draft.leave_missing::<String>("region")
+    })?;
+    Ok(engine.check_upgrade::<later::Results>(&saved, Some(run.archive()), &registry, policy))
+}
+
+fn result(check: &UpgradeCheck, path: &str) -> (Verdict, String) {
+    let result = check.results.iter().find(|result| result.path == path);
+    let result = result.unwrap_or_else(|| panic!("no {path} in {check}"));
+    (result.verdict, result.to_string())
+}
+
+#[test]
+fn a_check_says_what_happened_to_each_earlier_result() -> Result<()> {
+    let tolerance = FloatTolerance::new(1e-12, 1e-12)?;
+    let policy = RunComparison {
+        float_tolerance: Some(tolerance),
+        ..RunComparison::default()
+    };
+    let check = checked(2.0, 0.0, policy)?;
+    for (path, verdict, text) in [
+        ("tripled", Verdict::Unchanged, "is unchanged"),
+        ("onward", Verdict::Unchanged, "is unchanged"),
+        // A renamed param is followed.
+        ("divisor", Verdict::Unchanged, "is unchanged"),
+        (
+            "premium",
+            Verdict::Incomparable,
+            "has no result now, region has no value",
+        ),
+        ("retyped", Verdict::Incomparable, "has another type now"),
+        (
+            "dropped",
+            Verdict::Incomparable,
+            "is no longer in the model",
+        ),
+    ] {
+        assert_eq!(result(&check, path), (verdict, format!("{path} {text}")));
+    }
+    assert_eq!(check.unanswered, ["region"]);
+    assert_eq!(check.verdict, Verdict::Incomparable);
+    Ok(())
+}
+
+#[test]
+fn a_check_blames_an_upgrade_only_for_new_failures() -> Result<()> {
+    let exact = RunComparison::default();
+    let check = checked(2.0, 2.0, exact)?;
+    let (verdict, text) = result(&check, "onward");
+    assert_eq!(verdict, Verdict::Failed);
+    assert_eq!(
+        text,
+        "onward has no result now, ratio failed: division by zero"
+    );
+    assert_eq!(check.verdict, Verdict::Failed);
+
+    let check = checked(0.0, 0.0, exact)?;
+    let (verdict, text) = result(&check, "onward");
+    assert_eq!(verdict, Verdict::Incomparable);
+    assert_eq!(
+        text,
+        "onward had no result before, ratio failed: division by zero"
+    );
+    Ok(())
+}
+
+#[test]
+fn checks_of_many_models_list_what_needs_attention() -> Result<()> {
+    let engine = Engine::new();
+    let migrations = migrations()?;
+    let mut checks = UpgradeChecks::default();
+    for (name, low, record) in [
+        ("same", 0.02, true),
+        ("invalid", 0.07, true),
+        ("unrecorded", 0.02, false),
+    ] {
+        let model = engine.restore::<separate::Pricing>(&saved(&engine, low, Some(0.06))?)?;
+        let (saved, run) = engine.record_run(&model, model.model().rate, Retention::Targets)?;
+        let run = record.then(|| run.archive());
+        let exact = RunComparison::default();
+        let check = engine.check_upgrade::<Pricing>(&saved, run, &migrations, exact);
+        checks.0.insert(name.into(), check);
+    }
+    assert_eq!(
+        checks.with(Verdict::Unchanged).collect::<Vec<_>>(),
+        ["same"]
+    );
+    assert_eq!(
+        checks.to_string(),
+        "3 saved models\n\n\
+         Failed: 1\n  \
+         invalid: cannot convert to rates: low 0.07 is above high 0.06\n\n\
+         Not compared: 1\n  \
+         unrecorded: no earlier results; needs region\n\n\
+         Unchanged: 1\n  \
+         same: needs region"
+    );
     Ok(())
 }
