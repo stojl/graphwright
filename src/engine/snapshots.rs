@@ -13,6 +13,7 @@ use crate::{
     query, state,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
@@ -191,6 +192,12 @@ impl<M: ModelDefinition> Scenario<M> {
 
     pub fn get<T: Value>(&self, param: Param<T>) -> Result<&T> {
         self.params.get(param)
+    }
+
+    /// Read a param by its identity, encoded with its type's codec. `None`
+    /// denotes a missing param, while a present `Option::None` is `null`.
+    pub fn get_json(&self, id: &NodeId) -> Result<Option<Json>> {
+        self.params.get_json(id)
     }
 
     /// An absent version denotes a missing param. A present `Option::None`
@@ -395,6 +402,38 @@ impl<M: ModelDefinition> Transaction<M> {
 
     pub fn reset<T: Value>(&mut self, param: Param<T>) -> Result<()> {
         self.stage(param, ParamEdit::Reset)
+    }
+
+    /// Read a param of the candidate as [`Scenario::get_json`] does.
+    pub fn get_json(&self, id: &NodeId) -> Result<Option<Json>> {
+        self.candidate.get_json(id)
+    }
+
+    /// Set a param by its identity, for tools that do not know its type. The
+    /// type's codec decodes the value and enforces what is valid. A field that
+    /// the type does not know is an error, also if its codec ignores it.
+    ///
+    /// This reaches every param. A tool that respects module privacy checks
+    /// [`NodeDescription::public`](crate::graph::NodeDescription::public) first.
+    pub fn set_json(&mut self, id: &NodeId, value: &Json) -> Result<()> {
+        self.stage_json(id, ParamEdit::Set(value))
+    }
+
+    /// Clear a param by its identity.
+    pub fn clear_id(&mut self, id: &NodeId) -> Result<()> {
+        self.stage_json(id, ParamEdit::Clear)
+    }
+
+    /// Reset a param to its default by its identity.
+    pub fn reset_id(&mut self, id: &NodeId) -> Result<()> {
+        self.stage_json(id, ParamEdit::Reset)
+    }
+
+    fn stage_json(&mut self, id: &NodeId, edit: ParamEdit<&Json>) -> Result<()> {
+        let revision = self.candidate.params.revision();
+        self.candidate.params.stage_json(id, edit, revision)?;
+        self.edited_params.insert(id.clone());
+        Ok(())
     }
 
     /// Request a fresh result for this computed node when it is next demanded.

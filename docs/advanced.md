@@ -180,6 +180,18 @@ node again and consumers use its new value version. Previous scenarios and
 retained executions keep their own history. A new execution after cache
 eviction may observe changed external data.
 
+### Edit parameters without their types
+
+A tool that works for any model finds parameters in `graph.description()` and
+has no typed handles for them. `scenario.get_json(&id)` reads a parameter, and
+`tx.set_json(&id, &value)`, `tx.clear_id(&id)` and `tx.reset_id(&id)` change it.
+The codec of the parameter's type decodes the value and enforces what is valid.
+
+A field that the type does not know is an error, also if Serde would ignore it.
+This includes a field given by a `#[serde(alias)]`, since the encoded value
+does not contain it. These methods reach private parameters too. A tool that
+respects module privacy checks `NodeDescription::public` first.
+
 `define`, `try_define` and `try_define_error` accept an operation that returns
 its value or a `Computed<T>` with diagnostics. `try_define_error` records an
 ordinary Rust error's message and source chain. `try_define` retains the
