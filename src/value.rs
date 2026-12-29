@@ -6,6 +6,7 @@ use serde_json::Value as Json;
 use std::{
     any::{Any, TypeId, type_name},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    mem::discriminant,
     sync::Arc,
 };
 
@@ -185,11 +186,13 @@ macro_rules! floats {
                         }
                     },
                     |json| match json {
+                        // Only non-finite numbers are encoded as text, so any
+                        // other text is a mistake and not a tiny number.
                         Json::String(bits) => <$bits>::from_str_radix(bits, 16)
+                            .ok()
                             .map(<$ty>::from_bits)
-                            .map_err(|error| {
-                                query(format!("invalid floating-point encoding: {error}"))
-                            }),
+                            .filter(|value| !value.is_finite())
+                            .ok_or_else(|| query(format!("expected a number, not {bits:?}"))),
                         _ => Ok(serde_json::from_value(json.clone())?),
                     },
                 ))
@@ -446,6 +449,36 @@ impl ErasedCodec {
 
     pub fn decode(&self, value: &Json) -> Result<Erased> {
         (self.decode)(value)
+    }
+}
+
+/// The path of the first object field that is missing from `decoded`, which
+/// encodes what was read from `given`. Serde ignores unknown fields by default.
+/// A null field may be missing, since encoders can omit it. Elements of a set
+/// or map can be reordered, so an element may match any other of its kind.
+pub(crate) fn dropped_field(given: &Json, decoded: &Json) -> Option<String> {
+    match (given, decoded) {
+        (Json::Object(given), Json::Object(decoded)) => {
+            given
+                .iter()
+                .find_map(|(key, value)| match decoded.get(key) {
+                    Some(decoded) => {
+                        dropped_field(value, decoded).map(|path| format!(".{key}{path}"))
+                    }
+                    None => (!value.is_null()).then(|| format!(".{key}")),
+                })
+        }
+        (Json::Array(given), Json::Array(decoded)) => {
+            given.iter().enumerate().find_map(|(index, value)| {
+                let field = dropped_field(value, decoded.get(index)?)?;
+                let kept = decoded.iter().any(|other| {
+                    discriminant(value) == discriminant(other)
+                        && dropped_field(value, other).is_none()
+                });
+                (!kept).then(|| format!("[{index}]{field}"))
+            })
+        }
+        _ => None,
     }
 }
 

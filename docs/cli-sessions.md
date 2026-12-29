@@ -122,12 +122,12 @@ An agent sends the same edit as `set @base 'policies.anna.choices[income]={…}'
 
 4. **Decoding alone accepts mistakes.**
 
-   | Given | Today |
+   | Given | Before the check was added |
    |---|---|
    | `"10"` for an `f64` | Accepted as `8e-323`, since a string holds the bits of a non-finite number |
    | An extra `"benefit": 3` on a `Life` cover | Accepted, and the field is dropped |
 
-   The first matters because a word that is not JSON, like `Stress`, would be read as a string. `set interest abc` would then also succeed. One check covers both: encode the decoded value again and refuse the edit if a given field is gone or a string has become a number. A field given by a Serde alias would be refused too.
+   The first matters because a word that is not JSON, like `Stress`, would be read as a string. `set interest abc` would then also succeed. Both are now errors. A number accepts text only for a non-finite value, and `set_json` encodes the decoded value again and refuses the edit if a given field is gone. A field given by a Serde alias is refused too.
 
 5. **Type errors are already good.** An invalid enum value gives ``unknown variant `Stres`, expected `Base` or `Stress` ``. An agent can recover from that, so a description of allowed values can wait.
 
@@ -226,6 +226,5 @@ Left out for now are changes to the structure and the MCP server.
 
 ## What the core needs
 
-- **Read and change a parameter by `NodeId` and JSON**, on `Scenario` and `Transaction`. The graph already keeps a codec for each type, and `clear` and `reset` do not need the type at all.
-- **The check in point 4**, in the same place, so that an MCP server gets it too.
+- **Read and change a parameter by `NodeId` and JSON**, with the checks in point 4. Done in `Scenario::get_json` and `Transaction::set_json`, `clear_id` and `reset_id`.
 - **Entries and fields**, as the next step. `set` with a whole value works without them.

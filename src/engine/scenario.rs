@@ -4,9 +4,10 @@ use crate::{
     Error, Graph, NodeId, Param, Result, Value,
     graph::GraphRevisionId,
     query,
-    value::{Erased, downcast},
+    value::{Erased, ErasedCodec, downcast, dropped_field},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
@@ -246,18 +247,74 @@ impl ParamState {
         scenario: Uuid,
     ) -> Result<NodeId> {
         let id = self.graph.node_id(param)?.clone();
+        let edit = match edit {
+            ParamEdit::Set(value) => ParamEdit::Set(Arc::new(value) as Erased),
+            ParamEdit::Clear => ParamEdit::Clear,
+            ParamEdit::Reset => ParamEdit::Reset,
+        };
+        self.stage_erased(&id, edit, scenario)?;
+        Ok(id)
+    }
+
+    /// The caller has checked that the ID is a parameter and the value has its type.
+    fn stage_erased(&mut self, id: &NodeId, edit: ParamEdit<Erased>, scenario: Uuid) -> Result<()> {
         let value = match edit {
-            ParamEdit::Set(value) => Some((Arc::new(value) as Erased, SourceKind::Set)),
+            ParamEdit::Set(value) => Some((value, SourceKind::Set)),
             ParamEdit::Clear => None,
-            ParamEdit::Reset => Some((Self::default_value(&self.graph, &id)?, SourceKind::Reset)),
+            ParamEdit::Reset => Some((Self::default_value(&self.graph, id)?, SourceKind::Reset)),
         };
         let values = Arc::make_mut(&mut self.values);
         if let Some((value, kind)) = value {
-            values.insert(id.clone(), ParamValue::new(value, &id, scenario, kind, []));
+            values.insert(id.clone(), ParamValue::new(value, id, scenario, kind, []));
         } else {
-            values.remove(&id);
+            values.remove(id);
         }
-        Ok(id)
+        Ok(())
+    }
+
+    /// Stage an edit of a parameter whose type is known only to its graph.
+    pub(super) fn stage_json(
+        &mut self,
+        id: &NodeId,
+        edit: ParamEdit<&Json>,
+        scenario: Uuid,
+    ) -> Result<()> {
+        let (path, codec) = self.param_codec(id)?;
+        let edit = match edit {
+            ParamEdit::Set(json) => {
+                let invalid = |error: Error| query(format!("{path}: {error}"));
+                let value = codec.decode(json).map_err(invalid)?;
+                let decoded = codec.encode(&value).map_err(invalid)?;
+                if let Some(field) = dropped_field(json, &decoded) {
+                    return Err(query(format!("{path}: unknown field {field}")));
+                }
+                ParamEdit::Set(value)
+            }
+            ParamEdit::Clear => ParamEdit::Clear,
+            ParamEdit::Reset => ParamEdit::Reset,
+        };
+        self.stage_erased(id, edit, scenario)
+    }
+
+    pub(super) fn get_json(&self, id: &NodeId) -> Result<Option<Json>> {
+        let (_, codec) = self.param_codec(id)?;
+        let value = self.values.get(id);
+        value.map(|value| codec.encode(&value.value)).transpose()
+    }
+
+    fn param_codec(&self, id: &NodeId) -> Result<(String, ErasedCodec)> {
+        let node = self
+            .graph
+            .description()
+            .nodes
+            .get(id)
+            .ok_or_else(|| query(format!("unknown node {id}")))?;
+        let path = node.path.clone();
+        if node.param.is_none() {
+            return Err(Error::ReadOnlyHandle { path });
+        }
+        let codec = self.graph.compiled(id).codec.clone();
+        Ok((path, codec.expect("a parameter has a persistent type")))
     }
 
     pub(super) fn values(&self) -> &BTreeMap<NodeId, ParamValue> {
