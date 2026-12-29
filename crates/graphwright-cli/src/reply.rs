@@ -45,6 +45,8 @@ pub struct Param {
     /// Whether it has a value. An empty option is set, with the value null.
     pub set: bool,
     pub private: bool,
+    /// The value is a list of pairs, and `set` can change one entry.
+    pub map: bool,
     #[serde(flatten)]
     pub shown: Shown,
 }
@@ -375,14 +377,21 @@ impl Display for Reply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Params { params, .. } => {
-                let rows: Vec<_> = params
-                    .iter()
-                    .map(|param| {
-                        let private = if param.private { "private" } else { "" };
+                let mut rows = Vec::new();
+                for param in params {
+                    let private = if param.private { "private" } else { "" };
+                    let value = param.shown.value.as_ref().filter(|_| param.map);
+                    if let Some(entries) = value.and_then(entries).filter(|all| !all.is_empty()) {
+                        rows.push([param.path.clone(), String::new(), private.into()]);
+                        let entries = entries.into_iter();
+                        rows.extend(entries.map(|(key, value)| {
+                            [format!("  {key}"), value.to_string(), String::new()]
+                        }));
+                    } else {
                         let value = param.shown.text(Json::to_string);
-                        [param.path.clone(), value, private.into()]
-                    })
-                    .collect();
+                        rows.push([param.path.clone(), value, private.into()]);
+                    }
+                }
                 Table(&rows).fmt(f)
             }
             Self::Results { available } => {

@@ -2,7 +2,7 @@
 
 This is step 1 of [Editing a model from a CLI, an agent or the GUI](editing-models.md#possible-order). It plays through the portfolio and covers examples, once as a person and once as an agent, to see what the basic CLI needs.
 
-The sessions were written before the CLI was built, and its layout differs in places. Entries and parts of a value, `add`, `remove`, `describe` and `in` do not exist yet. The totals and the quoted type errors come from running the models on 2026-12-29. Differences and percentages are calculated from those totals.
+The sessions were written before the CLI was built, and its layout differs in places. Fields of a value, `describe` and `in` do not exist yet. The totals and the quoted type errors come from running the models on 2026-12-29. Differences and percentages are calculated from those totals.
 
 ## A person with the portfolio
 
@@ -151,38 +151,39 @@ A full path always works, but a person should rarely have to type one.
 
 **Names and keys.** A path is made from display names. In the workforce demo one is `companies.Northwind.groups["Field team"].headcount`, since the core puts a name that is not a plain identifier in brackets. It stops working if the team is renamed. Each member of a collection can therefore be given by its name or its key. Names stay the default in output, since a generated key is a UUID. If one member's name is another's key, the path is ambiguous and is refused.
 
-## Parts of a value
+## Entries of a map
 
-`set` can change a part of a parameter. It still makes a whole new value, which the type checks.
+`set`, `add` and `remove` change one entry. They still make a whole new value, which the type checks.
 
 ```text
-> show anna.choices
-family       Life { insured: 500000 }
-income       Life { insured: 200000 }
-retirement   Pension { contribution: 4000 }
+> params anna.choices
+policies.anna.choices
+  ["family"]       {"Life":{"insured":500000.0}}
+  ["income"]       {"Life":{"insured":200000.0}}
+  ["retirement"]   {"Pension":{"contribution":4000.0}}
 
-> set anna.choices[family].insured 600000
-> set anna.choices[income] Disability { benefit: 2000, waiting_months: 6 }
-> add anna.choices[travel] Life { insured: 50000 }
+> set anna.choices[income] {"Disability":{"benefit":2000,"waiting_months":6}}
+> add anna.choices[travel] {"Life":{"insured":50000}}
 > remove anna.choices[retirement]
-
-> set anna.choices[retirement].benefit 2000
-error: retirement is Pension, which has no benefit
 ```
 
 - **`set` needs an existing entry and `add` a new one.** Otherwise the misspelled `choices[incom]` would add a fourth cover. In the model that raises the total from 9,449.25 to 10,409.25 without an error.
-- **Values can be written as in Rust or as JSON.** The first is easier to type and is what the CLI prints. `set PATH --from FILE` reads a large value.
-- **The type decides which fields can be changed.** Fields of an enum variant and of a struct with only `pub` fields can be set directly. A struct with a private field can only be changed as a whole. `--private` does not go around this, since the rule protects the meaning of the value.
-- **Another variant means a new entry.** Nothing is carried over from the old one.
-- **`describe PATH` lists the variants, fields and types.**
+- **A key is text or a number**, depending on the type of the map. A quoted key is always text.
+- **This works for maps in the core's encoding.** Lists, sets and maps inside a struct are set as a whole.
+
+## Parts of an entry
+
+These are not built.
+
+- **Fields**, as in `set anna.choices[family].insured 600000`. The type would decide which can be changed. Fields of an enum variant and of a struct with only `pub` fields can be set directly. A struct with a private field can only be changed as a whole. `--private` does not go around this, since the rule protects the meaning of the value.
+- **`describe PATH`**, which lists the variants, fields and types.
+- **Values written as in Rust**, such as `Life { insured: 50000 }`, and `set PATH --from FILE` for a large value.
 
 `#[derive(Value)]` has to record the fields for this. Today it records only the schema. Serde attributes such as `rename` can make the JSON differ from the source. The common ones can be supported, and other types are set as a whole.
 
-It covers entries of a collection and the fields directly in them. Anything deeper is set as a whole at first, because a map inside a struct is encoded differently from a map that is the parameter itself.
-
 ## Commands
 
-The first version, in `crates/graphwright-cli`, has the commands below, with whole values. A node ID can be given in place of a path. `add`, `remove`, `describe` and parts of a value come right after it.
+The first version, in `crates/graphwright-cli`, has the commands below. A node ID can be given in place of a path.
 
 | Command | Does |
 |---|---|
@@ -190,6 +191,7 @@ The first version, in `crates/graphwright-cli`, has the commands below, with who
 | `results [PATH]` | List published results |
 | `show [@SCENARIO] PATH...` | Calculate and print results |
 | `set [@SCENARIO] PATH=VALUE... [as NAME]` | Make a new scenario in one edit |
+| `add`, `remove` | The same for an entry of a map, `PATH[KEY]` |
 | `clear`, `reset` | The same for removing a value or returning to its default |
 | `compare @A @B [PATH...]` | Changed parameters and results. Without paths, all published results. |
 | `scenarios`, `use @NAME`, `undo` | Move between scenarios |
@@ -227,4 +229,4 @@ Left out for now are changes to the structure and the MCP server.
 ## What the core needs
 
 - **Read and change a parameter by `NodeId` and JSON**, with the checks in point 4. Done in `Scenario::get_json` and `Transaction::set_json`, `clear_id` and `reset_id`.
-- **Entries and fields**, as the next step. `set` with a whole value works without them.
+- **Fields of a value**, if they turn out to be needed. Entries of a map needed no change to the core.

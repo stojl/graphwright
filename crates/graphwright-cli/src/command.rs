@@ -9,6 +9,10 @@ results [PATH]                     List published results
 show [@SCENARIO] PATH...           Calculate results
 set [@SCENARIO] PATH=VALUE... [as NAME]
                                    Change parameters in a new scenario
+add [@SCENARIO] PATH[KEY]=VALUE... [as NAME]
+                                   Add entries to a map
+remove [@SCENARIO] PATH[KEY]... [as NAME]
+                                   Remove entries from a map
 clear [@SCENARIO] PATH... [as NAME]
                                    Remove the values of parameters
 reset [@SCENARIO] PATH... [as NAME]
@@ -27,11 +31,14 @@ Options, given right after the command
   --force     Replace an existing file when saving
 
 A short path such as `discount` works if only one parameter or result matches.
-VALUE is JSON. A plain word is text. `set PATH VALUE` changes one parameter.";
+VALUE is JSON. A plain word is text. `set PATH VALUE` changes one parameter, and
+`set PATH[KEY] VALUE` one entry of a map.";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Edit {
     Set(Vec<(String, Json)>),
+    Add(Vec<(String, Json)>),
+    Remove(Vec<String>),
     Clear(Vec<String>),
     Reset(Vec<String>),
 }
@@ -274,7 +281,7 @@ pub(crate) fn parse(line: &str) -> Result<Option<Command>> {
                 full,
             }
         }
-        "set" | "clear" | "reset" => {
+        "set" | "add" | "remove" | "clear" | "reset" => {
             let ([private], base) = words.leading(["--private"])?;
             let name = words.name();
             if words.rest.is_empty() {
@@ -282,6 +289,8 @@ pub(crate) fn parse(line: &str) -> Result<Option<Command>> {
             }
             let edit = match command {
                 "set" => Edit::Set(words.assignments()?),
+                "add" => Edit::Add(words.assignments()?),
+                "remove" => Edit::Remove(words.paths()),
                 "clear" => Edit::Clear(words.paths()),
                 _ => Edit::Reset(words.paths()),
             };

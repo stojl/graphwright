@@ -25,6 +25,7 @@
 //! first error. With `--json` each reply is one line of JSON.
 
 mod command;
+mod entry;
 mod path;
 mod reply;
 mod shell;

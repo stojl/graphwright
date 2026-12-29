@@ -2,7 +2,8 @@
 
 use crate::{
     command::{Command, Edit, USAGE, error, parse},
-    path::{find, within},
+    entry,
+    path::{find, find_param, within},
     reply::{Change, Param, Reply, Row, Scenario as Listed, Shown, parts, plain},
 };
 use graphwright::{
@@ -30,12 +31,15 @@ pub struct Shell<M: ModelDefinition> {
     private_allowed: bool,
 }
 
-fn nodes(graph: &Description, keep: fn(&NodeDescription) -> bool) -> impl Iterator<Item = &NodeId> {
+fn nodes(
+    graph: &Description,
+    keep: fn(&NodeDescription) -> bool,
+) -> impl Iterator<Item = &NodeId> + Clone {
     let kept = graph.nodes.iter().filter(move |(_, node)| keep(node));
     kept.map(|(id, _)| id)
 }
 
-fn params(graph: &Description) -> impl Iterator<Item = &NodeId> {
+fn params(graph: &Description) -> impl Iterator<Item = &NodeId> + Clone {
     nodes(graph, |node| node.param.is_some())
 }
 
@@ -62,16 +66,12 @@ fn changes<M: ModelDefinition>(before: &Scenario<M>, after: &Scenario<M>) -> Res
         }
         let node = graphs[1].nodes.get(id).or_else(|| graphs[0].nodes.get(id));
         let node = node.expect("in one of the graphs");
-        let is_map = node
-            .schema
-            .as_ref()
-            .is_some_and(|name| name.starts_with("map<"));
         changed.push(Change {
             path: node.path.clone(),
             id: id.clone(),
             private: !node.public,
             parts: match (&old, &new) {
-                (Some(old), Some(new)) => parts(old, new, is_map),
+                (Some(old), Some(new)) => parts(old, new, entry::is_map(node)),
                 _ => Vec::new(),
             },
             before: old,
@@ -276,6 +276,7 @@ where
                     .map_or_else(String::new, |param| param.description.clone()),
                 set: value.is_some(),
                 private: !node.public,
+                map: entry::is_map(node),
                 shown: value.map_or_else(Shown::default, |value| Shown::new(value, full)),
             });
         }
@@ -328,9 +329,10 @@ where
         let name = self.new_name(name)?;
         let base = self.get(base)?;
         let graph = base.scenario.graph().description();
-        let mut seen = BTreeSet::new();
+        let mut whole = BTreeSet::new();
+        let mut entries = BTreeSet::new();
         let mut resolve = |path: &str| {
-            let id = find(graph, path, "parameter", params(graph))?;
+            let (id, key) = find_param(graph, path, params(graph))?;
             let node = &graph.nodes[id];
             if !node.public && !private {
                 let hint = if self.private_allowed {
@@ -341,21 +343,52 @@ where
                 let path = &node.path;
                 return Err(error(format!("{path} is private to its module{hint}")));
             }
-            if !seen.insert(id) {
+            let twice = match &key {
+                Some(key) => whole.contains(id) || !entries.insert((id, key.text.clone())),
+                None => !whole.insert(id) || entries.iter().any(|(entry, _)| *entry == id),
+            };
+            if twice {
                 return Err(error(format!("{} is given twice", node.path)));
             }
-            Ok(id)
+            Ok((id, key))
         };
-        let scenario = self.engine.edit(&base.scenario, |tx| match edit {
-            Edit::Set(values) => values
-                .iter()
-                .try_for_each(|(path, value)| tx.set_json(resolve(path)?, value)),
-            Edit::Clear(paths) => paths
-                .iter()
-                .try_for_each(|path| tx.clear_id(resolve(path)?)),
-            Edit::Reset(paths) => paths
-                .iter()
-                .try_for_each(|path| tx.reset_id(resolve(path)?)),
+        let scenario = self.engine.edit(&base.scenario, |tx| {
+            match edit {
+                Edit::Set(values) => {
+                    for (path, value) in values {
+                        match resolve(path)? {
+                            (id, None) => tx.set_json(id, value)?,
+                            (id, Some(key)) => entry::set(tx, id, &key, value)?,
+                        }
+                    }
+                }
+                Edit::Add(values) => {
+                    for (path, value) in values {
+                        let (id, key) = resolve(path)?;
+                        entry::add(tx, id, &entry::required(key, "add", path)?, value)?;
+                    }
+                }
+                Edit::Remove(paths) => {
+                    for path in paths {
+                        let (id, key) = resolve(path)?;
+                        entry::remove(tx, id, &entry::required(key, "remove", path)?)?;
+                    }
+                }
+                Edit::Clear(paths) | Edit::Reset(paths) => {
+                    for path in paths {
+                        match resolve(path)? {
+                            (_, Some(_)) => {
+                                return Err(error(format!(
+                                    "{path} is an entry. Use remove, or give the whole parameter"
+                                )));
+                            }
+                            (id, None) if matches!(edit, Edit::Clear(_)) => tx.clear_id(id)?,
+                            (id, None) => tx.reset_id(id)?,
+                        }
+                    }
+                }
+            }
+            Ok(())
         })?;
         let changed = changes(&base.scenario, &scenario)?;
         let from = base.name.clone();
