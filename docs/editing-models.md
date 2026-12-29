@@ -134,7 +134,7 @@ These were designed for the example and turned out not to be needed.
 
 Which parameters it may change is settled in [CLI sessions](cli-sessions.md#parameters-that-are-not-pub).
 
-- Should it change the structure, such as adding a company? That edits the configuration rather than a parameter.
+- Should it change the structure, such as adding a company? See [below](#changing-the-structure).
 - Should it show results that are not published?
 - Where should the description of allowed values come from? It could be derived from the type or written by the author.
 - How much should a reply contain? A large result could fill an agent's context, so it may need limits or a summary.
@@ -151,3 +151,22 @@ Which parameters it may change is settled in [CLI sessions](cli-sessions.md#para
 3. **Build the basic CLI** with named scenarios, and text and JSON output. Done in `crates/graphwright-cli`.
 4. **Add entries of maps.** Done.
 5. **Add the MCP server** if starting with an empty cache turns out to matter.
+
+## Changing the structure
+
+Undecided, and nothing is built. The first question is who would add a group from a terminal, and why. Trying out a new company, entering a real portfolio and letting an agent suggest changes need different things. Until then, a new structure comes from the configuration the program starts with.
+
+**Settled:** the CLI stays within the structure of the model. It could at most add or remove members of a collection that the model declares with `for`. A new kind of module, node or formula is a change to the Rust code.
+
+`Engine::reconfigure` already rebuilds a model from a changed configuration and keeps edited parameters. In the portfolio example, the configuration only holds the starting values of a group. Tried on 2026-12-29:
+
+| Edit | Result |
+|---|---|
+| Change `annual_payment` in the configuration of an existing group | The parameter keeps its value, without an error |
+| Copy the configuration of a group whose payment was edited | The copy gets the starting value, not the edited one |
+| Change the ID of a group | Its edited payment is lost and returns to the starting value |
+| Remove a group and add the same ID again | An error, since a retired identity requires explicit restoration |
+
+So editing the configuration as raw JSON would be misleading.
+
+**An idea, not decided:** `add company_0.groups[pension] {…}` and `remove company_0.groups[group_1]`, as for entries of a map. Existing groups are still changed with `set`. The CLI cannot see where a group belongs in the configuration, because `for group in spec.groups` is Rust code. The author would declare that for each collection that may change, and the others stay closed.
