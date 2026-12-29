@@ -38,22 +38,48 @@ fn segments<'a>(graph: &'a Description, id: &NodeId) -> Vec<Segment<'a>> {
     segments
 }
 
-/// Split `a.b["c d"].e` or `a.b[c].e` into names.
+/// The key of an entry, as in `choices[income]`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Key {
+    pub text: String,
+    /// A quoted key is always text. Others can be a number, for instance.
+    pub quoted: bool,
+}
+
 fn names(path: &str) -> Result<Vec<String>> {
+    Ok(split(path)?.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Separate the last name from a path that ends in brackets.
+fn split_key(path: &str) -> Result<Option<(&str, Key)>> {
+    let Some((text, start)) = split(path)?.pop() else {
+        return Ok(None);
+    };
+    let brackets = &path[start..];
+    if start == 0 || !brackets.starts_with('[') {
+        return Ok(None);
+    }
+    let quoted = brackets.starts_with("[\"");
+    Ok(Some((&path[..start], Key { text, quoted })))
+}
+
+/// Split `a.b["c d"].e` or `a.b[c].e` into names and where each starts.
+fn split(path: &str) -> Result<Vec<(String, usize)>> {
     let invalid = || error(format!("invalid path {path:?}"));
     let mut names = Vec::new();
     let mut rest = path;
     while !rest.is_empty() {
+        let start = path.len() - rest.len();
         if let Some(inner) = rest.strip_prefix('[') {
             if inner.starts_with('"') {
                 let mut read = serde_json::Deserializer::from_str(inner).into_iter::<String>();
                 let name = read.next().ok_or_else(invalid)?.map_err(|_| invalid())?;
-                names.push(name);
+                names.push((name, start));
                 rest = &inner[read.byte_offset()..];
                 rest = rest.strip_prefix(']').ok_or_else(invalid)?;
             } else {
                 let (name, after) = inner.split_once(']').ok_or_else(invalid)?;
-                names.push(name.into());
+                names.push((name.into(), start));
                 rest = after;
             }
         } else {
@@ -63,10 +89,10 @@ fn names(path: &str) -> Result<Vec<String>> {
                 rest.strip_prefix('.').ok_or_else(invalid)?
             };
             let end = rest_of.find(['.', '[']).unwrap_or(rest_of.len());
-            names.push(rest_of[..end].into());
+            names.push((rest_of[..end].into(), start));
             rest = &rest_of[end..];
         }
-        if names.last().is_some_and(String::is_empty) {
+        if names.last().is_some_and(|(name, _)| name.is_empty()) {
             return Err(invalid());
         }
     }
@@ -155,6 +181,46 @@ pub(crate) fn find<'a>(
             Err(error(message))
         }
     }
+}
+
+/// Find a parameter, or a parameter and the key of an entry in its value.
+pub(crate) fn find_param<'a>(
+    graph: &'a Description,
+    path: &str,
+    params: impl Iterator<Item = &'a NodeId> + Clone,
+) -> Result<(&'a NodeId, Option<Key>)> {
+    if path.starts_with('/') {
+        // An ID can itself contain brackets, so look for it first.
+        let entry = params.clone().find_map(|id| {
+            let key = path.strip_prefix(id.as_str())?;
+            key.starts_with('[').then_some((id, key))
+        });
+        if let Some((id, key)) = entry {
+            // The key needs something before it to be split off.
+            let (_, key) = split_key(&format!("x{key}"))?
+                .ok_or_else(|| error(format!("invalid path {path:?}")))?;
+            return Ok((id, Some(key)));
+        }
+        return Ok((find(graph, path, "parameter", params)?, None));
+    }
+    if !matching(graph, path, params.clone())?.is_empty() {
+        return Ok((find(graph, path, "parameter", params)?, None));
+    }
+    if let Some((prefix, key)) = split_key(path)?
+        && !matching(graph, prefix, params.clone())?.is_empty()
+    {
+        return Ok((find(graph, prefix, "parameter", params)?, Some(key)));
+    }
+    // The path may go further into a value than can be changed.
+    for (_, start) in split(path)?.into_iter().skip(1).rev() {
+        if let [id] = matching(graph, &path[..start], params.clone())?[..] {
+            let (param, part) = (&graph.nodes[id].path, &path[start..]);
+            return Err(error(format!(
+                "{part} in {param} cannot be changed on its own. Set the whole value, or a whole entry of a map"
+            )));
+        }
+    }
+    Ok((find(graph, path, "parameter", params)?, None))
 }
 
 /// Keep the nodes that a path means or that are inside a module it means.

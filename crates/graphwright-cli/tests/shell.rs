@@ -54,6 +54,7 @@ module! {
         };
         pub param entered: Entered = Entered::default();
         pub param limits: BTreeMap<String, f64> = [("x".to_owned(), 1.0), ("y".to_owned(), 2.0)].into();
+        pub param years: BTreeMap<u32, f64> = BTreeMap::new();
         pub param text: String = "short".to_owned();
         param scale: f64 = 1.0;
         node total: f64 = sum(companies[*].liability);
@@ -356,4 +357,50 @@ fn models_are_saved_and_opened() {
     assert!(refused(&mut other, &format!("open {run}")).contains("a run with results"));
     assert!(refused(&mut other, "open /missing/file.json").contains("cannot open"));
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn entries_of_a_map_change_one_at_a_time() {
+    let mut shell = shell();
+    let reply = text(&mut shell, "set limits[x] 5");
+    assert_eq!(reply, "@s1 = @base with\n  limits\n    [\"x\"]   1.0 → 5.0");
+    text(&mut shell, r#"add limits[z]=3 limits["a b"]=4"#);
+    assert!(text(&mut shell, "remove limits[y]").contains(r#"["y"]   2.0 → (none)"#));
+    let listed = text(&mut shell, "params limits");
+    assert_eq!(
+        listed,
+        "limits\n  [\"a b\"]   4.0\n  [\"x\"]     5.0\n  [\"z\"]     3.0"
+    );
+
+    assert!(refused(&mut shell, "set limits[w] 1").contains("Use add for a new one"));
+    assert!(refused(&mut shell, "add limits[x] 1").contains("Use set to change it"));
+    assert!(refused(&mut shell, "remove limits[w]").contains("no entry \"w\""));
+    assert!(refused(&mut shell, "set limits[x] true").starts_with("limits: "));
+    assert!(refused(&mut shell, "add limits 1").contains("as in limits[KEY]"));
+    assert!(refused(&mut shell, "clear limits[x]").contains("Use remove"));
+    assert!(refused(&mut shell, "set text[x] 1").contains("text is not a map"));
+    assert!(refused(&mut shell, "set limits[x].low 1").contains("cannot be changed on its own"));
+    assert!(refused(&mut shell, "set entered.a 1").contains(".a in entered cannot be changed"));
+    assert!(refused(&mut shell, "set limits[x]=1 limits[x]=2").contains("given twice"));
+    assert!(refused(&mut shell, "set limits=[] limits[x]=2").contains("given twice"));
+    assert!(refused(&mut shell, "set limits[x]=2 limits=[]").contains("given twice"));
+}
+
+#[test]
+fn keys_can_be_numbers() {
+    let mut shell = shell();
+    // The error is about the value, also while the map is empty.
+    assert!(refused(&mut shell, "add years[2026] true").contains("boolean"));
+    text(&mut shell, "add years[2026]=1 years[2027]=2");
+    text(&mut shell, "set years[2026] 3");
+    let params = json(&mut shell, "params years");
+    assert_eq!(
+        params["params"][0]["value"],
+        json!([[2026, 3.0], [2027, 2.0]])
+    );
+    let id = params["params"][0]["id"].as_str().unwrap().to_owned();
+    assert!(text(&mut shell, &format!("remove {id}[2027]")).contains("[2027]   2.0 → (none)"));
+    // The same key is text in a map with text keys.
+    assert!(text(&mut shell, "add limits[2026] 1").contains(r#"["2026"]"#));
+    assert!(refused(&mut shell, "add years[soon] 1").starts_with("years: "));
 }

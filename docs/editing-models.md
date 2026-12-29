@@ -32,7 +32,7 @@ fn main() -> ExitCode {
 > save
 ```
 
-`set` replaces the whole value of a parameter. Changing one entry of a map comes next. [CLI sessions](cli-sessions.md) has the details.
+`set` replaces the whole value of a parameter, or one entry of a map. [CLI sessions](cli-sessions.md) has the details.
 
 | Who | Provides |
 |---|---|
@@ -149,5 +149,5 @@ Which parameters it may change is settled in [CLI sessions](cli-sessions.md#para
 1. **Write out sessions by hand** for the portfolio and covers examples, one as a person and one as an agent. Done in [CLI sessions](cli-sessions.md).
 2. **Add `get` and `set` by node ID and JSON** to the core. Done, see [Edit parameters without their types](advanced.md#edit-parameters-without-their-types).
 3. **Build the basic CLI** with named scenarios, and text and JSON output. Done in `crates/graphwright-cli`.
-4. **Add entries of maps.**
+4. **Add entries of maps.** Done.
 5. **Add the MCP server** if starting with an empty cache turns out to matter.
