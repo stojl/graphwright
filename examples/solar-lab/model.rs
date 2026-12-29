@@ -1,5 +1,5 @@
 use graphwright::{
-    Engine, NodeId, Param, Result, Scenario, Transaction, Value,
+    Engine, NodeId, Param, Publish, Result, Scenario, Transaction, Value,
     audit::Status,
     engine::{Execution, Outcome, Provenance},
     graph::ParamDescription,
@@ -8,7 +8,7 @@ use graphwright::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Publish)]
 #[serde(try_from = "f64")]
 struct Finite(f64);
 
@@ -31,7 +31,7 @@ struct CapacityKw(Finite);
 #[graph(schema = "solar-annual-yield@1")]
 struct AnnualYield(Finite);
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value, Publish)]
 #[graph(schema = "solar-annual-kwh@1")]
 struct AnnualGeneration(Finite);
 
@@ -39,7 +39,7 @@ struct AnnualGeneration(Finite);
 #[graph(schema = "solar-usd-per-kwh@1")]
 struct ElectricityPrice(Finite);
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value, Publish)]
 #[graph(schema = "solar-annual-usd@1")]
 struct AnnualDollars(Finite);
 
@@ -51,7 +51,7 @@ struct InstallationPrice(Finite);
 #[graph(schema = "solar-usd@1")]
 struct Dollars(Finite);
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, Value, Publish)]
 #[graph(schema = "solar-years@1")]
 struct Years(Finite);
 
@@ -138,6 +138,7 @@ module! {
 
             pub try node simple_payback: Years = payback(upfront_cost, net_savings);
         }
+        publish { production.annual_generation, economics.net_savings, economics.simple_payback }
     }
 }
 
@@ -193,11 +194,7 @@ impl Lab {
         let report = baseline.compare(current)?;
         let baseline = baseline.archive();
         let current = current.archive();
-        let metrics = [
-            graph.node_id(model.production.annual_generation)?,
-            graph.node_id(model.economics.net_savings)?,
-            graph.node_id(model.economics.simple_payback)?,
-        ];
+        let metrics = graph.published(model.module_id())?;
         let nodes = graph
             .order()
             .iter()
@@ -209,7 +206,7 @@ impl Lab {
                     name: &node.name,
                     path: &node.path,
                     param: node.param.as_ref(),
-                    output: metrics.contains(&id),
+                    published: metrics.contains(id),
                     dependencies: &node.dependencies,
                     impact: current.graph.impact(id)?,
                     baseline: baseline.records[id].value.as_ref(),
@@ -262,7 +259,7 @@ struct NodeView<'a> {
     name: &'a str,
     path: &'a str,
     param: Option<&'a ParamDescription>,
-    output: bool,
+    published: bool,
     dependencies: &'a [NodeId],
     impact: std::collections::BTreeSet<NodeId>,
     baseline: Option<&'a Json>,

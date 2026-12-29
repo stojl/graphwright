@@ -17,7 +17,8 @@ pub enum Filter {
     #[default]
     All,
     Params,
-    Outputs,
+    Requested,
+    Published,
     Changed,
     Problems,
     NotUsed,
@@ -28,7 +29,8 @@ impl Filter {
         match self {
             Self::All => "All",
             Self::Params => "Parameters",
-            Self::Outputs => "Requested",
+            Self::Requested => "Requested",
+            Self::Published => "Published",
             Self::Changed => "Changed",
             Self::Problems => "Problems",
             Self::NotUsed => "Not used",
@@ -40,7 +42,10 @@ impl Filter {
         match self {
             Self::All => true,
             Self::Params => run.node(id).is_some_and(|node| node.param.is_some()),
-            Self::Outputs => run
+            Self::Published => run
+                .node(id)
+                .is_some_and(|node| node.published_shape.is_some()),
+            Self::Requested => run
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.requested.contains(id)),
@@ -58,6 +63,8 @@ impl Filter {
 pub struct Navigator {
     pub search: String,
     pub filter: Filter,
+    /// Modules closed while a filter is active. The others stand open.
+    closed: BTreeSet<ModuleId>,
     reveal: bool,
 }
 
@@ -98,35 +105,51 @@ impl Navigator {
             for filter in [
                 Filter::All,
                 Filter::Params,
-                Filter::Outputs,
+                Filter::Published,
+                Filter::Requested,
                 Filter::Changed,
                 Filter::Problems,
                 Filter::NotUsed,
             ] {
                 let available = match filter {
                     Filter::Changed => view.document.difference.is_some(),
-                    Filter::Outputs | Filter::Problems | Filter::NotUsed => {
+                    Filter::Requested | Filter::Problems | Filter::NotUsed => {
                         view.run.snapshot.is_some()
                     }
-                    Filter::All | Filter::Params => true,
+                    Filter::All | Filter::Params | Filter::Published => true,
                 };
-                if available {
-                    ui.selectable_value(&mut self.filter, filter, filter.label());
+                if available
+                    && ui
+                        .selectable_value(&mut self.filter, filter, filter.label())
+                        .changed()
+                {
+                    self.closed.clear();
                 }
             }
         });
         ui.separator();
         let words = self.search.to_lowercase();
         let words: Vec<_> = words.split_whitespace().collect();
-        let flat = self.filter != Filter::All || !words.is_empty();
-        let rows = if flat {
-            matches(view, self.filter, &words)
+        // A search jumps to single items. A filter keeps the shape of the model.
+        let flat = !words.is_empty();
+        let filtered = !flat && self.filter != Filter::All;
+        let (rows, found) = if flat {
+            let rows = matches(view, self.filter, &words);
+            let found = rows.len();
+            (rows, found)
+        } else if filtered {
+            let found = matches(view, self.filter, &[]);
+            let found: BTreeSet<_> = found.into_iter().map(|row| row.item).collect();
+            if self.reveal && view.selected.is_some_and(|item| found.contains(item)) {
+                self.closed.clear();
+            }
+            (branches(view, &found, &self.closed), found.len())
         } else {
-            tree(view)
+            (tree(view), 0)
         };
-        if flat {
-            let plural = if rows.len() == 1 { "" } else { "es" };
-            ui.weak(format!("{} match{plural}", rows.len()));
+        if flat || filtered {
+            let plural = if found == 1 { "" } else { "es" };
+            ui.weak(format!("{found} match{plural}"));
         }
         let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
         if std::mem::take(&mut self.reveal)
@@ -138,7 +161,20 @@ impl Navigator {
         }
         area.show_rows(ui, ROW, rows.len(), |ui, range| {
             for row in &rows[range] {
-                show_row(ui, view, row, flat, actions);
+                let open = match &row.item {
+                    Item::Module(id) if filtered => Some(!self.closed.contains(id)),
+                    Item::Module(id) if !flat => Some(view.expanded.contains(id)),
+                    _ => None,
+                };
+                if show_row(ui, view, row, flat, open, actions)
+                    && let Item::Module(id) = &row.item
+                {
+                    if !filtered {
+                        actions.push(Action::Toggle(id.clone()));
+                    } else if !self.closed.remove(id) {
+                        self.closed.insert(id.clone());
+                    }
+                }
             }
         });
     }
@@ -183,6 +219,59 @@ fn matches(view: &View, filter: Filter, words: &[&str]) -> Vec<Row> {
     rows.sort();
     let row = |(_, item)| Row { item, depth: 0 };
     rows.into_iter().map(row).collect()
+}
+
+/// The part of the tree that leads to these items, in either run.
+fn branches(view: &View, found: &BTreeSet<Item>, closed: &BTreeSet<ModuleId>) -> Vec<Row> {
+    let baseline = view.document.difference.as_ref().map(|d| &d.baseline);
+    let runs = [view.run, &view.document.run].into_iter().chain(baseline);
+    let runs: Vec<_> = runs.collect();
+    let parent = |id: &ModuleId| {
+        let mut modules = runs.iter().filter_map(|run| run.graph.modules.get(id));
+        modules.next().and_then(|module| module.parent.as_ref())
+    };
+    let mut leading = BTreeSet::new();
+    for item in found {
+        let mut next = match item {
+            Item::Node(id) => runs
+                .iter()
+                .find_map(|run| run.node(id))
+                .map(|node| &node.module),
+            Item::Module(id) => parent(id),
+        };
+        while let Some(id) = next.filter(|id| leading.insert(*id)) {
+            next = parent(id);
+        }
+    }
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<(&Item, usize)> = Vec::new();
+    let mut push = |stack: &mut Vec<_>, id: &ModuleId, depth| {
+        let children = runs.iter().filter_map(|run| run.children.get(id)).flatten();
+        let mut children: Vec<_> = children
+            .filter(|item| match item {
+                Item::Module(id) => leading.contains(id),
+                Item::Node(_) => found.contains(*item),
+            })
+            .filter(|item| seen.insert(*item))
+            .map(|item| (item, depth))
+            .collect();
+        children.reverse();
+        stack.append(&mut children);
+    };
+    push(&mut stack, &view.run.graph.root, 0);
+    while let Some((item, depth)) = stack.pop() {
+        rows.push(Row {
+            item: item.clone(),
+            depth,
+        });
+        if let Item::Module(id) = item
+            && !closed.contains(id)
+        {
+            push(&mut stack, id, depth + 1);
+        }
+    }
+    rows
 }
 
 fn tree(view: &View) -> Vec<Row> {
@@ -251,7 +340,15 @@ fn color(view: &View, item: &Item) -> Color32 {
     }
 }
 
-fn show_row(ui: &mut Ui, view: &View, row: &Row, flat: bool, actions: &mut Vec<Action>) {
+/// Returns whether to open or close a module.
+fn show_row(
+    ui: &mut Ui,
+    view: &View,
+    row: &Row,
+    flat: bool,
+    open: Option<bool>,
+    actions: &mut Vec<Action>,
+) -> bool {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size([width, ROW].into(), Sense::click());
     let selected = view.selected == Some(&row.item);
@@ -277,21 +374,12 @@ fn show_row(ui: &mut Ui, view: &View, row: &Row, flat: bool, actions: &mut Vec<A
             .layout(Layout::left_to_right(Align::Center)),
     );
     line.add_space(row.depth as f32 * 14.0);
-    if let Item::Module(id) = &row.item
-        && !flat
-    {
-        let sign = if view.expanded.contains(id) {
-            "−"
-        } else {
-            "+"
-        };
+    if let Some(open) = open {
+        let sign = if open { "−" } else { "+" };
         let button = egui::Button::new(RichText::new(sign).monospace())
             .frame(false)
             .min_size([16.0, ROW].into());
         toggled = line.add(button).clicked();
-        if toggled {
-            actions.push(Action::Toggle(id.clone()));
-        }
     } else if !flat {
         line.add_space(22.0);
     }
@@ -303,6 +391,7 @@ fn show_row(ui: &mut Ui, view: &View, row: &Row, flat: bool, actions: &mut Vec<A
                     document::Shown::Value(value) | document::Shown::Default(value) => {
                         document::brief(value)
                     }
+                    document::Shown::Published(value) => document::published_text(value),
                     document::Shown::Missing(_) => String::new(),
                 },
             };
@@ -322,10 +411,5 @@ fn show_row(ui: &mut Ui, view: &View, row: &Row, flat: bool, actions: &mut Vec<A
     if response.clicked() && !toggled {
         actions.push(Action::Select(row.item.clone()));
     }
-    if response.double_clicked()
-        && !toggled
-        && let Item::Module(id) = &row.item
-    {
-        actions.push(Action::Toggle(id.clone()));
-    }
+    toggled || response.double_clicked() && matches!(row.item, Item::Module(_))
 }

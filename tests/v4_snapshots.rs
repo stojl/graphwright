@@ -585,14 +585,11 @@ fn macro_and_builder_generate_the_same_graph() -> Result<()> {
             &root,
             "delta",
             "delta",
-            NodeOptions {
-                output: true,
-                ..NodeOptions::new(concat!(
-                    module_path!(),
-                    "::subtract@",
-                    env!("CARGO_PKG_VERSION")
-                ))
-            },
+            NodeOptions::new(concat!(
+                module_path!(),
+                "::subtract@",
+                env!("CARGO_PKG_VERSION")
+            )),
         )?;
         let a = builder.param(&root, "a", "a", Some(7_i64), ParamOptions::default())?;
         let b = builder.param(&root, "b", "b", Some(2_i64), ParamOptions::default())?;

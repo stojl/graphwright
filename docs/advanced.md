@@ -15,6 +15,52 @@ Construct a host once with `Host::<Model>::configured(engine, Config::default).b
 
 See the [minimal example](../apps/graphwright-demo/examples/minimal.rs) and the [workforce app](../apps/graphwright-demo/src/main.rs).
 
+## Published values
+
+A module's `publish { ... }` block declares an ordered list of read-only references. Targets are resolved to canonical nodes after port binding. Repeated references and aliases to the same value share the first position. Use a collection wildcard to include its current members in declaration order. Reacquire targets from the new model after structural edits. Studio's **Results** tab shows every module's own list, starting with the outermost module that publishes anything. It shows a collection as one table whether its members are modules or entries of a published map. The columns are what all members publish under the same key, label and type. A row opens to the rest, such as the fields of one variant. Evaluate with `scenario.all_published()` to save every module's results, since the root's list does not include them. Studio compares published values between runs even if their types have no schema. The CLI's `diff` and `Snapshot::compare` need one.
+
+The shape of a published result is available from the graph without running domain code. A value used directly as a node must implement `Value`. Only its published fields need to implement `Publish`. A field can itself be a complex type without implementing `Value` or Serde. Use a custom `Publish` implementation for a presentation computed from a borrowed domain value. Make the static shape and returned value agree. They should describe a finite tree.
+
+| Type | Published shape | Selection |
+|---|---|---|
+| Numbers, booleans, strings and single-field tuple structs | Scalar or the wrapped shape | Read directly |
+| Named struct | Record of fields marked `#[publish]` | `Segment::Field(key)` |
+| Enum | Union of the declared variants | `Discriminant` for the stable variant key, `Variant(key)` for the payload |
+| `Option<T>` | Optional | An absent item yields `Empty` |
+| `Vec<T>`, arrays and shared slices | Series | `Index(i)` or `Each` |
+| `BTreeMap<K, T>`, `HashMap<K, T>` and `KeyedList<T>` | Collection | `Key(key)` or `Each` |
+
+```rust
+use graphwright::{Publish, PublishKey};
+
+#[derive(PublishKey, Eq, PartialEq, Ord, PartialOrd)]
+struct CoverageId(String);
+
+#[derive(Publish)]
+struct Cashflow {
+    #[publish(key = "net", label = "Net cash flow")]
+    amount: i64,
+}
+
+#[derive(Publish)]
+enum Terms {
+    #[publish(key = "life", label = "Life insurance")]
+    Life { #[publish] insured: i64 },
+    Disability { #[publish] waiting_period: u32 },
+    Unknown,
+}
+```
+
+Field and variant names supply default keys and labels. Set `key` to preserve an identity across Rust renames. Only named fields marked for publication are included. Single-field tuple structs and single-payload enum variants delegate to the wrapped type. An inactive variant yields `NotApplicable`, preserving alignment with other series. A missing key or an out-of-range index returns an error.
+
+A `PublishKey` encodes a key as a stable nonempty string. Built-ins include strings, integers, UUIDs and pairs of supported keys. Derive it for a single-field key type or implement it for a domain key. Keys must be unique within the collection. A projection error is recorded separately from computational failure. A `BTreeMap` uses its map order, a `HashMap` sorts by encoded key and a `KeyedList` retains its configured order.
+
+Save a table column as a `PublishedPath` containing a stable `NodeId` and typed segments. `Each` projects the remaining path over a series or collection and keeps the positions or keys. Use `column.shape(graph.description())` to validate it even when a collection is empty. `column.targets(graph)` requests its source and `column.read(&run)` selects the data. A series index identifies a position. Save a collection key to follow an entity across reordering.
+
+In a session, call `demand.request_published(id)` and `view.published_result(id)` to use the normal scheduler and per-result status. In egui, `gw.request_published(id)` does both. Put `gw.show_published(ui, module.module_id())` inside a collapsing panel to request only the open module's results. Typed and published readers share work and history.
+
+`Execution::archive` saves the presentation in `NodeRecord::published` for retained published nodes. `column.archived(&snapshot)` reads this presentation without loading domain code. `Retention::Evidence` and `Snapshot::evidence_only` omit it. Publication controls discoverability. The full audit archive can contain other data, including the complete domain encoding when available. Choose the specific published data to share when building an external report.
+
 ## Reconfigure a scenario
 
 ```rust
@@ -69,7 +115,17 @@ Graphwright checks handle ownership, topology, schema compatibility and transact
 
 `Engine::sweep` runs independent value branches with a caller-selected worker limit. It returns cases in the supplied order and reports editing or request errors on the affected cases.
 
-Use `@ "stable-key"` before a declaration's type or body to preserve its identity across renames. A collection key expression can return `CollectionKey::named(key, name)` to give an instance a separate readable name. Operations receive scalar references, ordered wildcards as `&[&T]`, and `keyed(...)` wildcards as `&[(&str, &T)]`. Use `groups[key].demand` to select a member during compilation. Declare aliases as `pub alias name: T = target;`.
+### Structural collections
+
+Every structural collection addresses its members by unique, nonempty keys. Use `groups[key].demand` when wiring a model and `groups.get(key)?.demand` in Rust. Keep the key stable across edits. A row number changes when the user moves a group, so use a domain identifier or a key allocated once and stored in configuration. A collection key expression can return `CollectionKey::named(key, name)` to give an instance a separate readable name.
+
+With `GraphBuilder`, pass `(key, interface)` pairs to `collection_interfaces` using the same keys supplied to `builder.module`. Pairs can arrive in any order. Each declared member needs exactly one interface. See the [reserve rollforward](../examples/reserve_rollforward.rs).
+
+Iteration and wildcard projections follow declaration order. Operations receive `groups[*].demand` as `&[&T]` and `keyed(groups[*].demand)` as `&[(&str, &T)]`. Both projections preserve member keys in the graph. The `keyed` wrapper makes those keys available to the operation.
+
+### Declaration identity
+
+Use `@ "stable-key"` before a declaration's type or body to preserve its identity across renames. Declare aliases as `pub alias name: T = target;`.
 
 A template can declare `#[graph(definition = "model@1")]` to keep its persisted definition identity independent of its Rust name and module path.
 

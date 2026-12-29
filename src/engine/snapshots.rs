@@ -166,6 +166,19 @@ impl<M: ModelDefinition> Scenario<M> {
         &self.graph
     }
 
+    /// Only the root module's explicitly declared results. Use
+    /// [`all_published`](Self::all_published) to include inner modules.
+    pub fn published(&self) -> Targets {
+        self.graph
+            .published_targets(&self.graph.description().root)
+            .expect("compiled root module")
+    }
+
+    /// What every module publishes, as a result browser needs it.
+    pub fn all_published(&self) -> Targets {
+        self.graph.all_published()
+    }
+
     pub fn model(&self) -> &M {
         &self.model
     }
@@ -407,7 +420,7 @@ impl<M: ModelDefinition> Transaction<M> {
 
 /// A heterogeneous request of revision-checked typed handles.
 #[derive(Clone, Default)]
-pub struct Targets(Vec<Target>);
+pub struct Targets(pub(crate) Vec<Target>);
 
 impl Targets {
     pub fn new() -> Self {
@@ -429,6 +442,14 @@ impl Targets {
             }
         }
         Ok(ids)
+    }
+}
+
+/// Combine a runtime selection, such as a table's published columns. Evaluation
+/// resolves aliases and requests each distinct node once, in first-seen order.
+impl FromIterator<Targets> for Targets {
+    fn from_iter<I: IntoIterator<Item = Targets>>(iter: I) -> Self {
+        Self(iter.into_iter().flat_map(|targets| targets.0).collect())
     }
 }
 

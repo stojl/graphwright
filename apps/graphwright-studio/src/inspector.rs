@@ -1,11 +1,11 @@
 //! Explains the selected item, or summarizes the run when nothing is selected.
 
 use crate::{
-    app::{Action, View},
+    app::{Action, Tab, View},
     canvas,
     document::{self, Change, Run, Shown},
     layout::Item,
-    navigator, theme,
+    navigator, results, theme,
 };
 use eframe::egui::{self, Color32, RichText, Ui};
 use graphwright::{
@@ -80,6 +80,20 @@ fn list<'a>(
     }
 }
 
+fn published(ui: &mut Ui, view: &View, module: &ModuleId, actions: &mut Vec<Action>) {
+    let Some(owner) = view.run.graph.modules.get(module) else {
+        return;
+    };
+    if owner.published.is_empty() {
+        return;
+    }
+    section(ui, "Published results");
+    list(ui, view, &owner.published, actions);
+    if view.tab == Tab::Map && ui.button("Browse results").clicked() {
+        actions.push(Action::Show(Tab::Results));
+    }
+}
+
 fn summary(ui: &mut Ui, view: &View, actions: &mut Vec<Action>) {
     let run = view.run;
     let root = Item::Module(run.graph.root.clone());
@@ -94,6 +108,7 @@ fn summary(ui: &mut Ui, view: &View, actions: &mut Vec<Action>) {
     if let Some(difference) = &view.document.difference {
         comparison(ui, view, &difference.report, difference.by_key, actions);
     }
+    published(ui, view, &run.graph.root, actions);
     let Some(snapshot) = &run.snapshot else {
         section(ui, "No run");
         ui.label("This file describes the model without results.");
@@ -125,25 +140,27 @@ fn summary(ui: &mut Ui, view: &View, actions: &mut Vec<Action>) {
     }
     ui.label(format!("Took {}", duration(snapshot.duration)));
     let unsaved = snapshot.records.values().filter(|record| {
-        matches!(record.outcome, Outcome::Evaluated | Outcome::Reused) && record.value.is_none()
+        matches!(record.outcome, Outcome::Evaluated | Outcome::Reused)
+            && record.value.is_none()
+            && record.published.is_none()
     });
     let unsaved = unsaved.count();
     if unsaved > 0 {
         ui.add_space(4.0);
         ui.weak(format!(
-            "{unsaved} calculated values were not saved. Evaluate with Retention::All, and give \
-             every value type a schema, to see them here."
+            "{unsaved} calculated values were not saved. To see them here, retain them \
+             and publish them or give their types a schema."
         ));
     }
 }
 
-/// Where the model begins and ends, for a file without a run.
+/// Show graph endpoints independently of the model's publication list.
 fn ends(ui: &mut Ui, view: &View, actions: &mut Vec<Action>) {
     let run = view.run;
     let last = run.graph.nodes.iter().filter(|(id, node)| {
         node.param.is_none() && !node.constant && run.consumers(id).is_empty()
     });
-    section(ui, "Final results");
+    section(ui, "Nodes without consumers");
     list(ui, view, last.map(|(id, _)| id), actions);
 }
 
@@ -242,7 +259,7 @@ fn node(ui: &mut Ui, view: &View, id: &NodeId, actions: &mut Vec<Action>) {
     if !text.is_empty() {
         ui.label(text);
     }
-    value(ui, view, id);
+    value(ui, view, id, actions);
     why_changed(ui, view, id, actions);
 
     section(ui, "Where it comes from");
@@ -281,7 +298,15 @@ fn node(ui: &mut Ui, view: &View, id: &NodeId, actions: &mut Vec<Action>) {
         .show(ui, |ui| technical(ui, node, record));
 }
 
-fn value(ui: &mut Ui, view: &View, id: &NodeId) {
+fn value(ui: &mut Ui, view: &View, id: &NodeId, actions: &mut Vec<Action>) {
+    let baseline = view.document.difference.as_ref().map(|d| &d.baseline);
+    let mut runs = [view.run, &view.document.run].into_iter().chain(baseline);
+    if runs.any(|run| matches!(run.value(id), Shown::Published(_))) {
+        ui.add_space(8.0);
+        results::inspect(ui, view, id, actions);
+        saved(ui, view, id);
+        return;
+    }
     let show = |ui: &mut Ui, shown: Shown, color: Color32| match shown {
         Shown::Value(value) => {
             ui.label(
@@ -290,6 +315,9 @@ fn value(ui: &mut Ui, view: &View, id: &NodeId) {
                     .color(color),
             )
             .on_hover_text(clipped(value.to_string(), 600));
+        }
+        Shown::Published(value) => {
+            ui.label(document::published_text(value));
         }
         Shown::Default(value) => {
             ui.label(
@@ -333,18 +361,7 @@ fn value(ui: &mut Ui, view: &View, id: &NodeId) {
         if let Some(delta) = document::delta(before, after) {
             ui.colored_label(theme::CHANGED, delta);
         } else if before.is_array() || before.is_object() {
-            let (parts, total) = document::differences(before, after);
-            egui::CollapsingHeader::new(format!("{total} parts differ"))
-                .id_salt("parts")
-                .default_open(true)
-                .show(ui, |ui| {
-                    for (path, before, after) in &parts {
-                        ui.label(format!("{path}: {before} ➡ {after}"));
-                    }
-                    if total > parts.len() {
-                        ui.weak(format!("and {} more", total - parts.len()));
-                    }
-                });
+            parts(ui, before, after, true);
         }
         raw(ui, "Full baseline value", before);
         raw(ui, "Full candidate value", after);
@@ -358,6 +375,44 @@ fn value(ui: &mut Ui, view: &View, id: &NodeId) {
             Change::Removed => "Removed in the candidate.",
             _ => "The values cannot be compared.",
         });
+    }
+}
+
+fn parts(ui: &mut Ui, before: &Json, after: &Json, open: bool) {
+    let (parts, total) = document::differences(before, after);
+    egui::CollapsingHeader::new(format!("{total} parts differ"))
+        .id_salt("parts")
+        .default_open(open)
+        .show(ui, |ui| {
+            for (path, before, after) in &parts {
+                ui.label(format!("{path}: {before} ➡ {after}"));
+            }
+            if total > parts.len() {
+                ui.weak(format!("and {} more", total - parts.len()));
+            }
+        });
+}
+
+/// The complete encoded value behind a published one, if it was saved.
+fn saved(ui: &mut Ui, view: &View, id: &NodeId) {
+    let value = |run: &'_ Run| run.record(id).and_then(|record| record.value.clone());
+    let Some(difference) = &view.document.difference else {
+        if let Some(value) = value(view.run) {
+            raw(ui, "Full value", &value);
+        }
+        return;
+    };
+    let (before, after) = (value(&difference.baseline), value(&view.document.run));
+    if let (Some(before), Some(after)) = (&before, &after)
+        && before != after
+    {
+        parts(ui, before, after, false);
+    }
+    if let Some(value) = before {
+        raw(ui, "Full baseline value", &value);
+    }
+    if let Some(value) = after {
+        raw(ui, "Full candidate value", &value);
     }
 }
 
@@ -464,6 +519,9 @@ fn problems(ui: &mut Ui, view: &View, id: &NodeId, record: &NodeRecord, actions:
             ui.weak(format!("Caused by: {source}"));
         }
     }
+    if let Some(error) = &record.publication_error {
+        ui.colored_label(theme::FAILED, format!("It could not be published. {error}"));
+    }
     let Some(snapshot) = view.run.snapshot.as_ref() else {
         return;
     };
@@ -561,6 +619,7 @@ fn module(ui: &mut Ui, view: &View, id: &ModuleId, actions: &mut Vec<Action>) {
     if !module.description.is_empty() {
         ui.label(&module.description);
     }
+    published(ui, view, id, actions);
     let inside = &view.trace.selected;
     let changed: Vec<_> = inside
         .iter()

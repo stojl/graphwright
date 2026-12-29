@@ -7,6 +7,7 @@ pub mod engine;
 pub mod graph;
 mod identity;
 pub mod persistence;
+pub mod publish;
 pub mod value;
 
 pub use engine::{
@@ -17,7 +18,10 @@ pub use graph::{
     Computed, Diagnostic, Graph, GraphBuilder, GraphRevisionId, KeyedList, ModuleCollection,
     ModuleDefinition, ModuleEntry, ModuleId, Node, NodeId, Param,
 };
-pub use graphwright_macros::Value;
+pub use graphwright_macros::{Publish, PublishKey, Value};
+pub use publish::{
+    Publish, PublishKey, PublishedField, PublishedPath, PublishedShape, PublishedValue, ScalarKind,
+};
 pub use value::{Codec, Value};
 
 /// Errors in construction, state management, and querying a model.
@@ -183,6 +187,20 @@ pub(crate) fn query(message: impl Into<String>) -> Error {
 ///     Quantity() {
 ///         param value: i64 = 3;
 ///         validate positive_value = positive(value);
+///     }
+/// }
+/// ```
+///
+/// Use a module's `publish { ... }` block for explicit results. The old
+/// output option is rejected.
+///
+/// ```compile_fail
+/// use graphwright::module;
+/// fn price() -> u32 { 3 }
+/// module! {
+///     Old() {
+///         #[graph(output = true)]
+///         pub node result: u32 = price();
 ///     }
 /// }
 /// ```

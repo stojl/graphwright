@@ -4,7 +4,7 @@
   "model_schema_version": 1,
   "configuration_schema": "configuration@1",
   "topology": {
-    "revision": "7ed1b32aeab3eef8ded15043587efa331fc483deb80ab474cc28b36b91628ff6",
+    "revision": "32b16d9a21b19f0568242606172b71aebbb7789f7e6bb742e682e50c299a9ed7",
     "build": "inventory@1",
     "root": "/m9:inventory",
     "modules": {
@@ -68,7 +68,6 @@
         "implementation": "twice@1",
         "callable": "v4_persistence::twice_inventory",
         "public": true,
-        "output": false,
         "param": null,
         "constant": false,
         "dependencies": [
@@ -93,7 +92,6 @@
         "implementation": "param@1",
         "callable": null,
         "public": true,
-        "output": false,
         "param": {
           "label": "Quantity",
           "description": "",
@@ -117,7 +115,6 @@
         "implementation": "param@1",
         "callable": null,
         "public": true,
-        "output": false,
         "param": {
           "label": "Spare",
           "description": "",

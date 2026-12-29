@@ -48,6 +48,7 @@ struct PendingModule {
     parent: Option<usize>,
     /// Positions of a collection's members, in order.
     members: Vec<usize>,
+    publishers: Vec<Publisher>,
     keys: BTreeSet<String>,
     ports: BTreeSet<String>,
 }
@@ -267,6 +268,7 @@ impl GraphBuilder {
             metadata,
             parent,
             members: Vec::new(),
+            publishers: Vec::new(),
             keys: BTreeSet::new(),
             ports: BTreeSet::new(),
         });
@@ -287,31 +289,45 @@ impl GraphBuilder {
         self.add_module(parent, key, name, "collection@1", true)
     }
 
-    /// Attach typed interfaces to a collection's declared member keys and order.
-    pub fn collection_interfaces<M>(
+    /// Attach one typed interface per declared member, using its stable key.
+    /// Pairs may arrive in any order. Iteration and projections follow module
+    /// declaration order. Unknown, repeated and missing keys are build errors.
+    pub fn collection_interfaces<M, K: AsRef<str>>(
         &self,
         collection: &Module,
-        interfaces: impl IntoIterator<Item = M>,
+        interfaces: impl IntoIterator<Item = (K, M)>,
     ) -> Result<ModuleCollection<M>> {
         let declared = self.check_module(collection)?;
         let metadata = &declared.metadata;
         if metadata.members.is_none() {
             return Err(build(format!("{} is not a collection", metadata.path)));
         }
-        let count_error = || {
-            build(format!(
-                "interface count differs from membership at {}",
-                metadata.path
-            ))
-        };
-        let mut interfaces = interfaces.into_iter();
-        let mut typed = ModuleCollection::new(collection);
-        for &member in &declared.members {
-            let interface = interfaces.next().ok_or_else(count_error)?;
-            typed.push(self.modules[member].metadata.local_key.clone(), interface);
+        let keys = declared
+            .members
+            .iter()
+            .map(|&member| self.modules[member].metadata.local_key.as_str());
+        let mut by_key: HashMap<_, _> = keys.clone().map(|key| (key, None)).collect();
+        for (key, interface) in interfaces {
+            let key = key.as_ref();
+            let slot = by_key
+                .get_mut(key)
+                .ok_or_else(|| build(format!("unknown member key {key:?} at {}", metadata.path)))?;
+            if slot.replace(interface).is_some() {
+                return Err(build(format!(
+                    "duplicate interface for key {key:?} at {}",
+                    metadata.path
+                )));
+            }
         }
-        if interfaces.next().is_some() {
-            return Err(count_error());
+        let mut typed = ModuleCollection::new(collection);
+        for key in keys {
+            let interface = by_key.remove(key).flatten().ok_or_else(|| {
+                build(format!(
+                    "missing interface for key {key:?} at {}",
+                    metadata.path
+                ))
+            })?;
+            typed.push(key.to_owned(), interface);
         }
         Ok(typed)
     }
@@ -603,9 +619,6 @@ impl GraphBuilder {
         if options.implementation.is_empty() {
             return Err(build(format!("empty implementation identity for {name}")));
         }
-        if matches!(source, Source::Param(..)) && options.output {
-            return Err(build(format!("param {name} cannot be marked an output")));
-        }
         if self.check_module(module)?.metadata.members.is_some() {
             return Err(build("collections contain only module instances"));
         }
@@ -646,7 +659,7 @@ impl GraphBuilder {
                 binding: None,
                 local_binding: false,
                 public: options.public,
-                output: options.output,
+                published_shape: None,
                 param,
                 constant: constant.is_some(),
                 constant_value: None,
@@ -869,6 +882,52 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// Explicitly expose a value in this module. This is a read-only reference
+    /// and adds no operation, dependency or automatic evaluation.
+    pub fn publish<T: Value + crate::Publish>(
+        &mut self,
+        module: &Module,
+        node: impl Into<Node<T>>,
+    ) -> Result<()> {
+        self.check_module(module)?;
+        let node = node.into();
+        self.slot(node.raw)?;
+        self.modules[module.index].publishers.push(Publisher {
+            target: node.target(),
+            binding: crate::engine::ResultBinding::typed::<T>(),
+            shape: T::shape,
+            read: |value| downcast::<T>(value)?.publish(),
+        });
+        Ok(())
+    }
+
+    /// Promote a collection projection in member order.
+    pub fn publish_projection<T: Value + crate::Publish>(
+        &mut self,
+        module: &Module,
+        projection: Projection<T>,
+    ) -> Result<()> {
+        self.check_module(module)?;
+        for (_, node) in projection.iter() {
+            self.slot(node.raw)?;
+        }
+        for (_, node) in projection.iter() {
+            self.publish(module, node)?;
+        }
+        Ok(())
+    }
+
+    /// Capture this module's requests for the generated typed interface.
+    pub fn published_targets(&self, module: &Module) -> Result<crate::Targets> {
+        Ok(crate::Targets(
+            self.check_module(module)?
+                .publishers
+                .iter()
+                .map(|publisher| publisher.target)
+                .collect(),
+        ))
+    }
+
     pub fn compile(mut self) -> Result<Graph> {
         // Explicit codecs are complete here and take precedence over derived ones.
         for describe in std::mem::take(&mut self.types) {
@@ -1082,6 +1141,20 @@ impl GraphBuilder {
             .map(|&rank| names.ids[rank as usize].clone())
             .collect();
 
+        // Resolve aliases and incoming ports once, after all bindings are known.
+        let mut publishers = HashMap::new();
+        for module in &mut self.modules {
+            let mut seen = BTreeSet::new();
+            for publisher in module.publishers.drain(..) {
+                let rank = names.by_slot[publisher.target.0.index] as usize;
+                let (id, metadata) = &mut descriptions[rank];
+                if seen.insert(id.clone()) {
+                    module.metadata.published.push(id.clone());
+                }
+                metadata.published_shape.get_or_insert_with(publisher.shape);
+                publishers.insert(id.clone(), publisher);
+            }
+        }
         let mut description = Description {
             revision: GraphRevision::new(String::new()),
             build: build_version,
@@ -1098,6 +1171,7 @@ impl GraphBuilder {
         };
         description.revision = description.fingerprint()?;
         Ok(Graph(Arc::new(Compiled {
+            publishers,
             owner: self.owner,
             description: Arc::new(description),
             by_id: order.iter().cloned().zip(0..).collect(),
@@ -1165,6 +1239,7 @@ fn module_description(
         parent,
         entries: BTreeMap::new(),
         members: collection.then(Vec::new),
+        published: Vec::new(),
     }
 }
 

@@ -6,6 +6,7 @@ use crate::{
     inspector,
     layout::{self, Item},
     navigator::{self, Navigator},
+    results::{self, Disclosure, Results},
     theme,
 };
 use eframe::egui::{self, RichText, Ui, Vec2};
@@ -32,6 +33,18 @@ pub enum Action {
     ShowBaseline(bool),
     Swap,
     Open(Vec<PathBuf>),
+    Show(Tab),
+    ToggleResult(egui::Id),
+    SortResult(egui::Id, egui::Id),
+    OpenResults(bool),
+}
+
+/// What the middle of the window shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Map,
+    Results,
 }
 
 /// The selection and everything connected to it.
@@ -52,6 +65,8 @@ pub struct View<'a> {
     pub trace: &'a Trace,
     pub only_related: bool,
     pub can_go_back: bool,
+    pub tab: Tab,
+    pub disclosure: &'a Disclosure,
 }
 
 impl View<'_> {
@@ -71,6 +86,9 @@ pub struct Studio {
     only_related: bool,
     navigator: Navigator,
     canvas: Canvas,
+    tab: Tab,
+    results: Results,
+    disclosure: Disclosure,
     error: Option<String>,
     paths: [String; 2],
 }
@@ -110,6 +128,8 @@ impl Studio {
     pub fn show_document(&mut self, document: Document) {
         self.expanded = layout::overview(&document.run.graph, OVERVIEW);
         self.navigator = Navigator::default();
+        self.results = Results::default();
+        self.disclosure = Disclosure::new(&document.run);
         self.selected = None;
         self.history.clear();
         self.showing_baseline = false;
@@ -182,12 +202,23 @@ impl Studio {
         while let Some(id) = parent.filter(|id| enclosing.insert((*id).clone())) {
             parent = run.graph.modules.get(id).and_then(|m| m.parent.as_ref());
         }
+        // A result that is a table cell shows without opening its row.
+        let cell = match &item {
+            Some(Item::Node(id)) => {
+                let module = &run.graph.nodes[id].module;
+                results::in_table(run, module, id).then(|| module.clone())
+            }
+            _ => None,
+        };
+        self.disclosure
+            .reveal(enclosing.iter().filter(|id| Some(*id) != cell.as_ref()));
         self.expanded.extend(enclosing);
         self.selected = item;
         self.retrace();
         if let Some(item) = &self.selected {
             self.canvas.reveal(item);
             self.navigator.reveal();
+            self.results.reveal();
         }
     }
 
@@ -266,6 +297,21 @@ impl Studio {
                 }
             }
             Action::Open(paths) => self.load(&paths),
+            Action::Show(tab) => {
+                self.tab = tab;
+                if self.selected.is_some() {
+                    self.results.reveal();
+                }
+            }
+            Action::ToggleResult(id) => self.disclosure.toggle(id),
+            Action::SortResult(table, column) => self.disclosure.sort(table, column),
+            Action::OpenResults(false) => self.disclosure.close_all(),
+            Action::OpenResults(true) => {
+                if let Some(document) = &self.document {
+                    let run = document.shown(self.showing_baseline);
+                    self.disclosure.open_all(run);
+                }
+            }
         }
     }
 
@@ -308,6 +354,14 @@ impl Studio {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Graphwright Studio").strong().size(16.0));
                     ui.add_space(8.0);
+                    if self.document.is_some() {
+                        for (tab, name) in [(Tab::Map, "Map"), (Tab::Results, "Results")] {
+                            if ui.selectable_label(self.tab == tab, name).clicked() {
+                                actions.push(Action::Show(tab));
+                            }
+                        }
+                        ui.separator();
+                    }
                     self.open_menu(ui, &mut actions);
                     self.title(ui, &mut actions);
                 });
@@ -326,6 +380,8 @@ impl Studio {
                 trace: &self.trace,
                 only_related: self.only_related,
                 can_go_back: !self.history.is_empty(),
+                tab: self.tab,
+                disclosure: &self.disclosure,
             };
             let side = egui::Frame::new().fill(theme::SURFACE).inner_margin(12);
             egui::Panel::left("navigator")
@@ -340,7 +396,10 @@ impl Studio {
                 .show_inside(ui, |ui| inspector::show(ui, &view, &mut actions));
             egui::CentralPanel::default()
                 .frame(page)
-                .show_inside(ui, |ui| self.canvas.show(ui, &view, &mut actions));
+                .show_inside(ui, |ui| match self.tab {
+                    Tab::Map => self.canvas.show(ui, &view, &mut actions),
+                    Tab::Results => self.results.show(ui, &view, &mut actions),
+                });
         } else {
             egui::CentralPanel::default()
                 .frame(page)
@@ -402,6 +461,11 @@ impl Studio {
         if ui.button("Swap").clicked() {
             actions.push(Action::Swap);
         }
+    }
+
+    #[cfg(test)]
+    pub fn document(&self) -> Option<&Document> {
+        self.document.as_ref()
     }
 
     #[cfg(test)]

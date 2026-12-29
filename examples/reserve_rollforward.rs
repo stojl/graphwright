@@ -55,10 +55,13 @@ impl ModelDefinition for Rollforward {
                 Some(period.contribution),
                 ParamOptions::default(),
             )?;
-            declared.push(ReserveYear {
-                closing: end,
-                contribution,
-            });
+            declared.push((
+                &period.key,
+                ReserveYear {
+                    closing: end,
+                    contribution,
+                },
+            ));
         }
         let years = builder.collection_interfaces(&collection, declared)?;
         for period in periods {

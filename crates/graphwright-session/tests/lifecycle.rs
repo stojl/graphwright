@@ -73,6 +73,7 @@ impl ModelDefinition for Model {
             calls.fetch_add(1, Ordering::SeqCst);
             input + 10
         })?;
+        builder.publish(&root, local)?;
         let double = builder.compute(
             &root,
             "double",
@@ -774,4 +775,43 @@ impl Drop for ArtifactFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+#[test]
+fn dynamic_published_demand_shares_the_typed_result_and_history() -> Result<()> {
+    use graphwright_session::core::PublishedValue;
+    let fixture = Harness::new()?;
+    let session = &fixture.session;
+    let view = session.view();
+    let graph = view.scenario().graph();
+    let id = graph.node_id(view.model().local)?;
+    let mut demand = view.demand();
+    assert!(
+        demand
+            .request_published(graph.node_id(view.model().remote)?)
+            .is_err()
+    );
+    assert!(demand.is_empty());
+    assert!(matches!(view.published_result(id)?.status, Status::Missing));
+    demand.request_published(id)?;
+    demand.request(view.model().local)?;
+    session.submit(demand)?;
+    let ready = fixture.until(|v| v.published_result(id).unwrap().current().is_some());
+    let dynamic = ready.published_result(id)?;
+    assert_eq!(dynamic.current(), Some(&PublishedValue::Unsigned(11)));
+    assert_eq!(
+        dynamic.provenance,
+        ready.result(ready.model().local)?.provenance
+    );
+    assert_eq!(fixture.local_calls.load(Ordering::SeqCst), 1);
+    session.edit(ready.token(), |tx| tx.set(ready.model().input, 2))?;
+    let next = session.view();
+    let pending = next.published_result(id)?;
+    assert!(pending.current().is_none());
+    assert_eq!(
+        pending.outdated.unwrap().value,
+        &PublishedValue::Unsigned(11)
+    );
+    assert!(fixture.reads.try_recv().is_err());
+    Ok(())
 }

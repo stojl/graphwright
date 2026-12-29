@@ -33,6 +33,8 @@ module! {
         pub node profit: i64 = net(gross, expense);
         pub node tax: i64 = tax(profit);
         pub node cost: i64 = net(gross, profit);
+
+        publish { profit, tax }
     }
 }
 
@@ -40,7 +42,7 @@ fn main() -> Result<()> {
     let engine = Engine::new();
     let scenario = engine.create::<Budget>(())?;
     let model = scenario.model();
-    let run = engine.evaluate(&scenario, (model.profit, model.tax))?;
+    let run = engine.evaluate(&scenario, model.published())?;
     assert_eq!((*run.get(model.profit)?, *run.get(model.tax)?), (650, 65));
     assert_eq!(run.record(model.cost)?.outcome, Outcome::Skipped);
 
@@ -54,6 +56,70 @@ fn main() -> Result<()> {
 Request one handle, a tuple of up to six handles, a collection projection by reference, or a programmatically constructed `Targets`. Any accessible node is a valid target. A shared dependency is resolved once within one evaluation, even when requested directly and through another output. Independent branches outside demand may stay unevaluated.
 
 `Execution::get` borrows a retained value. `Execution::shared` clones its `Arc<T>` so another owner can retain it independently of the execution. A domain failure is recorded on its node and blocks dependent nodes. Successful independent targets remain available and their successful computations can enter the cache. Failed computations are not cached by standalone evaluation. A bad request such as a foreign handle fails before evaluation. Use `evaluate_with` for custom settings or retention.
+
+## Publish results for a GUI or report
+
+Use `publish { profit, tax }` to declare which results a module offers in a result browser. The list preserves declaration order. `pub` controls Rust access independently. You can publish a private computation or keep a public helper out of the list. A module with no declaration publishes nothing. An ordinary evaluation still runs only what its caller requests.
+
+`scenario.published()` selects the root list and `scenario.all_published()` the lists of all modules. Use `child.published()` to select a child module's list. A parent can explicitly include a child result or a projection such as `publish { liability, companies[*].liability }`. Nothing is promoted automatically. `GraphBuilder::publish(&module, node)` and `publish_projection` provide the same features for builder models.
+
+For a result browser, call `graph.published(module_id)?` to enumerate stable node IDs. Read each node's label and `published_shape` from `graph.description().nodes` before evaluation. Pass `graph.published_target(id)?` to the engine to request one result. `run.published_value(id)?` reads the retained presentation and `run.published_record(id)?` supplies its outcome and provenance.
+
+Derive `Publish` on domain types. Mark the fields that a user can select with `#[publish]`. Vectors and arrays are position-addressed series. Maps and structural collections always use keys. The following example requests two columns from a keyed set of coverages.
+
+```rust
+use graphwright::{Engine, Publish, PublishedPath, PublishedValue, Result, Targets, Value, module};
+use graphwright::publish::Segment::{Each, Field};
+use std::collections::BTreeMap;
+
+#[derive(Publish)]
+struct Coverage {
+    #[publish(label = "Annual premium")]
+    premium: i64,
+    #[publish]
+    cashflows: Vec<i64>,
+}
+
+#[derive(Value, Publish)]
+struct Policy {
+    #[publish]
+    coverages: BTreeMap<String, Coverage>,
+}
+
+fn calculate(price: &i64) -> Policy {
+    let life = Coverage { premium: *price, cashflows: vec![*price, -*price] };
+    Policy { coverages: BTreeMap::from([("life".into(), life)]) }
+}
+
+module! {
+    Plan() {
+        param price: i64 = 1200;
+        node policy: Policy = calculate(price);
+        publish { policy }
+    }
+}
+
+fn main() -> Result<()> {
+    let engine = Engine::new();
+    let scenario = engine.create::<Plan>(())?;
+    let graph = scenario.graph();
+    let node = &graph.published(scenario.model().module_id())?[0];
+    let columns = ["premium", "cashflows"].map(|field| PublishedPath {
+        node: node.clone(),
+        segments: vec![Field("coverages".into()), Each, Field(field.into())],
+    });
+    let targets = columns.iter().map(|c| c.targets(graph)).collect::<Result<Targets>>()?;
+    let run = engine.evaluate(&scenario, targets)?;
+    assert_eq!(run.evidence().requested.len(), 1);
+    assert_eq!(columns[0].read(&run)?, PublishedValue::Collection(vec![
+        ("life".into(), PublishedValue::Signed(1200))
+    ]));
+    assert_eq!(columns[1].archived(run.archive())?, columns[1].read(&run)?);
+    Ok(())
+}
+```
+
+Several columns referencing the same node share one computation. Archive export includes presentations for retained published nodes, even when the domain types have no persistence codec. The domain payload and the presentation are separate. A run archive can also include private nodes, inputs and other evidence. [Custom values, unions and saved selections](docs/advanced.md#published-values)
 
 ## Edit and inspect a model
 
@@ -78,13 +144,17 @@ cargo run --locked --example portfolio -- target/portfolio
 cargo run --locked --release -p graphwright-studio -- target/portfolio/baseline.json target/portfolio/stress.json
 ```
 
-Pass one file to explore a run or a graph description, or a baseline and a candidate to compare them. You can also drop files onto the window. The map reads from left to right. Open and close modules with their + and − signs. Select anything to highlight what feeds it and what depends on it, and choose **Only what's connected** to hide the rest. A dashed line is a declared dependency that the run did not read.
+Pass one file to explore a run or a graph description, or a baseline and a candidate to compare them. You can also drop files onto the window.
+
+The **Results** tab lists what each module publishes. Open modules, tables and rows to go from a total down to a single value. A collection appears as a table that sorts by any column, whether its members are modules or entries of a published map, and a series of numbers as a chart. A run only has the results it was asked for, so evaluate with `scenario.all_published()` to include what inner modules publish. With two runs, every value is shown against its baseline, and **Only changed** hides the rest. Select a result to see where it comes from.
+
+The **Map** tab shows how those values are connected. The **Published** filter shows results selected by model authors. **Requested** shows what this particular run asked for. It reads from left to right. Open and close modules with their + and − signs. Select anything to highlight what feeds it and what depends on it, and choose **Only what's connected** to hide the rest. A dashed line is a declared dependency that the run did not read.
 
 Save your own runs with `write_json(execution.archive(), file)`. Evaluate with `Retention::All` to include intermediate values, and give each value type a schema. Studio marks values that were not saved.
 
 ## Bind a UI and restore a saved model
 
-Use the separate `graphwright-egui` adapter. Build a `Host` once for the model. In its render closure, `gw.text(ui, model.price)` renders a text editor and `gw.show_result(ui, model.profit)` requests and displays a current result. Each control takes the `Ui` to draw in, so it works inside any egui container. The host collects demand and submits staged commands after rendering. See the [minimal native example](apps/graphwright-demo/examples/minimal.rs).
+Use the separate `graphwright-egui` adapter. Build a `Host` once for the model. In its render closure, `gw.text(ui, model.price)` renders a text editor and `gw.show_result(ui, model.profit)` requests and displays a current result. Use `gw.show_published(ui, model.module_id())` to request and display one module’s declared results together. Each control takes the `Ui` to draw in, so it works inside any egui container. The host collects demand and submits staged commands after rendering. See the [minimal native example](apps/graphwright-demo/examples/minimal.rs).
 
 The view supplies committed values to every editor. Text drafts and focus stay in the UI. A draft follows a compatible parameter through edits in the same model lifetime and becomes conflicted if its committed value changes. Replacing the active model through Open starts a fresh lifetime, clears drafts and prevents older work from publishing into the restored view. Use `Commands::check` to validate the full staged transaction. Two edits can be committed and saved in one transaction.
 

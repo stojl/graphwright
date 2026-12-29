@@ -1,6 +1,6 @@
 mod model;
 
-use graphwright::{Engine, Targets, engine::Retention, persistence::write_json};
+use graphwright::{Engine, Scenario, Targets, engine::Retention, persistence::write_json};
 use model::{AnnualPayment, Basis, GroupSpec, Portfolio, ProjectionYears, Rate, groups};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -10,12 +10,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let baseline = engine.evaluate(&initial, liability)?;
 
     let rate_shock = Rate::from_fraction(0.015)?;
-    let stress = engine.edit(&initial, |tx| {
-        let basis = tx.model().market.basis;
-        let shock = tx.model().market.shock;
-        tx.set(basis, Basis::Stress)?;
-        tx.set(shock, rate_shock)
-    })?;
+    let apply_stress = |scenario: &Scenario<Portfolio>| {
+        engine.edit(scenario, |tx| {
+            let basis = tx.model().market.basis;
+            let shock = tx.model().market.shock;
+            tx.set(basis, Basis::Stress)?;
+            tx.set(shock, rate_shock)
+        })
+    };
+    let stress = apply_stress(&initial)?;
     let stress_result = engine.evaluate(&stress, liability)?;
     let stress_diff = baseline.compare(&stress_result)?;
     assert!(stress_result.get(liability)? > baseline.get(liability)?);
@@ -92,14 +95,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Pass a directory to save two runs, with every value, for Graphwright Studio.
+    // Its companies differ, which makes them worth comparing side by side.
     if let Some(directory) = std::env::args_os().nth(1) {
         let directory = std::path::PathBuf::from(directory);
         std::fs::create_dir_all(&directory)?;
-        let engine = Engine::new();
-        for (name, scenario) in [("baseline.json", &initial), ("stress.json", &stress)] {
-            let run = engine.evaluate_with(
+        let stressed = apply_stress(&expanded)?;
+        let recorder = Engine::new();
+        for (name, scenario) in [("baseline.json", &expanded), ("stress.json", &stressed)] {
+            let run = recorder.evaluate_with(
                 scenario,
-                Targets::new().with(liability),
+                scenario.all_published(),
                 Default::default(),
                 Retention::All,
             )?;

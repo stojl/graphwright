@@ -1,10 +1,10 @@
 use super::{
     Execution, ExecutionId, ExecutionSettings, ModelDefinition, ModelLineageId, Provenance,
-    Scenario, ScenarioId,
+    ResultState, Scenario, ScenarioId,
     cache::{Cache, CacheKey},
     scenario::ParamState,
 };
-use crate::{Graph, GraphRevisionId, Node, NodeId, Result, Value, query};
+use crate::{Graph, GraphRevisionId, Node, NodeId, Result, Targets, Value, query};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -229,5 +229,37 @@ impl<'scenario> ReuseVerifier<'scenario> {
             pinned.branches.insert(id.clone(), branch);
         }
         true
+    }
+}
+
+/// Type-checked operations shared by typed and dynamically discovered requests.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ResultBinding {
+    pub bind: fn(&Graph, &NodeId) -> Result<Targets>,
+    pub outcome: fn(&Execution, &NodeId) -> Result<ResultState>,
+    pub compatible: fn(&Graph, &Graph, &NodeId) -> bool,
+    pub verify: fn(&mut ReuseVerifier<'_>, &Execution, &NodeId) -> bool,
+}
+
+impl ResultBinding {
+    pub fn typed<T: Value>() -> Self {
+        Self {
+            bind: |graph, id| Ok(Targets::new().with(graph.rebind::<T>(id)?)),
+            outcome: |execution, id| execution.outcome(execution.graph().rebind::<T>(id)?),
+            compatible: |current, previous, id| {
+                previous
+                    .rebind::<T>(id)
+                    .and_then(|node| current.refresh(previous, node))
+                    .is_ok()
+            },
+            verify: |verifier, execution, id| {
+                execution.graph().rebind::<T>(id).is_ok_and(|node| {
+                    verifier
+                        .verify(execution, node)
+                        .is_ok_and(|proof| proof.is_some())
+                })
+            },
+        }
     }
 }

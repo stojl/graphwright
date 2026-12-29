@@ -4,7 +4,7 @@
   "model_schema_version": 2,
   "configuration_schema": "configuration@1",
   "topology": {
-    "revision": "3577c3e090d9660907099bc0e4261f01054d4b56b4271773c3fc8bab1b090562",
+    "revision": "6a158c3884a9efd136b9d6d93237f879d5aabfa928973a905a8f204f3250c912",
     "build": "inventory@1",
     "root": "/m9:inventory",
     "modules": {
@@ -88,7 +88,6 @@
         "implementation": "twice@1",
         "callable": "v4_persistence::twice_inventory",
         "public": true,
-        "output": false,
         "param": null,
         "constant": false,
         "dependencies": [
@@ -113,7 +112,6 @@
         "implementation": "param@1",
         "callable": null,
         "public": true,
-        "output": false,
         "param": {
           "label": "Quantity",
           "description": "",
@@ -138,7 +136,6 @@
         "implementation": "twice@1",
         "callable": "v4_persistence::twice_inventory",
         "public": true,
-        "output": false,
         "param": null,
         "constant": false,
         "dependencies": [
@@ -163,7 +160,6 @@
         "implementation": "param@1",
         "callable": null,
         "public": true,
-        "output": false,
         "param": {
           "label": "Quantity",
           "description": "",
@@ -187,7 +183,6 @@
         "implementation": "param@1",
         "callable": null,
         "public": true,
-        "output": false,
         "param": {
           "label": "Spare",
           "description": "",

@@ -10,7 +10,24 @@ use syn::{
     visit::{self, Visit},
 };
 
+mod publish;
+
+#[proc_macro_derive(Publish, attributes(publish))]
+pub fn derive_publish(input: TokenStream) -> TokenStream {
+    publish::derive(syn::parse_macro_input!(input as syn::DeriveInput))
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+#[proc_macro_derive(PublishKey)]
+pub fn derive_publish_key(input: TokenStream) -> TokenStream {
+    publish::key(syn::parse_macro_input!(input as syn::DeriveInput))
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
 mod keyword {
+    syn::custom_keyword!(publish);
     syn::custom_keyword!(config);
     syn::custom_keyword!(param);
     syn::custom_keyword!(node);
@@ -27,7 +44,12 @@ struct Definition {
     name: Ident,
     key: Option<LitStr>,
     params: Vec<Parameter>,
+    body: Body,
+}
+
+struct Body {
     items: Vec<Item>,
+    published: Vec<Reference>,
 }
 
 struct Parameter {
@@ -81,12 +103,7 @@ impl Parse for Definition {
         let key = stable_key(input)?;
         let params;
         parenthesized!(params in input);
-        let body;
-        braced!(body in input);
-        let mut items = Vec::new();
-        while !body.is_empty() {
-            items.push(body.parse()?);
-        }
+        let body = parse_body(input)?;
         Ok(Self {
             definition,
             config_schema,
@@ -99,7 +116,7 @@ impl Parse for Definition {
                 .parse_terminated(Parameter::parse, Token![,])?
                 .into_iter()
                 .collect(),
-            items,
+            body,
         })
     }
 }
@@ -137,7 +154,7 @@ enum Kind {
         selector: Reference,
         arms: Vec<(Pat, Reference)>,
     },
-    Inline(Vec<Item>),
+    Inline(Body),
     Instance(Instance),
     Collection {
         pattern: Box<Pat>,
@@ -239,14 +256,22 @@ fn parse_fields(input: ParseStream) -> Result<Vec<Ident>> {
     Ok(fields)
 }
 
-fn parse_body(input: ParseStream) -> Result<Vec<Item>> {
+fn parse_body(input: ParseStream) -> Result<Body> {
     let body;
     braced!(body in input);
     let mut items = Vec::new();
+    let mut published = Vec::new();
     while !body.is_empty() {
-        items.push(body.parse()?);
+        if body.parse::<Option<keyword::publish>>()?.is_some() {
+            let entries;
+            braced!(entries in body);
+            published.extend(entries.parse_terminated(Reference::parse, Token![,])?);
+            body.parse::<Option<Token![;]>>()?;
+        } else {
+            items.push(body.parse()?);
+        }
     }
-    Ok(items)
+    Ok(Body { items, published })
 }
 
 fn stable_key(input: ParseStream) -> Result<Option<LitStr>> {
@@ -585,7 +610,6 @@ struct Generator {
     gw: Tokens,
     visibility: Visibility,
     builder: Ident,
-    active: Ident,
     phases: Phases,
 }
 
@@ -599,12 +623,12 @@ fn expand(definition: Definition) -> Result<Tokens> {
         name,
         key,
         params,
-        items,
+        body: Body { items, published },
     } = definition;
     let gw = graphwright_path();
     let builder = internal("__gw_builder");
     let scope = internal("__gw_scope");
-    let active = internal("__gw_root");
+    let published_field = private_field("__gw_published", &items);
     let interface = internal("__gw_interface");
     let incoming_args = internal("__gw_bindings");
     let defaults = internal("__gw_defaults");
@@ -622,7 +646,6 @@ fn expand(definition: Definition) -> Result<Tokens> {
         gw: gw.clone(),
         visibility: visibility.clone(),
         builder: builder.clone(),
-        active: active.clone(),
         phases: Phases::default(),
     };
 
@@ -695,7 +718,7 @@ fn expand(definition: Definition) -> Result<Tokens> {
     }
     let locals = generator.names(&items)?;
     let (fields, field_values) =
-        generator.scope(&name, &scope, &incoming_names, &locals, &items, true)?;
+        generator.scope(&name, &scope, &incoming_names, &locals, &items, &published)?;
     let Phases {
         structs,
         declare,
@@ -752,6 +775,8 @@ fn expand(definition: Definition) -> Result<Tokens> {
 
         impl #name {
             pub fn module_id(&self) -> &#gw::ModuleId { &self.#module_id }
+            /// Targets published locally by this module, in declaration order.
+            pub fn published(&self) -> #gw::Targets { self.#published_field.clone() }
 
             pub fn build(#builder: &mut #gw::GraphBuilder, #(#build_params),*) -> #gw::Result<Self> {
                 #builder.__default_build_version(::core::concat!(::core::env!("CARGO_PKG_NAME"), "@", ::core::env!("CARGO_PKG_VERSION")));
@@ -780,7 +805,6 @@ fn expand(definition: Definition) -> Result<Tokens> {
                 #builder.__check_template(&#scope)?;
                 #builder.module_schema_version(&#scope, <Self as #gw::ModuleDefinition>::SCHEMA_VERSION)?;
                 let (#(#config_pattern,)*) = #defaults;
-                let #active = #scope.is_root();
                 #(#declare)*
                 #(#wire)*
                 #(#finish)*
@@ -813,7 +837,7 @@ impl Generator {
                 return Err(Error::new(item.name.span(), "duplicate module member"));
             }
             let inline = match &item.kind {
-                Kind::Inline(items) => Some(self.names(items)?),
+                Kind::Inline(body) => Some(self.names(&body.items)?),
                 _ => None,
             };
             locals.insert(
@@ -843,7 +867,7 @@ impl Generator {
         outer: &Names,
         locals: &Names,
         items: &[Item],
-        reachable: bool,
+        published: &[Reference],
     ) -> Result<(Vec<Tokens>, Vec<Tokens>)> {
         let mut names = outer.clone();
         names.extend(locals.clone());
@@ -852,13 +876,38 @@ impl Generator {
         for item in items {
             let name = &item.name;
             let public = !matches!(item.visibility, Visibility::Inherited);
-            let ty = self.item(owner_type, scope, &names, item, reachable && public)?;
+            let ty = self.item(owner_type, scope, &names, item)?;
             if public {
                 let visibility = &item.visibility;
                 let slot = &names[&readable(name).value()].slot;
                 fields.push(quote!(#visibility #name: #ty));
                 values.push(quote!(#name: #slot));
             }
+        }
+        let gw = &self.gw;
+        let builder = &self.builder;
+        let field = private_field("__gw_published", items);
+        fields.push(quote!(#field: #gw::Targets));
+        if published.is_empty() {
+            values.push(quote!(#field: #gw::Targets::new()));
+        } else {
+            for reference in published {
+                if reference.keyed {
+                    return Err(Error::new(
+                        reference.base.span(),
+                        "published wildcards already retain member keys",
+                    ));
+                }
+                let value = reference.render(&names, gw, &mut self.phases)?;
+                let call = match &reference.member {
+                    Some((Selection::Wildcard, _)) => {
+                        quote!(#builder.publish_projection(&#scope, #value)?;)
+                    }
+                    _ => quote!(#builder.publish(&#scope, #value)?;),
+                };
+                self.phases.wire.push(call);
+            }
+            values.push(quote!(#field: #builder.published_targets(&#scope)?));
         }
         Ok((fields, values))
     }
@@ -869,11 +918,9 @@ impl Generator {
         scope: &Ident,
         names: &Names,
         item: &Item,
-        reachable: bool,
     ) -> Result<Tokens> {
         let gw = self.gw.clone();
         let builder = self.builder.clone();
-        let active = &self.active;
         let name = readable(&item.name);
         let source =
             quote_spanned!(item.name.span()=> ::core::file!(), ::core::line!(), ::core::column!());
@@ -886,7 +933,7 @@ impl Generator {
                     || quote!(::core::option::Option::None),
                     |expr| quote!(::core::option::Option::Some(#expr)),
                 );
-                let options = options(item, &gw, quote!("param@1"), quote!(false), true)?;
+                let options = options(item, &gw, quote!("param@1"), true)?;
                 self.phases.declare.push(quote! {
                     let #slot = #builder.param::<#ty>(&#scope, #key, #name, #default, #options)?;
                     #builder.__source_location(#slot, #source)?;
@@ -894,7 +941,7 @@ impl Generator {
                 Ok(quote!(#gw::Param<#ty>))
             }
             Kind::Constant { ty, value } => {
-                let options = options(item, &gw, quote!("constant@1"), quote!(false), false)?;
+                let options = options(item, &gw, quote!("constant@1"), false)?;
                 let annotations = annotations(item, &builder, slot, false)?;
                 self.phases.declare.push(quote! {
                     let #slot = #builder.constant::<#ty>(&#scope, #key, #name, #value, #options)?;
@@ -926,11 +973,6 @@ impl Generator {
                     .iter()
                     .map(|reference| reference.render(names, &gw, &mut self.phases))
                     .collect::<Result<Vec<_>>>()?;
-                let output = if reachable {
-                    quote!(#active)
-                } else {
-                    quote!(false)
-                };
                 let implementation = quote!(::core::concat!(
                     ::core::module_path!(),
                     "::",
@@ -938,7 +980,7 @@ impl Generator {
                     "@",
                     ::core::env!("CARGO_PKG_VERSION")
                 ));
-                let options = options(item, &gw, implementation, output, false)?;
+                let options = options(item, &gw, implementation, false)?;
                 let annotations = annotations(item, &builder, slot, false)?;
                 let cutoff = cutoff(item, &builder, slot)?;
                 self.phases.declare.push(quote! {
@@ -994,17 +1036,12 @@ impl Generator {
                     .into_iter()
                     .unzip();
                 let indices = 0..patterns.len();
-                let output = if reachable {
-                    quote!(#active)
-                } else {
-                    quote!(false)
-                };
                 let implementation = quote!(::core::concat!(
                     ::core::module_path!(),
                     "::match ",
                     ::core::stringify!(#(#patterns),*)
                 ));
-                let options = options(item, &gw, implementation, output, false)?;
+                let options = options(item, &gw, implementation, false)?;
                 let annotations = annotations(item, &builder, slot, false)?;
                 let cutoff = cutoff(item, &builder, slot)?;
                 self.phases.declare.push(quote! {
@@ -1023,7 +1060,8 @@ impl Generator {
                 });
                 Ok(quote!(#gw::Node<#ty>))
             }
-            Kind::Inline(items) => {
+            Kind::Inline(Body { items, published }) => {
+                let published_field = private_field("__gw_published", items);
                 let inline_type = format_ident!("{owner_type}__{}", name.value());
                 let module_id = private_field("__gw_id", items);
                 let child = self.phases.slot();
@@ -1038,7 +1076,7 @@ impl Generator {
                     names,
                     member_name.inline.as_ref().unwrap(),
                     items,
-                    reachable,
+                    published,
                 )?;
                 let visibility = &self.visibility;
                 self.phases.structs.push(quote! {
@@ -1049,6 +1087,8 @@ impl Generator {
                     }
                     impl #inline_type {
                         pub fn module_id(&self) -> &#gw::ModuleId { &self.#module_id }
+                        /// Targets published locally by this module, in declaration order.
+                        pub fn published(&self) -> #gw::Targets { self.#published_field.clone() }
                     }
                 });
                 self.phases.finish.push(quote! {
@@ -1099,19 +1139,25 @@ impl Generator {
                     keys,
                 } = instance.partition(names, &pattern_names.0, &mut self.phases)?;
                 let saved = self.phases.slot();
-                let (before_loop, within_loop, wire_pattern, wire_members) = if keys.is_empty() {
+                let bind = quote! {
+                    <#ty as #gw::ModuleDefinition>::bind(#builder, #member, (#(#bindings,)*))?;
+                };
+                let (before_loop, within_loop, wire) = if keys.is_empty() {
                     (
                         quote!(),
                         quote!(),
-                        quote!((_, #member)),
-                        quote!(#slot.iter()),
+                        quote!(for (_, #member) in #slot.iter() { #bind }),
                     )
                 } else {
                     (
                         quote!(let mut #saved = ::std::vec::Vec::new();),
-                        quote!(#saved.push((#(#keys,)*));),
-                        quote!(((_, #member), (#(#keys,)*))),
-                        quote!(#slot.iter().zip(#saved)),
+                        quote!(#saved.push((#key_slot.key.clone(), (#(#keys,)*)));),
+                        quote! {
+                            for (#key_slot, (#(#keys,)*)) in #saved {
+                                let #member = #slot.__build_member(&#key_slot)?;
+                                #bind
+                            }
+                        },
                     )
                 };
                 self.phases.declare.push(quote! {
@@ -1121,19 +1167,15 @@ impl Generator {
                     #before_loop
                     for #pattern in #values {
                         #(#captures)*
-                        #within_loop
                         let #key_slot: #gw::graph::CollectionKey = ::core::convert::Into::into(#member_key);
+                        #within_loop
                         let #child = #builder.module(&#collection, &#key_slot.key, &#key_slot.name, <#ty as #gw::ModuleDefinition>::DEFINITION)?;
                         let #member = <#ty as #gw::ModuleDefinition>::declare(#builder, #child, (#(#config,)*))?;
-                        #declared.push(#member);
+                        #declared.push((#key_slot.key, #member));
                     }
                     let #slot = #builder.collection_interfaces(&#collection, #declared)?;
                 });
-                self.phases.wire.push(quote! {
-                    for #wire_pattern in #wire_members {
-                        <#ty as #gw::ModuleDefinition>::bind(#builder, #member, (#(#bindings,)*))?;
-                    }
-                });
+                self.phases.wire.push(wire);
                 Ok(quote!(#gw::ModuleCollection<#ty>))
             }
         }
@@ -1196,19 +1238,13 @@ fn cutoff(item: &Item, builder: &Ident, target: &Ident) -> Result<Tokens> {
     }
 }
 
-fn options(
-    item: &Item,
-    gw: &Tokens,
-    implementation: Tokens,
-    output: Tokens,
-    param: bool,
-) -> Result<Tokens> {
+fn options(item: &Item, gw: &Tokens, implementation: Tokens, param: bool) -> Result<Tokens> {
     let public = !matches!(item.visibility, Visibility::Inherited);
     let docs = item
         .docs
         .as_ref()
         .map_or_else(|| quote!(""), |docs| quote!(#docs));
-    let mut node = BTreeMap::from([("implementation", implementation), ("output", output)]);
+    let mut implementation = implementation;
     let mut fields = BTreeMap::from([("label", quote!("")), ("description", docs)]);
     let mut seen = BTreeSet::new();
     for (field, expr) in &item.options {
@@ -1219,19 +1255,12 @@ fn options(
         match ident.as_str() {
             "resource" if matches!(item.kind, Kind::Node { .. }) => {}
             "cutoff" if matches!(item.kind, Kind::Node { .. } | Kind::Conditional { .. }) => {}
-            "output" if param => {
-                return Err(Error::new(
-                    field.span(),
-                    "parameters cannot be marked outputs",
-                ));
-            }
-            key if node.contains_key(key) => *node.get_mut(key).unwrap() = quote!(#expr),
+            "implementation" => implementation = quote!(#expr),
             key if fields.contains_key(key) => *fields.get_mut(key).unwrap() = quote!(#expr),
             _ => return Err(Error::new(field.span(), "unknown graph option")),
         }
     }
-    let [implementation, output] = ["implementation", "output"].map(|key| &node[key]);
-    let node = quote!(#gw::graph::NodeOptions { implementation: #implementation, public: #public, output: #output });
+    let node = quote!(#gw::graph::NodeOptions { implementation: #implementation, public: #public });
     if param {
         let [label, description] = ["label", "description"].map(|key| &fields[key]);
         Ok(

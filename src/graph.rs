@@ -199,7 +199,11 @@ impl From<&str> for CollectionKey {
     }
 }
 
-/// An ordered collection of module interfaces with lookup by stable key.
+/// A structural collection addressed by stable member keys.
+///
+/// Each member has a unique, nonempty key within its collection. Declaration
+/// order determines traversal and projection order. Use the key to follow a
+/// member across renames and reordering.
 #[derive(Debug)]
 pub struct ModuleCollection<M> {
     owner: GraphRevisionId,
@@ -336,6 +340,8 @@ impl<'a, M> ModuleEntry<'a, M> {
         &self.metadata.name
     }
 
+    /// The member's zero-based position in this graph revision. Use
+    /// [`key`](Self::key) for identity across revisions.
     pub fn position(&self) -> usize {
         self.position
     }
@@ -353,14 +359,12 @@ impl<'a, M> ModuleEntry<'a, M> {
 pub struct NodeOptions<'a> {
     pub implementation: &'a str,
     pub public: bool,
-    pub output: bool,
 }
 impl<'a> NodeOptions<'a> {
     pub const fn new(implementation: &'a str) -> Self {
         Self {
             implementation,
             public: true,
-            output: false,
         }
     }
 }
@@ -438,7 +442,9 @@ pub struct NodeDescription {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_binding: bool,
     pub public: bool,
-    pub output: bool,
+    /// Present if any module publishes this canonical node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_shape: Option<crate::PublishedShape>,
     #[serde(alias = "input")]
     pub param: Option<ParamDescription>,
     #[serde(default)]
@@ -504,6 +510,9 @@ pub struct ModuleDescription {
     pub parent: Option<ModuleId>,
     pub entries: BTreeMap<String, Entry>,
     pub members: Option<Vec<ModuleId>>,
+    /// Explicit local results in declaration order. Child modules keep their own lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published: Vec<NodeId>,
 }
 
 impl ModuleDescription {
@@ -912,7 +921,16 @@ impl CompiledNode {
 
 #[derive(Clone)]
 pub struct Graph(Arc<Compiled>);
+#[derive(Clone, Copy)]
+pub(crate) struct Publisher {
+    target: Target,
+    binding: crate::engine::ResultBinding,
+    shape: fn() -> crate::PublishedShape,
+    pub read: fn(&Erased) -> Result<crate::PublishedValue>,
+}
+
 struct Compiled {
+    publishers: HashMap<NodeId, Publisher>,
     owner: GraphRevisionId,
     description: Arc<Description>,
     /// Topological order. A node's index is its position here.
@@ -937,6 +955,45 @@ impl Graph {
         let mut builder = GraphBuilder::with_context(context);
         let interface = define(&mut builder)?;
         Ok((builder.compile()?, interface))
+    }
+
+    /// Discover a module's own results without requesting them.
+    pub fn published(&self, module: &ModuleId) -> Result<&[NodeId]> {
+        Ok(&self.inspect_module(module)?.published)
+    }
+
+    pub fn published_targets(&self, module: &ModuleId) -> Result<crate::Targets> {
+        Ok(crate::Targets(
+            self.published(module)?
+                .iter()
+                .map(|id| self.0.publishers[id].target)
+                .collect(),
+        ))
+    }
+
+    /// Request what every module publishes, including inner modules whose
+    /// results the root's own list leaves out.
+    pub fn all_published(&self) -> crate::Targets {
+        let modules = self.description().modules.values();
+        let published = modules.flat_map(|module| &module.published);
+        crate::Targets(published.map(|id| self.0.publishers[id].target).collect())
+    }
+
+    /// Request just one published result, selected at runtime.
+    pub fn published_target(&self, id: &NodeId) -> Result<crate::Targets> {
+        Ok(crate::Targets(vec![self.publisher(id)?.target]))
+    }
+
+    pub(crate) fn publisher(&self, id: &NodeId) -> Result<&Publisher> {
+        self.0
+            .publishers
+            .get(id)
+            .ok_or_else(|| query(format!("unpublished node {id}")))
+    }
+
+    #[doc(hidden)]
+    pub fn published_binding(&self, id: &NodeId) -> Result<crate::engine::ResultBinding> {
+        Ok(self.publisher(id)?.binding)
     }
 
     pub fn description(&self) -> &Description {

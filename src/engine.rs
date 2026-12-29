@@ -20,7 +20,7 @@ pub use execution::{
 pub use history::{Rerun, RerunOptions, RunMode, SavedRun};
 pub use reconcile::{IdChanges, Migration, ParamChange, StructureChange};
 #[doc(hidden)]
-pub use reuse::{RetainedCache, ReuseVerifier, VerifiedResult};
+pub use reuse::{ResultBinding, RetainedCache, ReuseVerifier, VerifiedResult};
 pub use scenario::{ParamMigrationKind, ParamMigrationOrigin, SourceKind, SourceOrigin};
 #[doc(hidden)]
 pub use scope::{EvaluationPool, EvaluationScope, PendingEvaluation, ScopedEvaluation};

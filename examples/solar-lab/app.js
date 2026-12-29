@@ -133,7 +133,7 @@ function makeControls() {
 }
 
 function renderMetrics() {
-  const metrics = current.nodes.filter((node) => node.output).map((node) => {
+  const metrics = current.nodes.filter((node) => node.published).map((node) => {
     const card = element("dl", { className: "metric" });
     const label = element("dt", { text: labelFor(node) });
     const body = element("dd");
