@@ -910,6 +910,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "graphwright-cli"
+version = "0.1.0"
+dependencies = [
+ "graphwright",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "graphwright-demo"
 version = "0.1.0"
 dependencies = [
