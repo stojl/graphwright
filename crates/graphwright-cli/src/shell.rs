@@ -2,6 +2,7 @@
 
 use crate::{
     command::{Command, Edit, USAGE, error, parse},
+    complete::Names,
     entry,
     path::{find, find_param, within},
     reply::{Change, Param, Reply, Row, Scenario as Listed, Shown, parts, plain},
@@ -506,6 +507,35 @@ where
             scenario: named.name.clone(),
             saved: file,
         })
+    }
+}
+
+impl<M: ModelDefinition> Names for Shell<M> {
+    fn graph(&self) -> &Description {
+        self.scenarios[self.current].scenario.graph().description()
+    }
+
+    fn scenarios(&self) -> Vec<String> {
+        let names = self.scenarios.iter().map(|named| named.name.clone());
+        names.collect()
+    }
+
+    fn params(&self) -> Vec<&NodeId> {
+        params(self.graph()).collect()
+    }
+
+    fn results(&self) -> Vec<&NodeId> {
+        results(self.graph()).collect()
+    }
+
+    fn keys(&self, param: &NodeId) -> Vec<String> {
+        if !entry::is_map(&self.graph().nodes[param]) {
+            return Vec::new();
+        }
+        match self.scenarios[self.current].scenario.get_json(param) {
+            Ok(Some(Json::Array(pairs))) => pairs.iter().map(|pair| pair[0].to_string()).collect(),
+            _ => Vec::new(),
+        }
     }
 }
 

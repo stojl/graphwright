@@ -25,12 +25,17 @@
 //! first error. With `--json` each reply is one line of JSON.
 
 mod command;
+mod complete;
 mod entry;
 mod path;
 mod reply;
 mod shell;
 mod terminal;
 
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../examples/covers/model.rs"]
+mod covers;
 /// The model of the sessions in `docs/cli-sessions.md`.
 #[cfg(test)]
 #[allow(dead_code)]

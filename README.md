@@ -139,7 +139,7 @@ $ cargo run -p graphwright-cli --example edit_portfolio
 @s1> compare @base @s1 liability
 ```
 
-Each edit makes a new named scenario. Enter `help` for the commands. It also reads commands from a pipe, stops at the first error and prints JSON with `--json`, which suits scripts and agents. Use `Shell::new(engine, scenario)` for a model that needs resources. [Design and examples](docs/cli-sessions.md)
+Each edit makes a new named scenario. Enter `help` for the commands. Tab completes commands, scenarios and paths, and the arrow keys recall earlier commands. It also reads commands from a pipe, stops at the first error and prints JSON with `--json`, which suits scripts and agents. Use `Shell::new(engine, scenario)` for a model that needs resources. [Design and examples](docs/cli-sessions.md)
 
 ## Edit and inspect a model
 
