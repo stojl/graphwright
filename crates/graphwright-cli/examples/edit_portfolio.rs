@@ -1,8 +1,8 @@
 //! Edit the portfolio example from a terminal.
 //!
 //! ```console
-//! cargo run -p graphwright-cli --example portfolio
-//! echo 'show liability' | cargo run -p graphwright-cli --example portfolio -- --json
+//! cargo run -p graphwright-cli --example edit_portfolio
+//! echo 'show liability' | cargo run -p graphwright-cli --example edit_portfolio -- --json
 //! ```
 #[allow(dead_code)]
 #[path = "../../../examples/portfolio/model.rs"]

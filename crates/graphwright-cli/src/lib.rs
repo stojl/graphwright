@@ -30,6 +30,12 @@ mod reply;
 mod shell;
 mod terminal;
 
+/// The model of the sessions in `docs/cli-sessions.md`.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../examples/portfolio/model.rs"]
+mod portfolio;
+
 pub use reply::{Change, Param, Part, Reply, Row, Scenario, Shown};
 pub use shell::Shell;
 

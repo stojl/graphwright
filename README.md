@@ -132,7 +132,7 @@ fn main() -> std::process::ExitCode {
 ```
 
 ```console
-$ cargo run -p graphwright-cli --example portfolio
+$ cargo run -p graphwright-cli --example edit_portfolio
 @base> set discount 0.04
 @s1 = @base with
   market.discount   0.05 → 0.04
