@@ -7,6 +7,7 @@ description = "Edit and evaluate any Graphwright model from a terminal or an age
 
 [dependencies]
 graphwright = { path = "../.." }
+rustyline = { version = "19.0.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 

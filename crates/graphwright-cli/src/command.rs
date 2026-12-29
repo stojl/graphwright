@@ -89,8 +89,68 @@ pub(crate) fn error(message: impl Into<String>) -> Error {
     Error::Query(message.into())
 }
 
-/// Split at spaces outside quotes, brackets and braces.
+/// Each option and the commands that have it.
+pub(crate) const OPTIONS: [(&str, &[&str]); 3] = [
+    ("--private", &["set", "add", "remove", "clear", "reset"]),
+    ("--full", &["params", "show", "compare"]),
+    ("--force", &["save"]),
+];
+
+/// The names of the commands, as listed in the help.
+pub(crate) fn commands() -> impl Iterator<Item = &'static str> {
+    let lines = USAGE.lines().take_while(|line| !line.is_empty());
+    let lines = lines.filter(|line| !line.starts_with(' '));
+    lines.flat_map(|line| {
+        let names = if line.contains(',') {
+            line
+        } else {
+            line.split(' ').next().unwrap_or(line)
+        };
+        names.split(", ")
+    })
+}
+
 fn words(line: &str) -> Result<Vec<&str>> {
+    let (words, open) = split(line)?;
+    if open {
+        return Err(error("a quote, bracket or brace is not closed"));
+    }
+    Ok(words)
+}
+
+/// The commands in text that was pasted. A line ends a command, unless a quote,
+/// bracket or brace is still open.
+pub(crate) fn pasted(text: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut command = String::new();
+    for line in text.lines() {
+        command.push_str(line);
+        let comment = command.trim_start().starts_with('#');
+        if !comment && split(&command).is_ok_and(|(_, open)| open) {
+            command.push('\n');
+        } else {
+            commands.push(std::mem::take(&mut command));
+        }
+    }
+    if !command.is_empty() {
+        commands.push(command);
+    }
+    commands
+}
+
+/// The words of a line that is still being typed. The last one is empty after
+/// a space.
+pub(crate) fn partial_words(line: &str) -> Option<Vec<&str>> {
+    let (mut words, open) = split(line).ok()?;
+    if !open && !words.last().is_some_and(|word| line.ends_with(word)) {
+        words.push(&line[line.len()..]);
+    }
+    Some(words)
+}
+
+/// Split at spaces outside quotes, brackets and braces, and tell whether one of
+/// those is still open.
+fn split(line: &str) -> Result<(Vec<&str>, bool)> {
     let mut words = Vec::new();
     let (mut start, mut depth, mut quoted, mut escaped) = (None, 0_usize, false, false);
     for (at, c) in line.char_indices() {
@@ -119,15 +179,12 @@ fn words(line: &str) -> Result<Vec<&str>> {
             _ => {}
         }
     }
-    if quoted || depth > 0 {
-        return Err(error("a quote, bracket or brace is not closed"));
-    }
     words.extend(start.map(|start| &line[start..]));
-    Ok(words)
+    Ok((words, quoted || depth > 0))
 }
 
 /// Split `PATH=VALUE` at the first `=` outside quotes and brackets.
-fn assignment(word: &str) -> Option<(&str, &str)> {
+pub(crate) fn assignment(word: &str) -> Option<(&str, &str)> {
     let (mut depth, mut quoted, mut escaped) = (0_usize, false, false);
     for (at, c) in word.char_indices() {
         match c {
@@ -426,5 +483,18 @@ mod tests {
         for line in ["", "   ", "# a comment"] {
             assert_eq!(parse(line).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn pasted_text_has_a_command_per_line() {
+        let text = "# it's \"open\nset a 1\r\nset b {\n  \"c\": 2\n}\nshow d";
+        let commands = [
+            "# it's \"open",
+            "set a 1",
+            "set b {\n  \"c\": 2\n}",
+            "show d",
+        ];
+        assert_eq!(pasted(text), commands);
+        assert_eq!(pasted("set a [1\nshow d"), ["set a [1\nshow d\n"]);
     }
 }

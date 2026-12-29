@@ -38,6 +38,36 @@ fn segments<'a>(graph: &'a Description, id: &NodeId) -> Vec<Segment<'a>> {
     segments
 }
 
+/// The path without the names of collections, written as the core writes paths.
+pub(crate) fn short_path(graph: &Description, id: &NodeId) -> String {
+    let mut path = String::new();
+    let segments = segments(graph, id);
+    for segment in segments.iter().filter(|segment| !segment.collection) {
+        let name = segment.name;
+        let mut chars = name.chars();
+        let plain = chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+            && chars.all(|c| c == '_' || c.is_alphanumeric());
+        if !plain {
+            path.push_str(&format!("[{}]", serde_json::Value::from(name)));
+        } else {
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(name);
+        }
+    }
+    path
+}
+
+/// Where each name in a path starts.
+pub(crate) fn boundaries(path: &str) -> Vec<usize> {
+    let starts = split(path).unwrap_or_default().into_iter();
+    let starts = starts.map(|(_, start)| start);
+    starts
+        .map(|start| start + usize::from(path[start..].starts_with('.')))
+        .collect()
+}
+
 /// The key of an entry, as in `choices[income]`.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Key {

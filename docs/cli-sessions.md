@@ -201,7 +201,9 @@ The first version, in `crates/graphwright-cli`, has the commands below. A node I
 - Names cannot be reused, so a name always means the same scenario. The first is `@base`, and unnamed edits get `@s1`, `@s2` and so on.
 - `set PATH VALUE` is a shortcut for one parameter.
 - A piped script stops at the first error and exits with a failure, so later commands never run against the wrong scenario.
-- Parameters and results can be given by a short path. `in` and tab completion can follow, and completion may make `in` less needed.
+- Parameters and results can be given by a short path. Tab completes a short path to the full one, and lists the full paths if there are several. This may make `in` unnecessary.
+- At a terminal, the arrow keys edit the line and recall earlier commands. History ends with the program and is not written to a file, since commands contain values of the model.
+- Pasted commands run one at a time and stop at the first error, as in a script.
 - Only parameters declared `pub` can be changed, unless the command has `--private`. See below.
 - Only published results are shown. They have a defined presentation, and other nodes may not.
 - Large results are summarized unless `--full` is given.

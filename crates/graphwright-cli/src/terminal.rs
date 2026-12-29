@@ -1,12 +1,20 @@
 //! Reading commands and printing replies.
 
-use crate::{Reply, Shell};
+use crate::{Reply, Shell, command::pasted, complete::complete};
 use graphwright::ModelDefinition;
+use rustyline::{
+    CompletionType, Config, Context, Editor, Helper,
+    completion::{Completer, Pair},
+    error::ReadlineError,
+    history::MemHistory,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{
+    cell::RefCell,
     io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
+    rc::Rc,
 };
 
 const PROGRAM_USAGE: &str = "Reads commands from a terminal or a pipe. Enter help for a list.
@@ -66,8 +74,13 @@ where
         }
         let stdin = io::stdin();
         let interactive = stdin.is_terminal();
-        let (mut out, mut errors) = (io::stdout().lock(), io::stderr());
-        match self.read(stdin.lock(), &mut out, &mut errors, json, interactive) {
+        let done = if interactive && !json && io::stdout().is_terminal() {
+            self.converse()
+        } else {
+            let (mut out, mut errors) = (io::stdout().lock(), io::stderr());
+            self.read(stdin.lock(), &mut out, &mut errors, json, interactive)
+        };
+        match done {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::FAILURE,
             Err(error) => {
@@ -76,6 +89,40 @@ where
                     let _ = writeln!(io::stderr(), "error: {error}");
                 }
                 ExitCode::FAILURE
+            }
+        }
+    }
+
+    /// Read from a person, who can edit the line, recall earlier ones and
+    /// complete paths. History is not written to a file, since commands contain
+    /// values of the model.
+    fn converse(self) -> io::Result<bool> {
+        let config = Config::builder().completion_type(CompletionType::List);
+        let config = config.auto_add_history(true).build();
+        let mut editor = Editor::with_history(config, MemHistory::new()).map_err(terminal_error)?;
+        let shell = Rc::new(RefCell::new(self));
+        editor.set_helper(Some(Assistant(Rc::clone(&shell))));
+        loop {
+            let prompt = format!("@{}> ", shell.borrow().current());
+            let line = match editor.readline(&prompt) {
+                Ok(line) => line,
+                // Ctrl-C drops the line, and Ctrl-D leaves.
+                Err(ReadlineError::Interrupted) => continue,
+                Err(ReadlineError::Eof) => return Ok(true),
+                Err(error) => return Err(terminal_error(error)),
+            };
+            for command in pasted(&line) {
+                if matches!(command.trim(), "quit" | "exit") {
+                    return Ok(true);
+                }
+                let reply = shell.borrow_mut().execute(&command).transpose();
+                let Some(reply) = reply else {
+                    continue;
+                };
+                print(&mut io::stdout(), &mut io::stderr(), &reply, false)?;
+                if reply.is_err() {
+                    break;
+                }
             }
         }
     }
@@ -113,6 +160,41 @@ where
         }
     }
 }
+
+fn terminal_error(error: ReadlineError) -> io::Error {
+    match error {
+        ReadlineError::Io(error) => error,
+        other => io::Error::other(other),
+    }
+}
+
+/// Completes from the scenarios as they are when Tab is pressed.
+struct Assistant<M: ModelDefinition>(Rc<RefCell<Shell<M>>>);
+
+impl<M: ModelDefinition> Completer for Assistant<M> {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        position: usize,
+        _: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let (start, found) = complete(&*self.0.borrow(), &line[..position]);
+        let pairs = found.into_iter().map(|candidate| Pair {
+            display: candidate.shown,
+            replacement: candidate.inserted,
+        });
+        Ok((start, pairs.collect()))
+    }
+}
+
+impl<M: ModelDefinition> rustyline::hint::Hinter for Assistant<M> {
+    type Hint = String;
+}
+impl<M: ModelDefinition> rustyline::highlight::Highlighter for Assistant<M> {}
+impl<M: ModelDefinition> rustyline::validate::Validator for Assistant<M> {}
+impl<M: ModelDefinition> Helper for Assistant<M> {}
 
 #[cfg(test)]
 mod tests {
