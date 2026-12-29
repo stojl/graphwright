@@ -1,6 +1,7 @@
 //! Immutable scenarios and demand-driven execution.
 
 mod cache;
+mod check;
 mod context;
 mod execution;
 pub(crate) mod history;
@@ -11,6 +12,9 @@ mod scenario;
 mod scope;
 mod snapshots;
 
+pub use check::{
+    ResultCheck, SavedResult, SavedResultState, SavedResults, UpgradeCheck, UpgradeChecks,
+};
 pub use context::ExecutionContext;
 pub(crate) use execution::SNAPSHOT_FORMAT;
 pub use execution::{
@@ -25,12 +29,13 @@ pub use scenario::{ParamMigrationKind, ParamMigrationOrigin, SourceKind, SourceO
 #[doc(hidden)]
 pub use scope::{EvaluationPool, EvaluationScope, PendingEvaluation, ScopedEvaluation};
 pub use snapshots::{
-    Engine, ExecutionId, InvalidationGeneration, ModelDefinition, ModelLineageId, ParamDifference,
-    Readiness, Scenario, ScenarioComparison, ScenarioId, Targets, Transaction, ValueVersionId,
+    Conversion, EntryKind, EntryRecord, IdentityMigration, MigrationDraft, MigrationRegistry,
+    ModelManifest, ModuleMigration, ModuleRecord, ModuleUpgrade, ParamRecord, ParamRecordState,
+    RestorePolicy, SavedValues, ScenarioArtifact, Upgrade, UpgradePolicy, UpgradeReport,
+    UpgradeTopology,
 };
 pub use snapshots::{
-    EntryKind, EntryRecord, IdentityMigration, MigrationDraft, MigrationRegistry, ModelManifest,
-    ModuleMigration, ModuleRecord, ModuleUpgrade, ParamRecord, ParamRecordState, RestorePolicy,
-    ScenarioArtifact, Upgrade, UpgradePolicy, UpgradeReport, UpgradeTopology,
+    Engine, ExecutionId, InvalidationGeneration, ModelDefinition, ModelLineageId, ParamDifference,
+    Readiness, Scenario, ScenarioComparison, ScenarioId, Targets, Transaction, ValueVersionId,
 };
 pub use snapshots::{SweepCase, SweepEvaluation};

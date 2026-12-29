@@ -21,12 +21,14 @@ use std::{
 use uuid::Uuid;
 
 mod artifact;
+mod convert;
 mod sweep;
 pub use artifact::{
     EntryKind, EntryRecord, IdentityMigration, MigrationDraft, MigrationRegistry, ModelManifest,
     ModuleMigration, ModuleRecord, ModuleUpgrade, ParamRecord, ParamRecordState, RestorePolicy,
     ScenarioArtifact, Upgrade, UpgradePolicy, UpgradeReport, UpgradeTopology,
 };
+pub use convert::{Conversion, SavedValues};
 pub use sweep::{SweepCase, SweepEvaluation};
 
 /// A root model's typed interface and construction protocol. Implement this

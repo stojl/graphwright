@@ -409,16 +409,28 @@ impl Snapshot {
             return Ok(None);
         };
         let schema = candidate.graph.nodes[new].schema.as_deref();
+        policy.compare(schema, before, after).map(Some)
+    }
+}
+
+impl RunComparison<'_> {
+    /// Compare two saved values of one schema.
+    pub(super) fn compare(
+        self,
+        schema: Option<&str>,
+        before: &Json,
+        after: &Json,
+    ) -> Result<ValueComparison> {
         let comparison =
-            schema.and_then(|schema| Comparators::for_schema(policy.comparators, schema));
+            schema.and_then(|schema| Comparators::for_schema(self.comparators, schema));
         let raw = || serde_json::json!({ "baseline": before, "candidate": after });
         let Some((codec, compare)) = comparison else {
-            return Ok(Some(ValueComparison::of_encoded(before, after)));
+            return Ok(ValueComparison::of_encoded(before, after));
         };
         let before = codec.decode(before)?;
         let after = codec.decode(after)?;
         let result = compare(&before, &after)?;
-        if let Some(tolerance) = policy.float_tolerance
+        if let Some(tolerance) = self.float_tolerance
             && matches!(result, ValueComparison::Different(_))
         {
             let float = |value: &Erased| match schema {
@@ -430,10 +442,10 @@ impl Snapshot {
                 .zip(float(&after))
                 .is_some_and(|(a, b)| tolerance.matches(a, b))
             {
-                return Ok(Some(ValueComparison::WithinTolerance(raw())));
+                return Ok(ValueComparison::WithinTolerance(raw()));
             }
         }
-        Ok(Some(result))
+        Ok(result)
     }
 }
 

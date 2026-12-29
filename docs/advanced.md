@@ -198,6 +198,68 @@ Portable scenario artifacts can be restored when their model, configuration and 
 - Declare model-controlled operation settings as dependencies or recorded operation configuration. Version an operation through `#[graph(implementation = "operation@2")]` or builder options. Function pointers and captured callables default to reuse within their compiled graph. Use `operation_binding` to identify a callable across compilations and `operation_configuration` for any captured settings outside the recorded resource context.
 - `GraphBuilder::build_version` sets a release label. Supply a transitive build identity through `GraphBuilder::build_identity` or the compile-time `GRAPHWRIGHT_BUILD_IDENTITY` variable for macro roots. The release process is responsible for covering the model, dependencies, toolchain, target, features, and options relevant to analysis. Strict restore reports build compatibility separately from recoverable state. `RestorePolicy::HistoricalImplementation` requires matching build identities. A rerun can make a new observation. Historical retrieval uses the recorded execution and the values it retained.
 
+### Upgrading saved models
+
+A saved model contains its parameters, so it needs a migration when they change.
+Saved runs are only read, and `diff` and Studio compare them without one.
+Raise `model_schema_version` and register what the change means for older models:
+
+| Change | Step in `MigrationRegistry::register` |
+| --- | --- |
+| A value has a new type or unit | `draft.convert("percent", "rate", \|percent: f64\| percent / 100.0)` |
+| Values belong together and some pairs are invalid | `draft.try_convert(["low", "high"], "rates", Rates::new)` |
+| A value has a new key | `draft.rename("rate", "interest")` |
+| A new parameter's default is right for older models | `draft.accept_default("fee")` |
+| Only the model's owner can answer a new parameter | `draft.leave_missing::<f64>("fee")` |
+
+These steps find parameters of the root module by key. That is the parameter's
+name, unless it has a key of its own. To rename a parameter without a migration,
+keep the old key: `pub param interest @ "rate": f64`. Use `register_module`
+for the same steps in every instance of an inner module. A conversion checks the
+saved type, and its result is missing if a value it needs is. The upgraded model
+records which parameters were kept, converted or given a default.
+
+A migration describes the past. Give it a copy of any type or rule which has
+changed since, so that it does not change meaning with the current model. If the
+old rule still applies to old contracts, keep both rules in the model instead.
+
+#### Check an upgrade first
+
+Save a model with `Engine::save_with_results(&scenario, &run)` to keep the
+requested results of a run you already have. This is optional. `Engine::save`
+leaves them out, and opening a model ignores them.
+
+In an application, `Commands::save_with_results` keeps everything the model
+publishes, and `file_controls` offers it with a checkbox if there is anything.
+The model is saved at once. Results which nobody has looked at yet are then
+calculated in the background and added to the file.
+
+`Engine::check_upgrade` then upgrades a saved model, calculates those results
+again and compares them. The saved model is not modified. Collect the checks of
+all your models in `UpgradeChecks`, which displays what needs attention:
+
+```console
+$ cargo run --example upgrade_check
+5 saved models
+
+Failed: 1
+  dora: cannot convert to rates: the lower rate -0.01 is negative
+
+Changed: 1
+  carl: price 65.0 → 70.0 (+7.69%)
+
+Not compared: 1
+  erik: no earlier results
+
+Unchanged: 2
+```
+
+Results have to be saved before the model changes. For a model saved without
+them, open it with the older code and save it again. A complete run from
+`Engine::record_run` works too. A result which already failed before the upgrade
+is not counted against it. A change of unit can round differently, so give such
+a check a `FloatTolerance`.
+
 ### Stable keys across branches
 
 Allocate a dynamic key once per logical entity in the authoritative application

@@ -140,9 +140,10 @@ impl<'view, M: ModelDefinition> ModelUi<'view, M> {
     }
 
     /// Edit a path and show New, Open and Save. The path is presentation state.
+    /// If the model publishes results, a checkbox offers to keep them.
     pub fn file_controls(&self, ui: &mut Ui, path: &mut String)
     where
-        M: 'static,
+        M: Send + Sync + 'static,
         M::Config: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     {
         ui.label("File path");
@@ -154,7 +155,21 @@ impl<'view, M: ModelDefinition> ModelUi<'view, M> {
         ui.horizontal(|ui| {
             self.new_button(ui, "New");
             self.open_button(ui, "Open", path);
-            self.save_button(ui, "Save", path);
+            let id = ui.id().with("graphwright_keep_results");
+            let mut keep = ui.data(|data| data.get_temp(id)).unwrap_or(false);
+            if keep {
+                self.save_with_results_button(ui, "Save", path);
+            } else {
+                self.save_button(ui, "Save", path);
+            }
+            let modules = &self.view.scenario().graph().description().modules;
+            if modules.values().any(|module| !module.published.is_empty()) {
+                let hint = "Calculate everything the model publishes and save it too.";
+                let checkbox = ui.checkbox(&mut keep, "Keep results");
+                if checkbox.on_hover_text(hint).changed() {
+                    ui.data_mut(|data| data.insert_temp(id, keep));
+                }
+            }
         });
     }
 
@@ -197,6 +212,20 @@ impl<'view, M: ModelDefinition> ModelUi<'view, M> {
         let response = ui.add_enabled(!path.is_empty(), egui::Button::new(label));
         if response.clicked() {
             self.commands().save(path);
+        }
+        response
+    }
+
+    /// Save the model, and add its published results once they are calculated.
+    pub fn save_with_results_button(&self, ui: &mut Ui, label: &str, path: &str) -> Response
+    where
+        M: Send + Sync + 'static,
+        M::Config: Serialize + Send + Sync + 'static,
+    {
+        let path = path.trim();
+        let response = ui.add_enabled(!path.is_empty(), egui::Button::new(label));
+        if response.clicked() {
+            self.commands().save_with_results(path);
         }
         response
     }

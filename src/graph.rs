@@ -11,6 +11,7 @@ pub use inspect::Inspection;
 pub use keyed::{KeyedEntry, KeyedList};
 
 use builder::check_names;
+pub(crate) use builder::node_id;
 
 use crate::{
     Result, query,

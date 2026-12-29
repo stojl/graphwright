@@ -248,6 +248,20 @@ impl<M: ModelDefinition> Commands<M> {
         })));
     }
 
+    /// Save the model at once and add its published results when they have been
+    /// calculated. See [`Session::save_with_results`].
+    pub fn save_with_results(&mut self, path: impl Into<PathBuf>)
+    where
+        M: Send + Sync + 'static,
+        M::Config: Serialize + Send + Sync + 'static,
+    {
+        let path = path.into();
+        self.file(File::Save(Box::new(move |session, view| {
+            session.save_with_results(view, &path)?;
+            Ok(format!("Saved {}. Adding results…", path.display()))
+        })));
+    }
+
     fn file(&mut self, action: File<M>) {
         if self.file.is_some() {
             self.reject(Error::Conflict("Submit one file action at a time.".into()));

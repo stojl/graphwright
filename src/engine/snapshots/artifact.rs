@@ -4,7 +4,7 @@ use crate::identity::occurrence;
 use crate::{
     Graph, ModuleId, NodeId, Result,
     engine::{
-        ParamMigrationKind, ParamMigrationOrigin, SourceKind,
+        ParamMigrationKind, ParamMigrationOrigin, SavedResults, SourceKind,
         scenario::{ParamMigrationHistory, ParamState, ParamValue},
     },
     graph::{BuildCompatibility, Description},
@@ -36,8 +36,8 @@ pub enum ParamRecordState {
     Present(Json),
 }
 
-/// Versioned authoritative state. Computed values and runtime handles belong
-/// to separate execution evidence.
+/// Versioned authoritative state. Runtime handles and complete execution
+/// evidence are kept separately.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScenarioArtifact {
@@ -65,6 +65,10 @@ pub struct ScenarioArtifact {
     /// An absent inventory means the writer did not record per-parameter history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param_migration_history: Option<BTreeMap<NodeId, Vec<ParamMigrationOrigin>>>,
+    /// What the model gave when it was saved, if the writer chose to keep it.
+    /// Restoring ignores it, and it is not part of the model's revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<SavedResults>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +207,9 @@ impl ScenarioArtifact {
         // Serializing through Value also gives a canonical order for fields
         // supplied by the artifact format.
         let mut canonical = serde_json::to_value(self)?;
+        if let Some(artifact) = canonical.as_object_mut() {
+            artifact.remove("results");
+        }
         canonical.sort_all_objects();
         Ok(blake3::hash(&serde_json::to_vec(&canonical)?)
             .to_hex()
@@ -319,6 +326,14 @@ impl ScenarioArtifact {
         })
     }
 
+    /// Every other module is nested in the root, whose identity starts theirs.
+    fn root(&self) -> Result<ModuleId> {
+        let modules = self.modules.iter().map(|module| &module.id);
+        let root = modules.min_by_key(|id| id.as_str().len());
+        root.cloned()
+            .ok_or_else(|| state("the saved scenario has no modules"))
+    }
+
     fn module_index(&self) -> Result<BTreeMap<&ModuleId, &ModuleRecord>> {
         let mut modules = BTreeMap::new();
         for module in &self.modules {
@@ -386,6 +401,7 @@ impl Engine {
             module_migrations: scenario.module_migrations.to_vec(),
             identity_migrations: scenario.identity_migrations.to_vec(),
             param_migration_history: Some((*scenario.param_migration_history).clone()),
+            results: None,
         };
         artifact.check_header()?;
         artifact.entry_index()?;
@@ -479,6 +495,7 @@ impl Engine {
         )?;
         let mut draft = MigrationDraft {
             configuration: saved.configuration.clone(),
+            root: saved.root()?,
             params: original.clone(),
             param_history: saved.parameter_history(),
             changed: BTreeSet::new(),
@@ -496,6 +513,8 @@ impl Engine {
             (registry.steps[&saved.model_definition][step])(&mut draft)?;
         }
         let mut scenario = saved.clone();
+        // The older version calculated these.
+        scenario.results = None;
         scenario.model_schema_version = M::SCHEMA_VERSION;
         if !path.is_empty() {
             scenario.configuration_schema = M::CONFIG_SCHEMA.into();
@@ -519,6 +538,7 @@ impl Engine {
             }
             let migrations = migration_path(
                 registry.module_steps.get(&module.definition),
+                &module.definition,
                 previous.schema_version,
                 module.schema_version,
             )?;
@@ -790,6 +810,47 @@ type MigrationFn = dyn Fn(&mut MigrationDraft) -> Result<()> + Send + Sync;
 type ModuleMigrationFn = dyn Fn(&mut ModuleMigration<'_>) -> Result<()> + Send + Sync;
 type Steps<F> = BTreeMap<String, BTreeMap<VersionStep, Box<F>>>;
 
+/// How saved models of older versions become models of the current one.
+///
+/// Raise a model's `model_schema_version` when its params change, and register
+/// what the change means for models saved before it. A saved run needs no
+/// migration, since it is only read.
+///
+/// ```
+/// use graphwright::{Engine, module, persistence::MigrationRegistry};
+///
+/// # fn price(rate: &f64) -> f64 { 100.0 * rate }
+/// # fn price_with_fee(rate: &f64, fee: &f64) -> f64 { 100.0 * rate + fee }
+/// module! {
+///     #[graph(definition = "pricing", model_schema_version = 1)]
+///     Old @ "pricing"() {
+///         pub param percent: f64 = 5.0;
+///         pub node price: f64 = price(percent);
+///     }
+/// }
+///
+/// module! {
+///     #[graph(definition = "pricing", model_schema_version = 2)]
+///     Pricing @ "pricing"() {
+///         pub param rate: f64 = 0.05;
+///         pub param fee: f64 = 0.0;
+///         pub node price: f64 = price_with_fee(rate, fee);
+///     }
+/// }
+///
+/// let engine = Engine::new();
+/// let saved = engine.save(&engine.create::<Old>(())?)?;
+///
+/// let mut migrations = MigrationRegistry::default();
+/// migrations.register("pricing", 1, 2, |draft| {
+///     draft.convert("percent", "rate", |percent: f64| percent / 100.0)?;
+///     draft.accept_default("fee")
+/// })?;
+/// let upgrade = engine.upgrade::<Pricing>(&saved, &migrations)?;
+/// let model = engine.restore::<Pricing>(&upgrade.scenario)?;
+/// assert_eq!(model.get(model.model().rate)?, &0.05);
+/// # Ok::<_, graphwright::Error>(())
+/// ```
 #[derive(Default)]
 pub struct MigrationRegistry {
     steps: Steps<MigrationFn>,
@@ -809,7 +870,7 @@ impl MigrationRegistry {
     }
 
     fn path(&self, model: &str, from: u32, to: u32) -> Result<Vec<VersionStep>> {
-        migration_path(self.steps.get(model), from, to)
+        migration_path(self.steps.get(model), model, from, to)
     }
 
     /// Approve decoding the existing wire representation using the new
@@ -900,15 +961,19 @@ fn register_step<F: ?Sized>(
 
 fn migration_path<F: ?Sized>(
     steps: Option<&BTreeMap<VersionStep, Box<F>>>,
+    definition: &str,
     from: u32,
     to: u32,
 ) -> Result<Vec<VersionStep>> {
     if from == to {
         return Ok(Vec::new());
     }
-    let Some(steps) = steps else {
-        return Err(state("no registered migration path"));
+    let missing = || {
+        state(format!(
+            "no registered migration path for {definition} from version {from} to {to}"
+        ))
     };
+    let steps = steps.ok_or_else(missing)?;
     let mut paths = BTreeMap::from([(to, Some(Vec::new()))]);
     for &(start, end) in steps.keys().rev() {
         if start < from || end > to {
@@ -929,15 +994,15 @@ fn migration_path<F: ?Sized>(
     match paths.remove(&from) {
         Some(Some(path)) => Ok(path),
         Some(None) => Err(state("ambiguous migration path")),
-        None => Err(state("no registered migration path")),
+        None => Err(missing()),
     }
 }
 
 /// Access to the directly owned param records of one module instance.
 pub struct ModuleMigration<'a> {
-    id: &'a ModuleId,
+    pub(super) id: &'a ModuleId,
     graph: &'a Graph,
-    draft: &'a mut MigrationDraft,
+    pub(super) draft: &'a mut MigrationDraft,
 }
 
 impl ModuleMigration<'_> {
@@ -1005,6 +1070,7 @@ pub struct ModuleUpgrade {
 /// reject an existing destination. Replace an existing record explicitly.
 pub struct MigrationDraft {
     pub configuration: Json,
+    pub(super) root: ModuleId,
     params: BTreeMap<NodeId, ParamRecord>,
     param_history: ParamMigrationHistory,
     changed: BTreeSet<NodeId>,
@@ -1059,6 +1125,16 @@ impl MigrationDraft {
             restored_nodes: self.restore_nodes.clone(),
             restored_modules: self.restore_modules.clone(),
         }
+    }
+
+    /// The keys of the params which a module owns directly.
+    pub(super) fn keys(&self, module: &ModuleId) -> Vec<&str> {
+        let ids = self.params.keys();
+        let local = ids.filter_map(|id| id.as_str().strip_prefix(module.as_str()));
+        local
+            .filter_map(|tail| tail.strip_prefix("/n")?.split_once(':'))
+            .map(|(_, key)| key)
+            .collect()
     }
 
     pub fn param(&self, id: &NodeId) -> Option<&ParamRecord> {

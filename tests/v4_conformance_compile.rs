@@ -2,27 +2,22 @@
 
 use std::{fs, path::PathBuf, process::Command};
 
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn typed_writes_and_conditional_match_errors_are_rejected_for_the_right_reason()
 -> std::io::Result<()> {
-    let scratch =
-        Scratch(std::env::temp_dir().join(format!("graphwright-v4-ui-{}", uuid::Uuid::new_v4())));
+    // Keep the project between runs so that Cargo reuses its compiled dependencies.
+    // The lock serializes concurrent test runs that share this target directory.
+    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("v4-conformance-compile");
+    fs::create_dir_all(scratch.join("src"))?;
+    let lock = fs::File::create(scratch.join("test.lock"))?;
+    lock.lock()?;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let manifest = format!(
         "[package]\nname = \"graphwright-audit-ui\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\ngraphwright = {{ path = {:?} }}\n[workspace]\n",
         root.to_str().expect("workspace path is UTF-8"),
     );
-    fs::create_dir_all(scratch.0.join("src"))?;
-    fs::copy(root.join("Cargo.lock"), scratch.0.join("Cargo.lock"))?;
-    fs::write(scratch.0.join("Cargo.toml"), manifest)?;
+    fs::copy(root.join("Cargo.lock"), scratch.join("Cargo.lock"))?;
+    fs::write(scratch.join("Cargo.toml"), manifest)?;
     let model = r#"
 use graphwright::{Engine, Value, module};
 struct DiscountRate(f64);
@@ -55,12 +50,13 @@ fn main() -> graphwright::Result<()> {
             .replace("/* other arm */", arm)
             .replace("/* write target */", target)
             .replace("/* new value */", value);
-        fs::write(scratch.0.join("src/main.rs"), source)?;
+        fs::write(scratch.join("src/main.rs"), source)?;
         Command::new(env!("CARGO"))
-            .args(["check", "--offline", "--color", "never"])
+            // `build` shares its dependency artifacts with the `run` commands below.
+            .args(["build", "--offline", "--color", "never"])
             .arg("--target-dir")
-            .arg(scratch.0.join("build"))
-            .current_dir(&scratch.0)
+            .arg(scratch.join("build"))
+            .current_dir(&scratch)
             .output()
     };
     let passing = check("false => b,", "tx.model().rate", "DiscountRate(0.02)")?;
@@ -138,16 +134,16 @@ fn main() -> graphwright::Result<()> {
         ("3", "restore", "dependency-tree-with-triple"),
     ] {
         fs::write(
-            scratch.0.join("src/main.rs"),
+            scratch.join("src/main.rs"),
             portable.replace("MULTIPLIER", multiplier),
         )?;
         let built = Command::new(env!("CARGO"))
             .args(["run", "--offline", "--color", "never"])
             .arg("--target-dir")
-            .arg(scratch.0.join("build"))
+            .arg(scratch.join("build"))
             .args(["--", command])
             .env("GRAPHWRIGHT_BUILD_IDENTITY", identity)
-            .current_dir(&scratch.0)
+            .current_dir(&scratch)
             .output()?;
         assert!(
             built.status.success(),
