@@ -2,7 +2,7 @@
 
 This is step 1 of [Editing a model from a CLI, an agent or the GUI](editing-models.md#possible-order). It plays through the portfolio and covers examples, once as a person and once as an agent, to see what the basic CLI needs.
 
-No CLI exists yet, so the commands and layout are a sketch. The totals and the quoted type errors come from running the models on 2026-12-29. Differences and percentages are calculated from those totals.
+The sessions were written before the CLI was built, and its layout differs in places. Entries and parts of a value, `add`, `remove`, `describe` and `in` do not exist yet. The totals and the quoted type errors come from running the models on 2026-12-29. Differences and percentages are calculated from those totals.
 
 ## A person with the portfolio
 
@@ -40,7 +40,7 @@ error: liability needs market.shock, which is not set
 @s3 = @s2 with market.shock (not set) → 0.015
 
 > compare @base @s3 liability
-liability   4,678,121.77 → 5,085,893.86   +407,772.09 (+8.72%)
+liability   4,678,121.77 → 5,085,893.86   +407,772.08 (+8.72%)
 
 > save stress.json
 ```
@@ -180,9 +180,9 @@ error: retirement is Pension, which has no benefit
 
 It covers entries of a collection and the fields directly in them. Anything deeper is set as a whole at first, because a map inside a struct is encoded differently from a map that is the parameter itself.
 
-## Proposed commands
+## Commands
 
-The first version has the commands below, with whole values. `add`, `remove`, `describe` and parts of a value come right after it.
+The first version, in `crates/graphwright-cli`, has the commands below, with whole values. A node ID can be given in place of a path. `add`, `remove`, `describe` and parts of a value come right after it.
 
 | Command | Does |
 |---|---|

@@ -1,6 +1,6 @@
 # Editing a model from a CLI, an agent or the GUI
 
-A model can be changed interactively through egui, but there is no way to do it from a terminal. This note collects what a CLI would need, how agents could use it, and whether the GUI should edit a model in the same way. It is a proposal that needs more thought. Only the access to parameters by ID is built. The rest of the code is a sketch, and statements about current behavior were checked against the code on 2026-12-28.
+A model can be changed interactively through egui, and with `graphwright-cli` from a terminal. This note collects what a CLI needs, how agents could use it, and whether the GUI should edit a model in the same way. The access to parameters by ID and the basic CLI are built. The rest is a sketch, and statements about current behavior were checked against the code on 2026-12-28.
 
 The proposal is a basic CLI that changes parameters, first as whole values and then by entry in a map. It also gives a principle for front ends, [inputs hold what the user entered](#inputs-hold-what-the-user-entered).
 ## What exists today
@@ -16,7 +16,7 @@ The `graphwright` command only reads saved files. In egui, results have the gene
 
 ## A CLI for every model
 
-The CLI would be a library, `graphwright-cli`, that works for any model. It has to be compiled with the model, because a saved file does not contain its functions. The simplest program is one line.
+The CLI is a library, `graphwright-cli`, that works for any model. It has to be compiled with the model, because a saved file does not contain its functions. The simplest program is one line.
 
 ```rust
 fn main() -> ExitCode {
@@ -148,6 +148,6 @@ Which parameters it may change is settled in [CLI sessions](cli-sessions.md#para
 
 1. **Write out sessions by hand** for the portfolio and covers examples, one as a person and one as an agent. Done in [CLI sessions](cli-sessions.md).
 2. **Add `get` and `set` by node ID and JSON** to the core. Done, see [Edit parameters without their types](advanced.md#edit-parameters-without-their-types).
-3. **Build the basic CLI** with named scenarios, and text and JSON output.
+3. **Build the basic CLI** with named scenarios, and text and JSON output. Done in `crates/graphwright-cli`.
 4. **Add entries of maps.**
 5. **Add the MCP server** if starting with an empty cache turns out to matter.

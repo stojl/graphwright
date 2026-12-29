@@ -121,6 +121,26 @@ fn main() -> Result<()> {
 
 Several columns referencing the same node share one computation. Archive export includes presentations for retained published nodes, even when the domain types have no persistence codec. The domain payload and the presentation are separate. A run archive can also include private nodes, inputs and other evidence. [Custom values, unions and saved selections](docs/advanced.md#published-values)
 
+## Edit a model from a terminal
+
+`graphwright-cli` gives any model a command line. The program is compiled with the model and takes the configuration to start from.
+
+```rust,ignore
+fn main() -> std::process::ExitCode {
+    graphwright_cli::run::<Portfolio>(groups(2, 3))
+}
+```
+
+```console
+$ cargo run -p graphwright-cli --example portfolio
+@base> set discount 0.04
+@s1 = @base with
+  market.discount   0.05 → 0.04
+@s1> compare @base @s1 liability
+```
+
+Each edit makes a new named scenario. Enter `help` for the commands. It also reads commands from a pipe, stops at the first error and prints JSON with `--json`, which suits scripts and agents. Use `Shell::new(engine, scenario)` for a model that needs resources. [Design and examples](docs/cli-sessions.md)
+
 ## Edit and inspect a model
 
 Use `engine.edit(&scenario, |tx| tx.set(tx.model().price, 22))` to produce the next scenario. Batch related writes in the same closure and validate the staged values with `tx.get` before returning `Ok(())`. A rejected transaction leaves the original state intact. Use checked domain constructors and deserializers to enforce invariants inside each value.
